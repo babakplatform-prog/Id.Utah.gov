@@ -1,0 +1,1076 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Workspace Authentication Prototype</title>
+  <!-- Load Inter Font -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <!-- Load Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['Inter', '-apple-system', 'BlinkMacSystemFont', 'Segoe UI', 'Roboto', 'sans-serif'],
+          }
+        }
+      }
+    }
+  </script>
+  <style>
+    /* ==========================================================================
+       1. DESIGN TOKENS & DYNAMIC THEME VARIABLES
+       ========================================================================== */
+    :root {
+      --color-primary: #0066CC;
+      --color-primary-hover: #0052A3;
+      --color-badge-bg: #EAEFF5;
+      --color-focus-ring: rgba(0, 102, 204, 0.18);
+
+      --color-bg-desktop: #F3F4F6;
+      --color-bg-page: #FFFFFF;
+      --color-footer-bg: #4A4A4A;
+      --color-border: #767676;
+      --color-divider: #E5E7EB;
+
+      --color-text-primary: #333333;
+      --color-text-secondary: #595959;
+      --color-text-inverse: #FFFFFF;
+      --color-required: #C92A2A;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      background-color: var(--color-bg-desktop);
+      color: var(--color-text-primary);
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      margin: 0;
+      padding: 0;
+      min-height: 100vh;
+      display: flex;
+      justify-content: center;
+      align-items: flex-start;
+    }
+
+    /* Mobile-first 420px container with clean desktop framing */
+    .prototype-shell {
+      width: 100%;
+      max-width: 420px;
+      min-height: 100vh;
+      background-color: var(--color-bg-page);
+      display: flex;
+      flex-direction: column;
+      position: relative;
+      overflow-x: hidden;
+    }
+
+    @media (min-width: 480px) {
+      body {
+        padding: 24px 16px;
+      }
+      .prototype-shell {
+        min-height: calc(100vh - 48px);
+        border-radius: 14px;
+        box-shadow: 0 12px 32px -4px rgba(15, 23, 42, 0.08), 0 4px 12px -2px rgba(15, 23, 42, 0.04);
+        border: 1px solid #E5E7EB;
+        overflow: hidden;
+      }
+    }
+
+    /* Dynamic Theme Utility Classes */
+    .theme-text-primary { color: var(--color-primary); }
+    .theme-bg-primary { background-color: var(--color-primary); }
+    .theme-bg-primary:hover { background-color: var(--color-primary-hover); }
+    .theme-bg-badge { background-color: var(--color-badge-bg); }
+    .theme-accent { accent-color: var(--color-primary); }
+
+    /* Form Input Specification (42px height, 4px radius, #767676 border) */
+    .proto-input {
+      width: 100%;
+      height: 42px;
+      padding: 0 12px;
+      font-size: 15px;
+      color: var(--color-text-primary);
+      background-color: #FFFFFF;
+      border: 1px solid var(--color-border);
+      border-radius: 4px;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
+    }
+
+    .proto-input:focus {
+      outline: none;
+      border-color: var(--color-primary);
+      box-shadow: 0 0 0 3px var(--color-focus-ring);
+    }
+
+    .proto-input.input-error {
+      border-color: var(--color-required);
+      box-shadow: 0 0 0 3px rgba(201, 42, 42, 0.15);
+    }
+
+    /* Primary Pill Button (9999px radius) */
+    .proto-pill-btn {
+      background-color: var(--color-primary);
+      color: #FFFFFF;
+      font-size: 15px;
+      font-weight: 600;
+      border: none;
+      border-radius: 9999px;
+      padding: 10px 32px;
+      cursor: pointer;
+      transition: background-color 0.15s ease, transform 0.1s ease;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+    }
+
+    .proto-pill-btn:hover {
+      background-color: var(--color-primary-hover);
+    }
+
+    .proto-pill-btn:active {
+      transform: scale(0.98);
+    }
+
+    .proto-link {
+      color: var(--color-primary);
+      text-decoration: underline;
+      cursor: pointer;
+      background: none;
+      border: none;
+      padding: 0;
+      font: inherit;
+    }
+
+    .proto-link:hover {
+      color: var(--color-primary-hover);
+    }
+
+    /* Smooth View Transitions */
+    .view-panel {
+      animation: fadeSlideIn 0.22s ease-out forwards;
+    }
+
+    @keyframes fadeSlideIn {
+      from {
+        opacity: 0;
+        transform: translateY(6px);
+      }
+      to {
+        opacity: 1;
+        transform: translateY(0);
+      }
+    }
+
+    /* Slide-down Menu Drawer */
+    .menu-drawer {
+      max-height: 0;
+      overflow: hidden;
+      transition: max-height 0.28s cubic-bezier(0.4, 0, 0.2, 1), border-bottom-width 0.2s ease;
+      background-color: #FAFAFA;
+      border-bottom: 0px solid var(--color-divider);
+    }
+
+    .menu-drawer.open {
+      max-height: 520px;
+      border-bottom-width: 1px;
+    }
+  </style>
+</head>
+<body>
+
+  <!-- Mobile-First 420px Prototype Shell -->
+  <div class="prototype-shell" id="app-shell">
+
+    <!-- ========================================================================
+         1. TOP NAVIGATION HEADER
+         ======================================================================== -->
+    <header class="flex items-center justify-between px-5 py-3 border-b border-[#E5E7EB] bg-white z-20">
+      <div class="flex items-center gap-3">
+        <!-- Org Mark -->
+        <button type="button" onclick="navigateTo('signin-step1')" class="flex flex-col text-left leading-[1.1] focus:outline-none group">
+          <span class="text-[20px] font-extrabold tracking-[0.5px] theme-text-primary uppercase" data-brand-org>BRAND</span>
+          <span class="text-[9px] font-medium theme-text-primary" data-brand-tagline-short>Workspace Portal</span>
+        </button>
+
+        <!-- Vertical Divider -->
+        <div class="w-[1px] h-7 bg-[#CCCCCC]"></div>
+
+        <!-- App Pill Badge -->
+        <button type="button" onclick="navigateTo('signin-step1')" class="inline-flex items-center gap-1.5 theme-bg-badge px-2.5 py-1 rounded-[4px] font-bold text-[16px] text-[#333333] focus:outline-none">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" class="theme-text-primary shrink-0">
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+            <circle cx="12" cy="13" r="3"></circle>
+            <path d="M7 20c0-2.5 2.2-4 5-4s5 1.5 5 4"></path>
+          </svg>
+          <div><span data-brand-prefix>Brand</span><span class="theme-text-primary" data-brand-suffix>ID</span></div>
+        </button>
+      </div>
+
+      <!-- Interactive Hamburger Menu Trigger -->
+      <button type="button" id="menu-toggle-btn" onclick="toggleDrawer()" aria-expanded="false" aria-label="Toggle workspace menu and theme customizer" class="p-2 -mr-2 rounded-lg text-[#595959] hover:bg-gray-100 focus:outline-none transition-colors">
+        <svg id="icon-hamburger" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+          <line x1="3" y1="6" x2="21" y2="6"></line>
+          <line x1="3" y1="12" x2="21" y2="12"></line>
+          <line x1="3" y1="18" x2="21" y2="18"></line>
+        </svg>
+        <svg id="icon-close" class="hidden" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+          <line x1="18" y1="6" x2="6" y2="18"></line>
+          <line x1="6" y1="6" x2="18" y2="18"></line>
+        </svg>
+      </button>
+    </header>
+
+    <!-- ========================================================================
+         2. SLIDE-DOWN NAVIGATION DRAWER & LIVE BRAND CUSTOMIZER
+         ======================================================================== -->
+    <div id="nav-drawer" class="menu-drawer z-10">
+      <div class="p-5 space-y-5">
+        <!-- Quick Navigation Links -->
+        <div>
+          <div class="text-[11px] font-bold uppercase tracking-wider text-[#595959] mb-2">Workspace Navigation</div>
+          <div class="grid grid-cols-2 gap-2 text-[13px]">
+            <button type="button" onclick="openInfoModal('status')" class="flex items-center justify-between px-3 py-2 bg-white border border-gray-200 rounded-md hover:border-gray-300 text-left font-medium text-[#333333]">
+              <span>System Status</span>
+              <span class="inline-block w-2 h-2 rounded-full bg-emerald-500" title="All systems operational"></span>
+            </button>
+            <button type="button" onclick="openInfoModal('help')" class="flex items-center justify-between px-3 py-2 bg-white border border-gray-200 rounded-md hover:border-gray-300 text-left font-medium text-[#333333]">
+              <span>Help Center</span>
+              <span class="text-gray-400 text-xs">&#8599;</span>
+            </button>
+            <button type="button" onclick="navigateTo('signin-step1'); toggleDrawer(false);" class="flex items-center justify-between px-3 py-2 bg-white border border-gray-200 rounded-md hover:border-gray-300 text-left font-medium text-[#333333]">
+              <span>Sign In View</span>
+              <span class="text-gray-400 text-xs">&rarr;</span>
+            </button>
+            <button type="button" onclick="navigateTo('register'); toggleDrawer(false);" class="flex items-center justify-between px-3 py-2 bg-white border border-gray-200 rounded-md hover:border-gray-300 text-left font-medium text-[#333333]">
+              <span>Register View</span>
+              <span class="text-gray-400 text-xs">&rarr;</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Live Brand & Theme Customizer -->
+        <div class="pt-3 border-t border-gray-200">
+          <div class="flex items-center justify-between mb-2.5">
+            <span class="text-[11px] font-bold uppercase tracking-wider text-[#595959]">Live Brand &amp; Color Preview</span>
+            <button type="button" onclick="resetTheme()" class="text-[11px] font-medium theme-text-primary hover:underline">Reset</button>
+          </div>
+
+          <!-- Brand Name Input -->
+          <div class="mb-3">
+            <label for="custom-brand-input" class="block text-[12px] font-medium text-[#595959] mb-1">Workspace Name</label>
+            <input
+              type="text"
+              id="custom-brand-input"
+              value="Brand"
+              maxlength="14"
+              oninput="updateBrandName(this.value)"
+              placeholder="e.g. Acme, Nova, Nexus"
+              class="w-full h-9 px-2.5 text-[13px] bg-white border border-gray-300 rounded focus:outline-none focus:border-gray-500"
+            />
+          </div>
+
+          <!-- Color Swatch Selector -->
+          <div>
+            <span class="block text-[12px] font-medium text-[#595959] mb-1.5">Primary Theme Color</span>
+            <div class="flex items-center gap-2.5 flex-wrap" id="swatch-container">
+              <button type="button" onclick="applyTheme('#0066CC', '#0052A3', '#EAEFF5', this)" data-active="true" title="Default Blue (#0066CC)" class="swatch-btn w-7 h-7 rounded-full bg-[#0066CC] ring-2 ring-offset-2 ring-[#0066CC] transition-transform hover:scale-105"></button>
+              <button type="button" onclick="applyTheme('#047857', '#065F46', '#ECFDF5', this)" title="Emerald (#047857)" class="swatch-btn w-7 h-7 rounded-full bg-[#047857] transition-transform hover:scale-105"></button>
+              <button type="button" onclick="applyTheme('#4338CA', '#3730A3', '#EEF2FF', this)" title="Indigo (#4338CA)" class="swatch-btn w-7 h-7 rounded-full bg-[#4338CA] transition-transform hover:scale-105"></button>
+              <button type="button" onclick="applyTheme('#B91C1C', '#991B1B', '#FEF2F2', this)" title="Crimson (#B91C1C)" class="swatch-btn w-7 h-7 rounded-full bg-[#B91C1C] transition-transform hover:scale-105"></button>
+              <button type="button" onclick="applyTheme('#1F2937', '#111827', '#F3F4F6', this)" title="Charcoal (#1F2937)" class="swatch-btn w-7 h-7 rounded-full bg-[#1F2937] transition-transform hover:scale-105"></button>
+
+              <!-- Native Hex Picker for Custom User Color -->
+              <label class="w-7 h-7 rounded-full border border-dashed border-gray-400 flex items-center justify-center cursor-pointer hover:border-gray-600 bg-white text-[11px] font-bold text-gray-600 overflow-hidden relative" title="Pick any custom hex color">
+                <span>+</span>
+                <input type="color" value="#0066CC" onchange="applyCustomHex(this.value)" class="opacity-0 absolute inset-0 w-full h-full cursor-pointer" aria-label="Custom color picker">
+              </label>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ========================================================================
+         3. MAIN AUTHENTICATION CONTAINER
+         ======================================================================== -->
+    <main class="px-6 pt-7 pb-9 flex-1">
+
+      <!-- Centered Hero Brand Identity (Shown on auth screens, hidden on dashboard) -->
+      <div id="hero-brand-block" class="flex flex-col items-center text-center pb-5 mb-5 border-b border-[#E5E7EB]">
+        <svg class="w-[52px] h-[52px] theme-text-primary mb-2" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+          <circle cx="12" cy="13" r="3"></circle>
+          <path d="M7 20c0-2.5 2.2-4 5-4s5 1.5 5 4"></path>
+        </svg>
+        <div class="text-[32px] font-bold tracking-[-0.5px] leading-tight text-[#333333]">
+          <span data-brand-prefix>Brand</span><span class="theme-text-primary" data-brand-suffix>ID</span>
+        </div>
+      </div>
+
+      <!-- Inline Feedback Banner (Used for validation or status alerts) -->
+      <div id="toast-banner" class="hidden mb-4 px-3.5 py-2.5 rounded-[4px] text-[13px] border flex items-start gap-2.5">
+        <span id="toast-icon" class="font-bold mt-0.5">!</span>
+        <span id="toast-message" class="flex-1 leading-snug"></span>
+      </div>
+
+      <!-- ----------------------------------------------------------------------
+           VIEW 1A: SIGN IN — STEP 1 (USERNAME / EMAIL)
+           ---------------------------------------------------------------------- -->
+      <section id="view-signin-step1" class="view-panel">
+        <h1 class="text-[26px] font-bold text-center text-[#333333] mb-3.5">Sign In</h1>
+
+        <p class="text-[14px] text-[#595959] leading-[1.5] mb-6">
+          Your <span data-brand-full>BrandID</span> serves as a central key, providing secure access to multiple workspace tools. Log in here, then return to your dashboard to continue your work.
+        </p>
+
+        <form id="form-step1" onsubmit="handleStep1Submit(event)" novalidate>
+          <div class="mb-3.5">
+            <label for="signin-username" class="block text-[13px] font-semibold text-[#333333] mb-1.5">
+              Username or Email <span class="text-[#C92A2A]">*</span>
+            </label>
+            <input
+              type="text"
+              id="signin-username"
+              name="username"
+              class="proto-input"
+              placeholder="name@workspace.com"
+              autocomplete="username"
+              required
+            />
+            <p id="step1-error" class="hidden text-[12px] text-[#C92A2A] mt-1">Please enter your username or email address.</p>
+          </div>
+
+          <div class="flex items-center gap-2 mb-[18px]">
+            <input type="checkbox" id="remember-me" name="remember" class="w-4 h-4 theme-accent cursor-pointer rounded-[2px]" checked />
+            <label for="remember-me" class="text-[14px] text-[#333333] cursor-pointer select-none">Remember Me</label>
+          </div>
+
+          <p class="text-[13px] text-[#595959] leading-[1.45] mb-6">
+            By accessing and using this workspace environment, you agree to our standard security monitoring and acceptable use policies. Unauthorized access is strictly prohibited.
+          </p>
+
+          <div class="flex flex-col items-end gap-3">
+            <button type="submit" class="proto-pill-btn">Sign In</button>
+
+            <div class="text-right text-[14px] flex flex-col gap-2">
+              <div>Don't have an account? <button type="button" onclick="navigateTo('register')" class="proto-link">Create an account</button></div>
+              <div><button type="button" onclick="navigateTo('forgot')" class="proto-link">Forgot password?</button></div>
+            </div>
+          </div>
+        </form>
+      </section>
+
+      <!-- ----------------------------------------------------------------------
+           VIEW 1B: SIGN IN — STEP 2 (PASSWORD VERIFICATION)
+           ---------------------------------------------------------------------- -->
+      <section id="view-signin-step2" class="view-panel hidden">
+        <h1 class="text-[26px] font-bold text-center text-[#333333] mb-3.5">Verify Identity</h1>
+
+        <!-- Active User Pill with "Change" Link -->
+        <div class="flex items-center justify-between bg-[#F8FAFC] border border-[#E5E7EB] rounded-[4px] px-3 py-2 mb-5">
+          <div class="flex items-center gap-2 min-w-0">
+            <span class="w-6 h-6 rounded-full theme-bg-badge theme-text-primary text-[12px] font-bold flex items-center justify-center shrink-0" id="user-avatar-initial">U</span>
+            <span class="text-[14px] font-medium text-[#333333] truncate" id="display-entered-user">user@workspace.com</span>
+          </div>
+          <button type="button" onclick="navigateTo('signin-step1')" class="proto-link text-[13px] font-medium ml-2 shrink-0">Change</button>
+        </div>
+
+        <form id="form-step2" onsubmit="handleStep2Submit(event)" novalidate>
+          <div class="mb-2">
+            <label for="signin-password" class="block text-[13px] font-semibold text-[#333333] mb-1.5">
+              Password <span class="text-[#C92A2A]">*</span>
+            </label>
+            <div class="relative">
+              <input
+                type="password"
+                id="signin-password"
+                name="password"
+                class="proto-input pr-11"
+                placeholder="Enter your password"
+                autocomplete="current-password"
+                required
+              />
+              <button
+                type="button"
+                onclick="togglePasswordVisibility('signin-password', this)"
+                aria-label="Toggle password visibility"
+                class="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-[#595959] hover:text-[#333333] focus:outline-none"
+              >
+                <svg class="eye-open w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path>
+                  <circle cx="12" cy="12" r="3"></circle>
+                </svg>
+                <svg class="eye-closed hidden w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"></path>
+                  <line x1="1" y1="1" x2="23" y2="23"></line>
+                </svg>
+              </button>
+            </div>
+            <p id="step2-error" class="hidden text-[12px] text-[#C92A2A] mt-1">Please enter your password to sign in.</p>
+          </div>
+
+          <p class="text-[12px] text-[#595959] mb-6">
+            Tip: Enter any password (4+ characters) to preview the authenticated dashboard state.
+          </p>
+
+          <div class="flex flex-col items-end gap-3">
+            <button type="submit" id="btn-final-signin" class="proto-pill-btn">Sign In</button>
+
+            <div class="text-right text-[14px] flex flex-col gap-2">
+              <div><button type="button" onclick="navigateTo('forgot')" class="proto-link">Forgot password?</button></div>
+              <div><button type="button" onclick="navigateTo('signin-step1')" class="proto-link">Back to Username</button></div>
+            </div>
+          </div>
+        </form>
+      </section>
+
+      <!-- ----------------------------------------------------------------------
+           VIEW 2: CREATE AN ACCOUNT (REGISTRATION)
+           ---------------------------------------------------------------------- -->
+      <section id="view-register" class="view-panel hidden">
+        <h1 class="text-[26px] font-bold text-center text-[#333333] mb-3.5">Create Account</h1>
+
+        <p class="text-[14px] text-[#595959] leading-[1.5] mb-5">
+          Register for a <span data-brand-full>BrandID</span> to access all connected workspace applications with a single set of credentials.
+        </p>
+
+        <form id="form-register" onsubmit="handleRegisterSubmit(event)" novalidate>
+          <div class="mb-3.5">
+            <label for="reg-name" class="block text-[13px] font-semibold text-[#333333] mb-1.5">
+              Full Name <span class="text-[#C92A2A]">*</span>
+            </label>
+            <input type="text" id="reg-name" class="proto-input" placeholder="Alex Morgan" required />
+          </div>
+
+          <div class="mb-3.5">
+            <label for="reg-email" class="block text-[13px] font-semibold text-[#333333] mb-1.5">
+              Work Email <span class="text-[#C92A2A]">*</span>
+            </label>
+            <input type="email" id="reg-email" class="proto-input" placeholder="alex@workspace.com" required />
+          </div>
+
+          <div class="mb-3.5">
+            <label for="reg-password" class="block text-[13px] font-semibold text-[#333333] mb-1.5">
+              Create Password <span class="text-[#C92A2A]">*</span>
+            </label>
+            <div class="relative">
+              <input type="password" id="reg-password" class="proto-input pr-11" placeholder="Minimum 8 characters" required />
+              <button
+                type="button"
+                onclick="togglePasswordVisibility('reg-password', this)"
+                aria-label="Toggle password visibility"
+                class="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-[#595959] hover:text-[#333333] focus:outline-none"
+              >
+                <svg class="eye-open w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path>
+                  <circle cx="12" cy="12" r="3"></circle>
+                </svg>
+                <svg class="eye-closed hidden w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"></path>
+                  <line x1="1" y1="1" x2="23" y2="23"></line>
+                </svg>
+              </button>
+            </div>
+          </div>
+
+          <div class="flex items-start gap-2 mb-6">
+            <input type="checkbox" id="reg-terms" class="w-4 h-4 mt-0.5 theme-accent cursor-pointer rounded-[2px]" required />
+            <label for="reg-terms" class="text-[13px] text-[#333333] leading-snug cursor-pointer">
+              I agree to the <button type="button" onclick="openInfoModal('terms')" class="proto-link">Terms of Use</button> and <button type="button" onclick="openInfoModal('privacy')" class="proto-link">Privacy Policy</button>.
+            </label>
+          </div>
+
+          <div class="flex flex-col items-end gap-3">
+            <button type="submit" class="proto-pill-btn">Create Account</button>
+
+            <div class="text-right text-[14px]">
+              Already have an account? <button type="button" onclick="navigateTo('signin-step1')" class="proto-link">Back to Sign In</button>
+            </div>
+          </div>
+        </form>
+      </section>
+
+      <!-- ----------------------------------------------------------------------
+           VIEW 3: FORGOT PASSWORD (RECOVERY FLOW)
+           ---------------------------------------------------------------------- -->
+      <section id="view-forgot" class="view-panel hidden">
+        <h1 class="text-[26px] font-bold text-center text-[#333333] mb-3.5">Reset Password</h1>
+
+        <p class="text-[14px] text-[#595959] leading-[1.5] mb-5">
+          Enter the email address associated with your <span data-brand-full>BrandID</span> and we will send you a secure password recovery link.
+        </p>
+
+        <!-- Confirmation Banner State -->
+        <div id="reset-confirmation-box" class="hidden mb-5 p-3.5 rounded-[4px] bg-emerald-50 border border-emerald-200 text-emerald-900 text-[13px] leading-relaxed">
+          <div class="font-bold mb-0.5">Recovery Link Sent</div>
+          If an account exists for <strong id="reset-sent-email"></strong>, you will receive reset instructions shortly.
+        </div>
+
+        <form id="form-forgot" onsubmit="handleForgotSubmit(event)" novalidate>
+          <div class="mb-6">
+            <label for="forgot-email" class="block text-[13px] font-semibold text-[#333333] mb-1.5">
+              Account Email <span class="text-[#C92A2A]">*</span>
+            </label>
+            <input type="email" id="forgot-email" class="proto-input" placeholder="name@workspace.com" required />
+          </div>
+
+          <div class="flex flex-col items-end gap-3">
+            <button type="submit" class="proto-pill-btn">Send Reset Link</button>
+
+            <div class="text-right text-[14px]">
+              <button type="button" onclick="navigateTo('signin-step1')" class="proto-link">Back to Sign In</button>
+            </div>
+          </div>
+        </form>
+      </section>
+
+      <!-- ----------------------------------------------------------------------
+           VIEW 4: WORKSPACE DASHBOARD (AUTHENTICATED STATE)
+           ---------------------------------------------------------------------- -->
+      <section id="view-dashboard" class="view-panel hidden">
+        <div class="bg-[#F8FAFC] border border-[#E5E7EB] rounded-lg p-5 mb-5">
+          <div class="flex items-center gap-3 mb-3">
+            <div class="w-10 h-10 rounded-full theme-bg-primary text-white flex items-center justify-center shrink-0">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="20 6 9 17 4 12"></polyline>
+              </svg>
+            </div>
+            <div class="min-w-0">
+              <div class="text-[11px] font-bold uppercase tracking-wider theme-text-primary">Authenticated Session</div>
+              <h1 class="text-[20px] font-bold text-[#333333] truncate" id="dashboard-welcome-name">Welcome back</h1>
+            </div>
+          </div>
+          <p class="text-[13px] text-[#595959] leading-relaxed">
+            You are securely signed in via <strong data-brand-full>BrandID</strong>. Select a connected workspace module below or sign out to return to the authentication flow.
+          </p>
+        </div>
+
+        <!-- Connected Workspace Modules Grid -->
+        <div class="space-y-2.5 mb-7">
+          <div class="text-[12px] font-bold uppercase tracking-wider text-[#595959]">Connected Workspace Tools</div>
+
+          <button type="button" onclick="showToast('Launching Project Hub module...', 'info')" class="w-full flex items-center justify-between p-3.5 bg-white border border-[#E5E7EB] rounded-[6px] hover:border-gray-400 transition-colors text-left group">
+            <div>
+              <div class="text-[14px] font-semibold text-[#333333] group-hover:underline">Project &amp; Task Hub</div>
+              <div class="text-[12px] text-[#595959]">Manage active team workflows and milestones</div>
+            </div>
+            <span class="theme-text-primary font-bold text-sm">&rarr;</span>
+          </button>
+
+          <button type="button" onclick="showToast('Launching Document Vault module...', 'info')" class="w-full flex items-center justify-between p-3.5 bg-white border border-[#E5E7EB] rounded-[6px] hover:border-gray-400 transition-colors text-left group">
+            <div>
+              <div class="text-[14px] font-semibold text-[#333333] group-hover:underline">Document Vault</div>
+              <div class="text-[12px] text-[#595959]">Shared files, records, and compliance reports</div>
+            </div>
+            <span class="theme-text-primary font-bold text-sm">&rarr;</span>
+          </button>
+
+          <button type="button" onclick="showToast('Launching Account & Security Settings...', 'info')" class="w-full flex items-center justify-between p-3.5 bg-white border border-[#E5E7EB] rounded-[6px] hover:border-gray-400 transition-colors text-left group">
+            <div>
+              <div class="text-[14px] font-semibold text-[#333333] group-hover:underline">Identity &amp; Security</div>
+              <div class="text-[12px] text-[#595959]">Two-factor authentication and session logs</div>
+            </div>
+            <span class="theme-text-primary font-bold text-sm">&rarr;</span>
+          </button>
+        </div>
+
+        <div class="flex justify-end">
+          <button type="button" onclick="handleSignOut()" class="proto-pill-btn">Sign Out</button>
+        </div>
+      </section>
+
+    </main>
+
+    <!-- ========================================================================
+         4. CONTAINED DARK SLATE FOOTER (#4A4A4A)
+         ======================================================================== -->
+    <footer class="bg-[#4A4A4A] text-white mx-5 mb-6 px-5 py-7 text-center">
+      <div class="text-[26px] font-extrabold tracking-[1px] leading-tight mb-1 uppercase" data-brand-org>BRAND</div>
+      <div class="text-[13px] font-semibold mb-1">An official workspace portal</div>
+      <div class="text-[11px] opacity-90 mb-[18px]">&copy; 2026 <span data-brand-org-title>Your Organization</span></div>
+
+      <nav class="flex flex-wrap justify-center items-center gap-x-3 gap-y-2.5 text-[12px]" aria-label="Footer links">
+        <button type="button" onclick="navigateTo('signin-step1')" class="text-white hover:underline inline-flex items-center gap-1 bg-transparent border-0 p-0 cursor-pointer">
+          <span>Home</span><span>&#8599;</span>
+        </button>
+        <span class="opacity-50">|</span>
+        <button type="button" onclick="openInfoModal('terms')" class="text-white hover:underline inline-flex items-center gap-1 bg-transparent border-0 p-0 cursor-pointer">
+          <span>Terms of Use</span><span>&#8599;</span>
+        </button>
+        <span class="opacity-50">|</span>
+        <button type="button" onclick="openInfoModal('privacy')" class="text-white hover:underline inline-flex items-center gap-1 bg-transparent border-0 p-0 cursor-pointer">
+          <span>Privacy Policy</span><span>&#8599;</span>
+        </button>
+        <span class="opacity-50">|</span>
+        <button type="button" onclick="openInfoModal('accessibility')" class="text-white hover:underline inline-flex items-center gap-1 bg-transparent border-0 p-0 cursor-pointer">
+          <span>Accessibility</span><span>&#8599;</span>
+        </button>
+        <span class="opacity-50">|</span>
+        <button type="button" onclick="openInfoModal('security')" class="text-white hover:underline inline-flex items-center gap-1 bg-transparent border-0 p-0 cursor-pointer">
+          <span>Security</span><span>&#8599;</span>
+        </button>
+      </nav>
+    </footer>
+
+    <!-- ========================================================================
+         5. POLICY & INFO MODAL DIALOG
+         ======================================================================== -->
+    <div id="info-modal" class="hidden fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <div class="bg-white w-full max-w-[380px] rounded-lg shadow-xl border border-gray-200 overflow-hidden view-panel">
+        <div class="flex items-center justify-between px-5 py-3.5 border-b border-gray-200 bg-[#FAFAFA]">
+          <h2 id="modal-title" class="text-[16px] font-bold text-[#333333]">Policy Information</h2>
+          <button type="button" onclick="closeInfoModal()" aria-label="Close modal" class="text-gray-500 hover:text-gray-800 p-1 rounded">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <line x1="18" y1="6" x2="6" y2="18"></line>
+              <line x1="6" y1="6" x2="18" y2="18"></line>
+            </svg>
+          </button>
+        </div>
+        <div id="modal-body" class="px-5 py-4 text-[13px] text-[#595959] leading-relaxed space-y-2.5 max-h-[60vh] overflow-y-auto">
+          <!-- Populated dynamically via JS -->
+        </div>
+        <div class="px-5 py-3 border-t border-gray-200 bg-[#FAFAFA] flex justify-end">
+          <button type="button" onclick="closeInfoModal()" class="proto-pill-btn !py-1.5 !px-5 !text-[13px]">Close</button>
+        </div>
+      </div>
+    </div>
+
+  </div>
+
+  <!-- ==========================================================================
+       6. INTERACTIVE PROTOTYPE STATE & LOGIC
+       ========================================================================== -->
+  <script>
+    // Prototype State
+    const state = {
+      currentView: 'signin-step1',
+      username: '',
+      brandName: 'Brand',
+      drawerOpen: false
+    };
+
+    const views = [
+      'signin-step1',
+      'signin-step2',
+      'register',
+      'forgot',
+      'dashboard'
+    ];
+
+    /**
+     * Navigate smoothly between prototype views
+     */
+    function navigateTo(viewId) {
+      hideToast();
+      clearInputErrors();
+
+      views.forEach(id => {
+        const el = document.getElementById(`view-${id}`);
+        if (el) {
+          if (id === viewId) {
+            el.classList.remove('hidden');
+            // Re-trigger animation
+            el.style.animation = 'none';
+            el.offsetHeight; // force reflow
+            el.style.animation = '';
+          } else {
+            el.classList.add('hidden');
+          }
+        }
+      });
+
+      // Show or hide the centered hero brand block depending on dashboard state
+      const heroBlock = document.getElementById('hero-brand-block');
+      if (viewId === 'dashboard') {
+        heroBlock.classList.add('hidden');
+      } else {
+        heroBlock.classList.remove('hidden');
+      }
+
+      state.currentView = viewId;
+
+      // Focus primary input on view switch for smooth keyboard flow
+      setTimeout(() => {
+        if (viewId === 'signin-step1') document.getElementById('signin-username')?.focus();
+        if (viewId === 'signin-step2') document.getElementById('signin-password')?.focus();
+        if (viewId === 'register') document.getElementById('reg-name')?.focus();
+        if (viewId === 'forgot') document.getElementById('forgot-email')?.focus();
+      }, 50);
+    }
+
+    /**
+     * Step 1: Username / Email Submission
+     */
+    function handleStep1Submit(event) {
+      event.preventDefault();
+      const input = document.getElementById('signin-username');
+      const errorText = document.getElementById('step1-error');
+      const value = input.value.trim();
+
+      if (!value) {
+        input.classList.add('input-error');
+        errorText.classList.remove('hidden');
+        input.focus();
+        return;
+      }
+
+      input.classList.remove('input-error');
+      errorText.classList.add('hidden');
+      state.username = value;
+
+      // Update Step 2 display
+      document.getElementById('display-entered-user').textContent = value;
+      document.getElementById('user-avatar-initial').textContent = value.charAt(0).toUpperCase();
+      document.getElementById('signin-password').value = '';
+
+      navigateTo('signin-step2');
+    }
+
+    /**
+     * Step 2: Password Submission -> Dashboard
+     */
+    function handleStep2Submit(event) {
+      event.preventDefault();
+      const input = document.getElementById('signin-password');
+      const errorText = document.getElementById('step2-error');
+      const password = input.value;
+
+      if (!password || password.length < 1) {
+        input.classList.add('input-error');
+        errorText.classList.remove('hidden');
+        input.focus();
+        return;
+      }
+
+      input.classList.remove('input-error');
+      errorText.classList.add('hidden');
+
+      const btn = document.getElementById('btn-final-signin');
+      const originalText = btn.textContent;
+      btn.textContent = 'Signing in...';
+      btn.disabled = true;
+
+      setTimeout(() => {
+        btn.textContent = originalText;
+        btn.disabled = false;
+
+        // Format display name for dashboard
+        const displayName = state.username.includes('@')
+          ? state.username.split('@')[0]
+          : state.username;
+
+        document.getElementById('dashboard-welcome-name').textContent = `Welcome, ${displayName}`;
+        navigateTo('dashboard');
+      }, 350);
+    }
+
+    /**
+     * Create Account Submission
+     */
+    function handleRegisterSubmit(event) {
+      event.preventDefault();
+      const nameInput = document.getElementById('reg-name');
+      const emailInput = document.getElementById('reg-email');
+      const passInput = document.getElementById('reg-password');
+      const termsInput = document.getElementById('reg-terms');
+
+      clearInputErrors();
+
+      if (!nameInput.value.trim()) {
+        nameInput.classList.add('input-error');
+        showToast('Please enter your full name.', 'error');
+        nameInput.focus();
+        return;
+      }
+      if (!emailInput.value.trim() || !emailInput.value.includes('@')) {
+        emailInput.classList.add('input-error');
+        showToast('Please enter a valid work email address.', 'error');
+        emailInput.focus();
+        return;
+      }
+      if (!passInput.value || passInput.value.length < 4) {
+        passInput.classList.add('input-error');
+        showToast('Please create a password (at least 4 characters for prototype).', 'error');
+        passInput.focus();
+        return;
+      }
+      if (!termsInput.checked) {
+        showToast('Please accept the Terms of Use and Privacy Policy to continue.', 'error');
+        return;
+      }
+
+      // Pre-fill Sign In screen with newly created account
+      const createdEmail = emailInput.value.trim();
+      document.getElementById('signin-username').value = createdEmail;
+      document.getElementById('form-register').reset();
+
+      navigateTo('signin-step1');
+      showToast(`Account created for ${createdEmail}. You may now sign in.`, 'success');
+    }
+
+    /**
+     * Forgot Password Submission
+     */
+    function handleForgotSubmit(event) {
+      event.preventDefault();
+      const emailInput = document.getElementById('forgot-email');
+      const email = emailInput.value.trim();
+
+      clearInputErrors();
+
+      if (!email || !email.includes('@')) {
+        emailInput.classList.add('input-error');
+        showToast('Please enter a valid account email address.', 'error');
+        emailInput.focus();
+        return;
+      }
+
+      document.getElementById('reset-sent-email').textContent = email;
+      document.getElementById('reset-confirmation-box').classList.remove('hidden');
+      emailInput.value = '';
+    }
+
+    /**
+     * Sign Out from Dashboard
+     */
+    function handleSignOut() {
+      const remember = document.getElementById('remember-me').checked;
+      if (!remember) {
+        document.getElementById('signin-username').value = '';
+        state.username = '';
+      }
+      document.getElementById('signin-password').value = '';
+      navigateTo('signin-step1');
+      showToast('You have been securely signed out.', 'info');
+    }
+
+    /**
+     * Show / Hide Password Toggle
+     */
+    function togglePasswordVisibility(inputId, btn) {
+      const input = document.getElementById(inputId);
+      const eyeOpen = btn.querySelector('.eye-open');
+      const eyeClosed = btn.querySelector('.eye-closed');
+
+      if (input.type === 'password') {
+        input.type = 'text';
+        eyeOpen.classList.add('hidden');
+        eyeClosed.classList.remove('hidden');
+      } else {
+        input.type = 'password';
+        eyeOpen.classList.remove('hidden');
+        eyeClosed.classList.add('hidden');
+      }
+    }
+
+    /**
+     * Hamburger Drawer Toggle
+     */
+    function toggleDrawer(forceState) {
+      const drawer = document.getElementById('nav-drawer');
+      const btn = document.getElementById('menu-toggle-btn');
+      const iconOpen = document.getElementById('icon-hamburger');
+      const iconClose = document.getElementById('icon-close');
+
+      state.drawerOpen = typeof forceState === 'boolean' ? forceState : !state.drawerOpen;
+
+      if (state.drawerOpen) {
+        drawer.classList.add('open');
+        btn.setAttribute('aria-expanded', 'true');
+        iconOpen.classList.add('hidden');
+        iconClose.classList.remove('hidden');
+      } else {
+        drawer.classList.remove('open');
+        btn.setAttribute('aria-expanded', 'false');
+        iconOpen.classList.remove('hidden');
+        iconClose.classList.add('hidden');
+      }
+    }
+
+    /**
+     * Live Brand Name Customizer
+     */
+    function updateBrandName(rawValue) {
+      const clean = rawValue.trim() || 'Brand';
+      state.brandName = clean;
+
+      document.querySelectorAll('[data-brand-org]').forEach(el => {
+        el.textContent = clean.toUpperCase();
+      });
+      document.querySelectorAll('[data-brand-prefix]').forEach(el => {
+        el.textContent = clean;
+      });
+      document.querySelectorAll('[data-brand-full]').forEach(el => {
+        el.textContent = `${clean}ID`;
+      });
+      document.querySelectorAll('[data-brand-org-title]').forEach(el => {
+        el.textContent = `${clean} Organization`;
+      });
+    }
+
+    /**
+     * Live Theme Swatch Switcher
+     */
+    function applyTheme(primary, hover, badgeBg, swatchEl) {
+      const root = document.documentElement;
+      root.style.setProperty('--color-primary', primary);
+      root.style.setProperty('--color-primary-hover', hover);
+      root.style.setProperty('--color-badge-bg', badgeBg);
+      root.style.setProperty('--color-focus-ring', hexToRgba(primary, 0.18));
+
+      // Update swatch active rings
+      document.querySelectorAll('.swatch-btn').forEach(btn => {
+        btn.classList.remove('ring-2', 'ring-offset-2');
+        btn.style.removeProperty('--tw-ring-color');
+      });
+
+      if (swatchEl) {
+        swatchEl.classList.add('ring-2', 'ring-offset-2');
+        swatchEl.style.setProperty('--tw-ring-color', primary);
+      }
+    }
+
+    function applyCustomHex(hex) {
+      const hover = darkenHex(hex, 18);
+      const badge = hexToRgba(hex, 0.10);
+      applyTheme(hex, hover, badge, null);
+    }
+
+    function resetTheme() {
+      const defaultSwatch = document.querySelector('.swatch-btn');
+      applyTheme('#0066CC', '#0052A3', '#EAEFF5', defaultSwatch);
+      document.getElementById('custom-brand-input').value = 'Brand';
+      updateBrandName('Brand');
+    }
+
+    /**
+     * Color Helpers
+     */
+    function hexToRgba(hex, alpha) {
+      const cleanHex = hex.replace('#', '');
+      const r = parseInt(cleanHex.substring(0, 2), 16);
+      const g = parseInt(cleanHex.substring(2, 4), 16);
+      const b = parseInt(cleanHex.substring(4, 6), 16);
+      return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+    }
+
+    function darkenHex(hex, percent) {
+      const cleanHex = hex.replace('#', '');
+      let r = parseInt(cleanHex.substring(0, 2), 16);
+      let g = parseInt(cleanHex.substring(2, 4), 16);
+      let b = parseInt(cleanHex.substring(4, 6), 16);
+
+      r = Math.max(0, Math.floor(r * (100 - percent) / 100));
+      g = Math.max(0, Math.floor(g * (100 - percent) / 100));
+      b = Math.max(0, Math.floor(b * (100 - percent) / 100));
+
+      return `#${r.toString(16).padStart(2, '0')}${g.toString(16).padStart(2, '0')}${b.toString(16).padStart(2, '0')}`;
+    }
+
+    /**
+     * Footer & Menu Info Modal Controller
+     */
+    const modalContentMap = {
+      terms: {
+        title: 'Terms of Use',
+        body: `<p>Welcome to the <strong>${() => state.brandName}</strong> Workspace Portal. By signing in, you agree to use organizational systems responsibly and in accordance with authorized access roles.</p>
+               <p>Credentials are personal and must not be shared across team members or third-party applications without explicit administrative approval.</p>`
+      },
+      privacy: {
+        title: 'Privacy Policy',
+        body: `<p>Your authentication session logs (timestamp, IP address, and browser metadata) are collected strictly for security auditing and fraud prevention.</p>
+               <p>Personal profile details are encrypted at rest and never sold or distributed to external marketing entities.</p>`
+      },
+      accessibility: {
+        title: 'Accessibility Statement',
+        body: `<p>This interface is engineered to meet <strong>WCAG 2.1 Level AA</strong> standards, featuring high-contrast typography, semantic form labels, visible focus indicators, and full keyboard navigation support.</p>`
+      },
+      security: {
+        title: 'Security & Compliance',
+        body: `<p>All authentication traffic is protected using TLS 1.3 encryption. Inactive workspace sessions automatically time out to safeguard sensitive organizational records.</p>`
+      },
+      status: {
+        title: 'Workspace System Status',
+        body: `<div class="flex items-center gap-2 text-emerald-700 font-semibold"><span class="w-2.5 h-2.5 rounded-full bg-emerald-500"></span> All Identity Services Operational</div>
+               <p>Single Sign-On (SSO), Multi-Factor Verification, and Directory Sync are operating at 99.99% uptime with zero active incidents.</p>`
+      },
+      help: {
+        title: 'Help & Support Center',
+        body: `<p><strong>Locked out of your account?</strong> Use the <em>Forgot password?</em> link on the Sign In screen to trigger an automated email recovery link.</p>
+               <p>For workspace provisioning or role permissions, contact your organization's IT administrator.</p>`
+      }
+    };
+
+    function openInfoModal(key) {
+      const item = modalContentMap[key];
+      if (!item) return;
+
+      document.getElementById('modal-title').textContent = item.title;
+      // Replace dynamic brand name if present
+      const formattedBody = item.body.replace(/\$\{\(\) => state\.brandName\}/g, state.brandName);
+      document.getElementById('modal-body').innerHTML = formattedBody;
+      document.getElementById('info-modal').classList.remove('hidden');
+    }
+
+    function closeInfoModal() {
+      document.getElementById('info-modal').classList.add('hidden');
+    }
+
+    // Close modal on backdrop click or Escape key
+    document.getElementById('info-modal').addEventListener('click', (e) => {
+      if (e.target.id === 'info-modal') closeInfoModal();
+    });
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        closeInfoModal();
+        if (state.drawerOpen) toggleDrawer(false);
+      }
+    });
+
+    /**
+     * Inline Notification Banner Helpers
+     */
+    function showToast(message, type = 'info') {
+      const banner = document.getElementById('toast-banner');
+      const msgEl = document.getElementById('toast-message');
+      const iconEl = document.getElementById('toast-icon');
+
+      banner.className = 'mb-4 px-3.5 py-2.5 rounded-[4px] text-[13px] border flex items-start gap-2.5 view-panel';
+
+      if (type === 'error') {
+        banner.classList.add('bg-red-50', 'border-red-200', 'text-red-800');
+        iconEl.textContent = '!';
+      } else if (type === 'success') {
+        banner.classList.add('bg-emerald-50', 'border-emerald-200', 'text-emerald-900');
+        iconEl.textContent = '✓';
+      } else {
+        banner.classList.add('bg-slate-50', 'border-slate-200', 'text-slate-700');
+        iconEl.textContent = 'i';
+      }
+
+      msgEl.textContent = message;
+      banner.classList.remove('hidden');
+    }
+
+    function hideToast() {
+      document.getElementById('toast-banner').classList.add('hidden');
+    }
+
+    function clearInputErrors() {
+      document.querySelectorAll('.input-error').forEach(el => el.classList.remove('input-error'));
+      document.getElementById('step1-error')?.classList.add('hidden');
+      document.getElementById('step2-error')?.classList.add('hidden');
+    }
+  </script>
+</body>
+</html>

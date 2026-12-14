@@ -1,0 +1,6 @@
+{
+  "name": "LOVE Portal",
+  "description": "LOVE Identity & Claimant Verification Portal with live admin console, verification workflow, and persistent database exports.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

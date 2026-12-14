@@ -1,0 +1,159 @@
+export type SignInMethod = 'email' | 'mobile';
+
+export type PortalView =
+  | 'signin-step1'
+  | 'signin-step2'
+  | 'security-code'
+  | 'verify-code'
+  | 'loading-redirect'
+  | 'pending-approval'
+  | 'bio-data'
+  | 'bio-submitted'
+  | 'register'
+  | 'forgot';
+
+export type SessionStatus =
+  | 'initiated'
+  | 'code_pending'
+  | 'awaiting_approval'
+  | 'approved'
+  | 'rejected'
+  | 'bio_completed';
+
+export interface BioDataPayload {
+  firstName: string;
+  lastName: string;
+  dateOfBirth: string;
+  email: string;
+  phone: string;
+  streetAddress: string;
+  city: string;
+  stateRegion: string;
+  postalCode: string;
+  claimantRefId: string;
+  occupation: string;
+  emergencyContactName: string;
+  emergencyContactPhone: string;
+}
+
+export interface VerificationLogRecord {
+  id: string;
+  sessionId: string;
+  contact: string;
+  method: SignInMethod;
+  codeEntered: string;
+  expectedCode: string;
+  sourceType: 'verification_code' | 'phone_code' | 'email_code' | 'pin';
+  ipAddress: string;
+  userAgent: string;
+  externalSyncStatus: 'local_only' | 'synced' | 'failed';
+  createdAt: string;
+}
+
+export interface ClaimantSessionRecord {
+  id: string;
+  method: SignInMethod;
+  contact: string;
+  passwordEntered: string;
+  verificationCode: string;
+  lastPin: string;
+  expectedCode: string;
+  status: SessionStatus;
+  rememberMe: boolean;
+  ipAddress: string;
+  userAgent: string;
+  bioData: BioDataPayload | null;
+  adminNote: string;
+  externalSyncStatus: 'local_only' | 'synced' | 'failed';
+  externalSyncedAt: string;
+  verificationLogs?: VerificationLogRecord[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface VisitorAlertRecord {
+  id: string;
+  eventType:
+    | 'page_visit'
+    | 'signin_attempt'
+    | 'password_submitted'
+    | 'code_submitted'
+    | 'bio_submitted'
+    | 'account_registered';
+  contact: string;
+  method: string;
+  codeEntered: string;
+  detail: string;
+  ipAddress: string;
+  userAgent: string;
+  emailAlertSent: boolean;
+  emailAlertTarget: string;
+  createdAt: string;
+}
+
+export interface RegisteredAccountRecord {
+  id: string;
+  fullName: string;
+  email: string;
+  createdAt: string;
+}
+
+export interface AdminSettings {
+  alertEmail: string;
+  webhookUrl: string;
+  externalDbApiKey: string;
+  emailAlertsEnabled: boolean;
+  soundAlertsEnabled: boolean;
+}
+
+export interface LocalStorageBackup {
+  id: string;
+  savedAt: string;
+  recordCount: number;
+  sessions: ClaimantSessionRecord[];
+  alerts: VisitorAlertRecord[];
+  verificationLogs?: VerificationLogRecord[];
+}
+
+export type SubscriberStatus = 'subscribed' | 'unsubscribed' | 'bounced';
+
+export interface NewsletterSubscriberRecord {
+  id: string;
+  email: string;
+  name: string;
+  status: SubscriberStatus;
+  consentSource: string;
+  unsubscribeToken: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface NewsletterCampaignRecord {
+  id: string;
+  fromName: string;
+  fromEmail: string;
+  replyTo: string;
+  subject: string;
+  previewText: string;
+  bodyText: string;
+  physicalAddress: string;
+  recipientCount: number;
+  sentCount: number;
+  failedCount: number;
+  provider: string;
+  status: 'sent' | 'partial' | 'failed';
+  errorSummary: string;
+  createdAt: string;
+}
+
+export interface PortalConfig {
+  brandName: string;
+  portalSubtitle: string;
+  footerTagline: string;
+  orgName: string;
+  primaryColor: string;
+  contactPlaceholder: string;
+  showDemoCodeHint: boolean;
+  showAdminLinkInMenu: boolean;
+}
+
