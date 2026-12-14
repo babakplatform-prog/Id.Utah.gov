@@ -16,7 +16,7 @@ import {
   validateUsernameOrEmail,
   validateVerificationCode,
 } from '../utils/portalLogic';
-import { apiUrl } from '../utils/apiClient';
+import { apiUrl, readApiJson } from '../utils/apiClient';
 import { InfoModal } from './InfoModal';
 import { PortalFooter } from './PortalFooter';
 import { PortalHeader, type ModalInfoKey } from './PortalHeader';
@@ -57,6 +57,7 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
 
   // Register state
   const [regName, setRegName] = useState('');
+  const [regUsername, setRegUsername] = useState('');
   const [regEmail, setRegEmail] = useState('');
   const [regPassword, setRegPassword] = useState('');
   const [showRegPassword, setShowRegPassword] = useState(false);
@@ -240,11 +241,12 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
         body: JSON.stringify({
           method: inferredMethod,
           contact: contactInput.trim(),
+          username: inferredMethod === 'username' ? contactInput.trim() : undefined,
           rememberMe,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
+      const { ok, data } = await readApiJson<{ error?: string; session?: { id: string; expectedCode: string } }>(res);
+      if (!ok || !data.session) {
         setToast({ message: data.error || 'Unable to start sign-in.', type: 'error' });
         return;
       }
@@ -254,8 +256,11 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
       sessionStorage.setItem(SESSION_STORAGE_KEY, data.session.id);
       setPasswordInput('');
       navigateTo('signin-step2');
-    } catch {
-      setToast({ message: 'Network error communicating with portal server.', type: 'error' });
+    } catch (err) {
+      setToast({
+        message: err instanceof Error ? err.message : 'Network error communicating with portal server.',
+        type: 'error',
+      });
     } finally {
       setIsSubmitting(false);
     }
@@ -279,16 +284,19 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
           password: passwordInput,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
+      const { ok, data } = await readApiJson<{ error?: string; session?: { expectedCode: string } }>(res);
+      if (!ok || !data.session) {
         setToast({ message: data.error || 'Unable to verify credentials.', type: 'error' });
         return;
       }
       setExpectedCode(data.session.expectedCode);
       setCodeInput('');
       navigateTo('security-code');
-    } catch {
-      setToast({ message: 'Network error verifying credentials.', type: 'error' });
+    } catch (err) {
+      setToast({
+        message: err instanceof Error ? err.message : 'Network error verifying credentials.',
+        type: 'error',
+      });
     } finally {
       setIsSubmitting(false);
     }
@@ -312,16 +320,21 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ sessionId }),
       });
-      if (res.ok) {
-        const data = await res.json();
+      const { ok, data } = await readApiJson<{ error?: string; session?: { expectedCode: string } }>(res);
+      if (ok && data.session) {
         setExpectedCode(data.session.expectedCode);
         setToast({
           message: `A new verification code was dispatched to ${maskContact(signInMethod, contactInput)}.`,
           type: 'success',
         });
+      } else {
+        setToast({ message: data.error || 'Failed to resend verification code.', type: 'error' });
       }
-    } catch {
-      setToast({ message: 'Failed to resend verification code.', type: 'error' });
+    } catch (err) {
+      setToast({
+        message: err instanceof Error ? err.message : 'Failed to resend verification code.',
+        type: 'error',
+      });
     }
   };
 
@@ -344,15 +357,18 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
           code: codeInput.trim(),
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
+      const { ok, data } = await readApiJson<{ error?: string }>(res);
+      if (!ok) {
         setToast({ message: data.error || 'Unable to submit verification code.', type: 'error' });
         return;
       }
       setRejectionNote('');
       navigateTo('loading-redirect');
-    } catch {
-      setToast({ message: 'Network error submitting verification code.', type: 'error' });
+    } catch (err) {
+      setToast({
+        message: err instanceof Error ? err.message : 'Network error submitting verification code.',
+        type: 'error',
+      });
     } finally {
       setIsSubmitting(false);
     }
@@ -377,14 +393,14 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
           bioData,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
+      const { ok, data } = await readApiJson<{ error?: string }>(res);
+      if (!ok) {
         setBioError(data.error || 'Unable to submit bio data.');
         return;
       }
       navigateTo('bio-submitted');
-    } catch {
-      setBioError('Network error submitting bio data.');
+    } catch (err) {
+      setBioError(err instanceof Error ? err.message : 'Network error submitting bio data.');
     } finally {
       setIsSubmitting(false);
     }
@@ -414,23 +430,35 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
       const res = await fetch(apiUrl('/api/auth/register'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ fullName: regName.trim(), email: regEmail.trim() }),
+        body: JSON.stringify({
+          fullName: regName.trim(),
+          username: regUsername.trim(),
+          email: regEmail.trim(),
+        }),
       });
-      if (res.ok) {
-        setSignInMethod('email');
-        setContactInput(regEmail.trim());
-        setRegName('');
-        setRegEmail('');
-        setRegPassword('');
-        setRegTerms(false);
-        navigateTo('signin-step1');
-        setToast({
-          message: `Account created for ${regEmail.trim()}. You may now sign in.`,
-          type: 'success',
-        });
+      const { ok, data } = await readApiJson<{ error?: string }>(res);
+      if (!ok) {
+        setToast({ message: data.error || 'Failed to create account.', type: 'error' });
+        return;
       }
-    } catch {
-      setToast({ message: 'Failed to create account.', type: 'error' });
+      const nextIdentifier = regUsername.trim() || regEmail.trim();
+      setSignInMethod(regUsername.trim() ? 'username' : 'email');
+      setContactInput(nextIdentifier);
+      setRegName('');
+      setRegUsername('');
+      setRegEmail('');
+      setRegPassword('');
+      setRegTerms(false);
+      navigateTo('signin-step1');
+      setToast({
+        message: `Account created for ${nextIdentifier}. You may now sign in.`,
+        type: 'success',
+      });
+    } catch (err) {
+      setToast({
+        message: err instanceof Error ? err.message : 'Failed to create account.',
+        type: 'error',
+      });
     } finally {
       setIsSubmitting(false);
     }
@@ -555,6 +583,9 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
                     className={`proto-input ${step1Error ? 'input-error' : ''}`}
                     placeholder={portalConfig.contactPlaceholder}
                     autoComplete="username"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
                     required
                   />
                   {step1Error && (
@@ -735,7 +766,11 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
 
                 <span className="flex-1 min-w-0 text-center leading-[1.3]">
                   <span className="block text-[12.5px] sm:text-[13px] font-normal">
-                    {signInMethod === 'mobile' ? 'Text code to' : 'Email code to'}
+                    {signInMethod === 'mobile'
+                      ? 'Text code to'
+                      : signInMethod === 'username'
+                      ? 'Send code to'
+                      : 'Email code to'}
                   </span>
                   <span className="block text-[12.5px] sm:text-[13px] font-normal truncate">
                     {maskContact(signInMethod, contactInput)}
@@ -770,7 +805,13 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
 
               <p className="text-[12.5px] sm:text-[13px] text-[#595959] leading-[1.55] mb-4">
                 Enter the security code sent to your{' '}
-                <strong>{signInMethod === 'email' ? 'email address' : 'mobile number'}</strong>{' '}
+                <strong>
+                  {signInMethod === 'mobile'
+                    ? 'mobile number'
+                    : signInMethod === 'username'
+                    ? 'account username'
+                    : 'email address'}
+                </strong>{' '}
                 (<span className="font-medium text-[#333333] break-all">{maskContact(signInMethod, contactInput)}</span>).
               </p>
 
@@ -784,7 +825,11 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
               <form onSubmit={handleVerifyCodeSubmit} noValidate>
                 <div className="mb-4">
                   <label htmlFor="verification-code" className="block text-[12px] font-semibold text-[#333333] mb-1">
-                    {signInMethod === 'email' ? 'Email Security Code' : 'SMS Security Code'}{' '}
+                    {signInMethod === 'mobile'
+                      ? 'SMS Security Code'
+                      : signInMethod === 'username'
+                      ? 'Account Security Code'
+                      : 'Email Security Code'}{' '}
                     <span className="text-[#C92A2A]">*</span>
                   </label>
                   <input
@@ -923,6 +968,23 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
                     className="proto-input"
                     placeholder="Alex Morgan"
                     required
+                  />
+                </div>
+
+                <div className="mb-3">
+                  <label htmlFor="reg-username" className="block text-[12px] font-semibold text-[#333333] mb-1">
+                    Username
+                  </label>
+                  <input
+                    type="text"
+                    id="reg-username"
+                    value={regUsername}
+                    onChange={(e) => setRegUsername(e.target.value)}
+                    className="proto-input"
+                    placeholder="alexmorgan820"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    spellCheck={false}
                   />
                 </div>
 

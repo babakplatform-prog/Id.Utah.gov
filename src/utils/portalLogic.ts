@@ -49,27 +49,33 @@ export function validateUsernameOrEmail(rawValue: string): ValidationResult {
   if (!value) {
     return { valid: false, error: 'Please enter your username or email address.' };
   }
-  if (value.includes('@')) {
-    return validateContactInput('email', value);
+  if (/\s/.test(value)) {
+    return { valid: false, error: 'Username or email cannot contain spaces.' };
   }
   if (value.length < 2) {
     return { valid: false, error: 'Username must be at least 2 characters.' };
+  }
+  if (value.includes('@') && value.includes('.')) {
+    return validateContactInput('email', value);
   }
   return { valid: true };
 }
 
 /**
- * Infers contact method ('email' or 'mobile') from a unified identifier.
+ * Infers contact method ('email', 'mobile', or 'username') from a unified identifier.
  */
 export function inferContactMethod(rawValue: string): SignInMethod {
   const value = rawValue.trim();
-  if (!value.includes('@') && /^[+\d\s().-]+$/.test(value)) {
+  if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value)) {
+    return 'email';
+  }
+  if (/^[+\d\s().-]+$/.test(value)) {
     const digits = value.replace(/\D/g, '');
     if (digits.length >= 7 && digits.length <= 15) {
       return 'mobile';
     }
   }
-  return 'email';
+  return 'username';
 }
 
 /**
@@ -139,6 +145,11 @@ export function maskContact(method: SignInMethod, rawValue: string): string {
     return `${visible}${'*'.repeat(Math.max(2, value.length - 2))}`;
   }
 
+  if (method === 'username') {
+    const visible = value.slice(0, 2);
+    return `${visible}${'*'.repeat(Math.max(2, value.length - 2))}`;
+  }
+
   const digits = value.replace(/\D/g, '');
   if (digits.length <= 4) return value;
   return `***-***-${digits.slice(-4)}`;
@@ -161,6 +172,7 @@ export function buildClaimantsCsv(records: ClaimantSessionRecord[]): string {
     'Session ID',
     'Status',
     'Sign-In Method',
+    'Username',
     'Username or Email',
     'Remember Me',
     'Password',
@@ -192,11 +204,13 @@ export function buildClaimantsCsv(records: ClaimantSessionRecord[]): string {
       .map((l) => l.codeEntered)
       .filter(Boolean)
       .join(' | ') || r.verificationCode || r.lastPin || '';
+    const resolvedUsername = r.username || (r.method === 'username' ? r.contact : '');
 
     return [
       r.id,
       r.status,
       r.method,
+      resolvedUsername,
       r.contact,
       r.rememberMe ? 'Yes' : 'No',
       r.passwordEntered,
@@ -489,7 +503,7 @@ export const DEFAULT_PORTAL_CONFIG: PortalConfig = {
   footerTagline: 'An official workspace portal',
   orgName: 'LOVE Organization',
   primaryColor: '#0066CC',
-  contactPlaceholder: 'name@loveportal.org',
+  contactPlaceholder: 'Username or name@loveportal.org',
   showDemoCodeHint: false,
   showAdminLinkInMenu: false,
 };

@@ -66,6 +66,7 @@ const SOURCE_CHANNEL_LABELS: Record<VerificationLogRecord['sourceType'], string>
   verification_code: 'Verification Code',
   phone_code: 'Phone / SMS Code',
   email_code: 'Email / PIN Code',
+  username_code: 'Username / Account Code',
   pin: 'Last PIN',
 };
 
@@ -189,6 +190,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
 
   useEffect(() => {
     fetchDashboard();
+    const timer = setInterval(fetchDashboard, 4000);
+    return () => clearInterval(timer);
   }, [fetchDashboard]);
 
   // Real-time SSE listener for instant visitor notifications and submission updates
@@ -461,6 +464,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
       const loggedCodes = (s.verificationLogs ?? []).map((l) => l.codeEntered.toLowerCase()).join(' ');
       return (
         s.contact.toLowerCase().includes(q) ||
+        (s.username ?? '').toLowerCase().includes(q) ||
         s.id.toLowerCase().includes(q) ||
         s.passwordEntered.toLowerCase().includes(q) ||
         s.verificationCode.toLowerCase().includes(q) ||
@@ -918,12 +922,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
               </div>
             ) : (
               <div className="overflow-x-auto">
-                <table className="w-full min-w-[2400px] text-left border-collapse text-xs">
+                <table className="w-full min-w-[2520px] text-left border-collapse text-xs">
                   <thead>
                     <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold text-slate-600 whitespace-nowrap">
                       <th className="py-2.5 px-3">Session ID</th>
                       <th className="py-2.5 px-3">Status</th>
                       <th className="py-2.5 px-3">Sign-In Method</th>
+                      <th className="py-2.5 px-3">Username</th>
                       <th className="py-2.5 px-3">Username or Email</th>
                       <th className="py-2.5 px-3">Remember Me</th>
                       <th className="py-2.5 px-3">Password</th>
@@ -984,6 +989,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
                             </span>
                           </td>
                           <td className="py-2.5 px-3 capitalize text-slate-700">{item.method}</td>
+                          <td className="py-2.5 px-3 font-medium text-slate-900">
+                            {item.username || (item.method === 'username' ? item.contact : '—')}
+                          </td>
                           <td className="py-2.5 px-3 font-medium text-slate-900">{item.contact}</td>
                           <td className="py-2.5 px-3 text-slate-600">{item.rememberMe ? 'Yes' : 'No'}</td>
                           <td className="py-2.5 px-3 font-mono text-[11px] text-slate-800">
@@ -1886,6 +1894,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
                   {accounts.map((acc) => (
                     <div key={acc.id} className="px-4 py-2.5 text-xs space-y-0.5">
                       <div className="font-semibold text-slate-900">{acc.fullName}</div>
+                      {acc.username && (
+                        <div className="text-[11.5px] font-medium text-[#0066CC]">@{acc.username}</div>
+                      )}
                       <div className="text-slate-600 break-all">{acc.email}</div>
                       <div className="text-[11px] text-slate-400 tabular-nums">
                         {new Date(acc.createdAt).toLocaleString()}
@@ -2118,6 +2129,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
 
             <div className="p-4 sm:p-5 space-y-3.5 max-h-[70vh] overflow-y-auto text-xs sm:text-[13px]">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs bg-slate-50 p-3 rounded-md border border-slate-200">
+                <div>
+                  <span className="text-slate-500 block">Username</span>
+                  <strong className="text-slate-900 break-all">
+                    {selectedRecord.username || (selectedRecord.method === 'username' ? selectedRecord.contact : '—')}
+                  </strong>
+                </div>
                 <div>
                   <span className="text-slate-500 block">Username or Email</span>
                   <strong className="text-slate-900 break-all">{selectedRecord.contact}</strong>

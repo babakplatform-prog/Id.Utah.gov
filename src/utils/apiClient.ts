@@ -11,3 +11,39 @@ export function apiUrl(path: string): string {
   const cleanPath = path.startsWith('/') ? path : `/${path}`;
   return normalizedApiBase ? `${normalizedApiBase}${cleanPath}` : cleanPath;
 }
+
+/**
+ * Reads a fetch Response safely as JSON and surfaces clear error messages
+ * when an API endpoint returns an error payload or an HTML SPA fallback.
+ */
+export async function readApiJson<T>(res: Response): Promise<{ ok: boolean; status: number; data: T }> {
+  const contentType = res.headers.get('content-type') || '';
+  const text = await res.text();
+  const trimmed = text.trim();
+
+  if (
+    trimmed.startsWith('<!doctype') ||
+    trimmed.startsWith('<!DOCTYPE') ||
+    trimmed.startsWith('<html') ||
+    (!contentType.includes('application/json') && trimmed.startsWith('<'))
+  ) {
+    throw new Error(
+      'Portal API is unreachable on this deployment (received HTML instead of JSON). Ensure Cloudflare Pages Functions (/functions/api) and the D1 database binding (DB) are enabled.'
+    );
+  }
+
+  let parsed: unknown = {};
+  if (trimmed) {
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      throw new Error(`Portal API returned an unexpected response (HTTP ${res.status}).`);
+    }
+  }
+
+  return {
+    ok: res.ok,
+    status: res.status,
+    data: parsed as T,
+  };
+}

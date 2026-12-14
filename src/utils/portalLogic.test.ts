@@ -31,12 +31,17 @@ test('validateContactInput handles email and mobile methods accurately', () => {
   assert.equal(validateContactInput('mobile', '').valid, false);
 });
 
-test('validateUsernameOrEmail accepts usernames, emails, and validates empty or malformed emails', () => {
+test('validateUsernameOrEmail accepts usernames, usernames with @, emails, and rejects malformed domain emails', () => {
   assert.equal(validateUsernameOrEmail('alexmorgan').valid, true);
+  assert.equal(validateUsernameOrEmail('Ronaldhoward820').valid, true);
+  assert.equal(validateUsernameOrEmail('olowo53287@5').valid, true);
   assert.equal(validateUsernameOrEmail('alex@loveportal.org').valid, true);
-  assert.equal(validateUsernameOrEmail('bad@email').valid, false);
+  assert.equal(validateUsernameOrEmail('bad@email.').valid, false);
+  assert.equal(validateUsernameOrEmail('bad name').valid, false);
   assert.equal(validateUsernameOrEmail('').valid, false);
   assert.equal(inferContactMethod('alex@loveportal.org'), 'email');
+  assert.equal(inferContactMethod('Ronaldhoward820'), 'username');
+  assert.equal(inferContactMethod('olowo53287@5'), 'username');
   assert.equal(inferContactMethod('+1 (555) 234-5678'), 'mobile');
 });
 
@@ -50,7 +55,7 @@ test('validateVerificationCode enforces 4-8 alphanumeric characters', () => {
 test('maskContact masks emails, usernames, and phone numbers cleanly', () => {
   assert.equal(maskContact('email', 'alex@loveportal.org'), 'al**@lo********.***');
   assert.equal(maskContact('email', 'robert.johnson@gmail.com'), 'ro************@gm***.***');
-  assert.equal(maskContact('email', 'alexmorgan'), 'al********');
+  assert.equal(maskContact('username', 'alexmorgan'), 'al********');
   assert.equal(maskContact('mobile', '+1 (555) 890-1234'), '***-***-1234');
 });
 

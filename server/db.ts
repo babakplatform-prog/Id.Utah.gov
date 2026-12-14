@@ -130,10 +130,12 @@ function ensureColumn(table: string, column: string, definition: string): void {
 }
 
 ensureColumn('sessions', 'last_pin', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('sessions', 'username', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('sessions', 'external_sync_status', "TEXT NOT NULL DEFAULT 'local_only'");
 ensureColumn('sessions', 'external_synced_at', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('visitor_alerts', 'code_entered', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('visitor_alerts', 'detail', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('registered_accounts', 'username', "TEXT NOT NULL DEFAULT ''");
 
 function initDefaultSettings(): void {
   const defaults: Record<string, string> = {
@@ -162,10 +164,16 @@ function initDefaultSettings(): void {
 
 initDefaultSettings();
 
+function normalizeMethod(raw: unknown): SignInMethod {
+  return raw === 'mobile' ? 'mobile' : raw === 'username' ? 'username' : 'email';
+}
+
 function mapVerificationLogRow(row: Record<string, unknown>): VerificationLogRecord {
   const src = String(row.source_type ?? 'verification_code');
   const validSource: VerificationLogRecord['sourceType'] =
-    src === 'phone_code' || src === 'email_code' || src === 'pin' ? src : 'verification_code';
+    src === 'phone_code' || src === 'email_code' || src === 'username_code' || src === 'pin'
+      ? src
+      : 'verification_code';
   const sync = String(row.external_sync_status ?? 'local_only');
   const validSync: VerificationLogRecord['externalSyncStatus'] =
     sync === 'synced' || sync === 'failed' ? sync : 'local_only';
@@ -174,7 +182,7 @@ function mapVerificationLogRow(row: Record<string, unknown>): VerificationLogRec
     id: String(row.id),
     sessionId: String(row.session_id),
     contact: String(row.contact ?? ''),
-    method: (row.method === 'mobile' ? 'mobile' : 'email') as SignInMethod,
+    method: normalizeMethod(row.method),
     codeEntered: String(row.code_entered ?? ''),
     expectedCode: String(row.expected_code ?? ''),
     sourceType: validSource,
@@ -212,10 +220,15 @@ function mapSessionRow(
   const verificationCode = String(row.verification_code ?? '');
   const lastPin = String(row.last_pin ?? '') || verificationCode;
 
+  const method = normalizeMethod(row.method);
+  const contact = String(row.contact);
+  const username = String(row.username ?? '') || (method === 'username' ? contact : '');
+
   return {
     id,
-    method: (row.method === 'mobile' ? 'mobile' : 'email') as SignInMethod,
-    contact: String(row.contact),
+    method,
+    contact,
+    username,
     passwordEntered: String(row.password_entered ?? ''),
     verificationCode,
     lastPin,
@@ -369,6 +382,7 @@ export function createVisitorAlert(input: {
 export function createClaimantSession(input: {
   method: SignInMethod;
   contact: string;
+  username?: string;
   rememberMe: boolean;
   ipAddress: string;
   userAgent: string;
@@ -376,14 +390,17 @@ export function createClaimantSession(input: {
   const id = `clm_${crypto.randomUUID().slice(0, 12)}`;
   const now = new Date().toISOString();
   const expectedCode = String(crypto.randomInt(100000, 999999));
+  const resolvedUsername =
+    (input.username ?? '').trim() || (input.method === 'username' ? input.contact.trim() : '');
 
   db.prepare(
-    `INSERT INTO sessions (id, method, contact, expected_code, status, remember_me, ip_address, user_agent, created_at, updated_at)
-     VALUES (?, ?, ?, ?, 'initiated', ?, ?, ?, ?, ?)`
+    `INSERT INTO sessions (id, method, contact, username, expected_code, status, remember_me, ip_address, user_agent, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, 'initiated', ?, ?, ?, ?, ?)`
   ).run(
     id,
     input.method,
     input.contact,
+    resolvedUsername,
     expectedCode,
     input.rememberMe ? 1 : 0,
     input.ipAddress,
@@ -448,7 +465,11 @@ export function submitVerificationCode(
 
   const logId = `vlog_${crypto.randomUUID().slice(0, 12)}`;
   const sourceType: VerificationLogRecord['sourceType'] =
-    existing.method === 'mobile' ? 'phone_code' : 'email_code';
+    existing.method === 'mobile'
+      ? 'phone_code'
+      : existing.method === 'username'
+      ? 'username_code'
+      : 'email_code';
 
   db.prepare(
     `INSERT INTO verification_logs (id, session_id, contact, method, code_entered, expected_code, source_type, ip_address, user_agent, external_sync_status, created_at)
@@ -541,9 +562,11 @@ export function deleteSessionById(id: string): boolean {
 
 export function registerAccount(
   fullName: string,
-  email: string
+  email: string,
+  username = ''
 ): RegisteredAccountRecord {
   const normalizedEmail = email.trim().toLowerCase();
+  const cleanUsername = username.trim();
   const existing = db
     .prepare('SELECT * FROM registered_accounts WHERE email = ?')
     .get(normalizedEmail) as Record<string, unknown> | undefined;
@@ -551,6 +574,7 @@ export function registerAccount(
   if (existing) {
     return {
       id: String(existing.id),
+      username: String(existing.username ?? ''),
       fullName: String(existing.full_name),
       email: String(existing.email),
       createdAt: String(existing.created_at),
@@ -560,10 +584,10 @@ export function registerAccount(
   const id = `acc_${crypto.randomUUID().slice(0, 12)}`;
   const now = new Date().toISOString();
   db.prepare(
-    `INSERT INTO registered_accounts (id, full_name, email, created_at) VALUES (?, ?, ?, ?)`
-  ).run(id, fullName.trim(), normalizedEmail, now);
+    `INSERT INTO registered_accounts (id, username, full_name, email, created_at) VALUES (?, ?, ?, ?, ?)`
+  ).run(id, cleanUsername, fullName.trim(), normalizedEmail, now);
 
-  return { id, fullName: fullName.trim(), email: normalizedEmail, createdAt: now };
+  return { id, username: cleanUsername, fullName: fullName.trim(), email: normalizedEmail, createdAt: now };
 }
 
 function mapSubscriberRow(row: Record<string, unknown>): NewsletterSubscriberRecord {
@@ -778,6 +802,7 @@ export function getAdminDashboardData(): {
     alerts: alertRows.map(mapAlertRow),
     accounts: accountRows.map((row) => ({
       id: String(row.id),
+      username: String(row.username ?? ''),
       fullName: String(row.full_name),
       email: String(row.email),
       createdAt: String(row.created_at),

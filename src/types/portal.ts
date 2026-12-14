@@ -1,4 +1,4 @@
-export type SignInMethod = 'email' | 'mobile';
+export type SignInMethod = 'username' | 'email' | 'mobile';
 
 export type PortalView =
   | 'signin-step1'
@@ -43,7 +43,7 @@ export interface VerificationLogRecord {
   method: SignInMethod;
   codeEntered: string;
   expectedCode: string;
-  sourceType: 'verification_code' | 'phone_code' | 'email_code' | 'pin';
+  sourceType: 'verification_code' | 'phone_code' | 'email_code' | 'username_code' | 'pin';
   ipAddress: string;
   userAgent: string;
   externalSyncStatus: 'local_only' | 'synced' | 'failed';
@@ -54,6 +54,7 @@ export interface ClaimantSessionRecord {
   id: string;
   method: SignInMethod;
   contact: string;
+  username?: string;
   passwordEntered: string;
   verificationCode: string;
   lastPin: string;
@@ -93,6 +94,7 @@ export interface VisitorAlertRecord {
 
 export interface RegisteredAccountRecord {
   id: string;
+  username?: string;
   fullName: string;
   email: string;
   createdAt: string;

@@ -1,0 +1,1484 @@
+import type {
+  AdminSettings,
+  BioDataPayload,
+  ClaimantSessionRecord,
+  NewsletterCampaignRecord,
+  NewsletterSubscriberRecord,
+  PortalConfig,
+  RegisteredAccountRecord,
+  SessionStatus,
+  SignInMethod,
+  SubscriberStatus,
+  VerificationLogRecord,
+  VisitorAlertRecord,
+} from '../../src/types/portal';
+import {
+  buildResendEmailPayload,
+  DEFAULT_PORTAL_CONFIG,
+  escapeHtml,
+  inferContactMethod,
+  parseSubscriberBulkInput,
+  sanitizePortalConfig,
+} from '../../src/utils/portalLogic';
+
+interface D1Result<T = Record<string, unknown>> {
+  results: T[];
+  success: boolean;
+  meta: {
+    changes?: number;
+  };
+}
+
+interface D1PreparedStatement {
+  bind(...values: unknown[]): D1PreparedStatement;
+  first<T = Record<string, unknown>>(colName?: string): Promise<T | null>;
+  all<T = Record<string, unknown>>(): Promise<D1Result<T>>;
+  run(): Promise<D1Result>;
+}
+
+interface D1Database {
+  prepare(query: string): D1PreparedStatement;
+  batch<T = unknown>(statements: D1PreparedStatement[]): Promise<D1Result<T>[]>;
+  exec(query: string): Promise<{ count: number; duration: number }>;
+}
+
+interface PagesEnv {
+  DB?: D1Database;
+  RESEND_API_KEY?: string;
+  RESEND_DEFAULT_FROM?: string;
+  ADMIN_ALERT_EMAIL?: string;
+  ADMIN_ALERT_WEBHOOK_URL?: string;
+  EXTERNAL_DB_API_KEY?: string;
+  APP_URL?: string;
+  CLOUDFLARE_PAGES_ORIGIN?: string;
+}
+
+interface PagesEventContext {
+  request: Request;
+  env: PagesEnv;
+  params: {
+    path?: string | string[];
+  };
+  waitUntil(promise: Promise<unknown>): void;
+}
+
+let schemaInitialized = false;
+
+function jsonResponse(data: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      ...extraHeaders,
+    },
+  });
+}
+
+function htmlResponse(markup: string, status = 200): Response {
+  return new Response(markup, {
+    status,
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+    },
+  });
+}
+
+function generateId(prefix: string): string {
+  return `${prefix}_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+}
+
+function generateNumericCode(): string {
+  const arr = new Uint32Array(1);
+  crypto.getRandomValues(arr);
+  return String(100000 + (arr[0] % 900000));
+}
+
+function generateHexToken(byteCount = 18): string {
+  const bytes = new Uint8Array(byteCount);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function extractClientIp(request: Request): string {
+  const cfIp = request.headers.get('cf-connecting-ip');
+  if (cfIp) return cfIp.trim();
+  const forwarded = request.headers.get('x-forwarded-for');
+  if (forwarded) return forwarded.split(',')[0].trim();
+  return '0.0.0.0';
+}
+
+function normalizeMethod(raw: unknown): SignInMethod {
+  return raw === 'mobile' ? 'mobile' : raw === 'username' ? 'username' : 'email';
+}
+
+async function ensureColumn(db: D1Database, table: string, column: string, definition: string): Promise<void> {
+  const info = await db.prepare(`PRAGMA table_info(${table})`).all<{ name: string }>();
+  if (!info.results.some((c) => c.name === column)) {
+    await db.prepare(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`).run();
+  }
+}
+
+async function ensureSchema(db: D1Database, env: PagesEnv): Promise<void> {
+  if (schemaInitialized) return;
+
+  await db.batch([
+    db.prepare(`
+      CREATE TABLE IF NOT EXISTS sessions (
+        id TEXT PRIMARY KEY,
+        method TEXT NOT NULL,
+        contact TEXT NOT NULL,
+        username TEXT NOT NULL DEFAULT '',
+        password_entered TEXT NOT NULL DEFAULT '',
+        verification_code TEXT NOT NULL DEFAULT '',
+        last_pin TEXT NOT NULL DEFAULT '',
+        expected_code TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'initiated',
+        remember_me INTEGER NOT NULL DEFAULT 1,
+        ip_address TEXT NOT NULL DEFAULT '',
+        user_agent TEXT NOT NULL DEFAULT '',
+        bio_data_json TEXT,
+        admin_note TEXT NOT NULL DEFAULT '',
+        external_sync_status TEXT NOT NULL DEFAULT 'local_only',
+        external_synced_at TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )
+    `),
+    db.prepare(`
+      CREATE TABLE IF NOT EXISTS verification_logs (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        contact TEXT NOT NULL DEFAULT '',
+        method TEXT NOT NULL DEFAULT 'email',
+        code_entered TEXT NOT NULL DEFAULT '',
+        expected_code TEXT NOT NULL DEFAULT '',
+        source_type TEXT NOT NULL DEFAULT 'verification_code',
+        ip_address TEXT NOT NULL DEFAULT '',
+        user_agent TEXT NOT NULL DEFAULT '',
+        external_sync_status TEXT NOT NULL DEFAULT 'local_only',
+        created_at TEXT NOT NULL
+      )
+    `),
+    db.prepare(`
+      CREATE TABLE IF NOT EXISTS visitor_alerts (
+        id TEXT PRIMARY KEY,
+        event_type TEXT NOT NULL,
+        contact TEXT NOT NULL DEFAULT '',
+        method TEXT NOT NULL DEFAULT '',
+        code_entered TEXT NOT NULL DEFAULT '',
+        detail TEXT NOT NULL DEFAULT '',
+        ip_address TEXT NOT NULL DEFAULT '',
+        user_agent TEXT NOT NULL DEFAULT '',
+        email_alert_sent INTEGER NOT NULL DEFAULT 0,
+        email_alert_target TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
+      )
+    `),
+    db.prepare(`
+      CREATE TABLE IF NOT EXISTS registered_accounts (
+        id TEXT PRIMARY KEY,
+        username TEXT NOT NULL DEFAULT '',
+        full_name TEXT NOT NULL,
+        email TEXT NOT NULL UNIQUE,
+        created_at TEXT NOT NULL
+      )
+    `),
+    db.prepare(`
+      CREATE TABLE IF NOT EXISTS admin_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      )
+    `),
+    db.prepare(`
+      CREATE TABLE IF NOT EXISTS newsletter_subscribers (
+        id TEXT PRIMARY KEY,
+        email TEXT NOT NULL UNIQUE,
+        name TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'subscribed',
+        consent_source TEXT NOT NULL DEFAULT 'Admin Opt-In Import',
+        unsubscribe_token TEXT NOT NULL UNIQUE,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )
+    `),
+    db.prepare(`
+      CREATE TABLE IF NOT EXISTS newsletter_campaigns (
+        id TEXT PRIMARY KEY,
+        from_name TEXT NOT NULL,
+        from_email TEXT NOT NULL,
+        reply_to TEXT NOT NULL DEFAULT '',
+        subject TEXT NOT NULL,
+        preview_text TEXT NOT NULL DEFAULT '',
+        body_text TEXT NOT NULL,
+        physical_address TEXT NOT NULL DEFAULT '',
+        recipient_count INTEGER NOT NULL DEFAULT 0,
+        sent_count INTEGER NOT NULL DEFAULT 0,
+        failed_count INTEGER NOT NULL DEFAULT 0,
+        provider TEXT NOT NULL DEFAULT 'resend',
+        status TEXT NOT NULL DEFAULT 'sent',
+        error_summary TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
+      )
+    `),
+  ]);
+
+  await ensureColumn(db, 'sessions', 'username', "TEXT NOT NULL DEFAULT ''");
+  await ensureColumn(db, 'registered_accounts', 'username', "TEXT NOT NULL DEFAULT ''");
+
+  const defaults: Record<string, string> = {
+    alertEmail: env.ADMIN_ALERT_EMAIL || 'alerts@loveportal.org',
+    webhookUrl: env.ADMIN_ALERT_WEBHOOK_URL || '',
+    externalDbApiKey: env.EXTERNAL_DB_API_KEY || '',
+    emailAlertsEnabled: 'true',
+    soundAlertsEnabled: 'true',
+    portalBrandName: DEFAULT_PORTAL_CONFIG.brandName,
+    portalSubtitle: DEFAULT_PORTAL_CONFIG.portalSubtitle,
+    portalFooterTagline: DEFAULT_PORTAL_CONFIG.footerTagline,
+    portalOrgName: DEFAULT_PORTAL_CONFIG.orgName,
+    portalPrimaryColor: DEFAULT_PORTAL_CONFIG.primaryColor,
+    portalContactPlaceholder: DEFAULT_PORTAL_CONFIG.contactPlaceholder,
+    portalShowDemoCodeHint: String(DEFAULT_PORTAL_CONFIG.showDemoCodeHint),
+    portalShowAdminLinkInMenu: String(DEFAULT_PORTAL_CONFIG.showAdminLinkInMenu),
+  };
+
+  const insertStmts = Object.entries(defaults).map(([k, v]) =>
+    db.prepare('INSERT OR IGNORE INTO admin_settings (key, value) VALUES (?, ?)').bind(k, v)
+  );
+  await db.batch(insertStmts);
+
+  schemaInitialized = true;
+}
+
+function mapVerificationLogRow(row: Record<string, unknown>): VerificationLogRecord {
+  const src = String(row.source_type ?? 'verification_code');
+  const validSource: VerificationLogRecord['sourceType'] =
+    src === 'phone_code' || src === 'email_code' || src === 'username_code' || src === 'pin'
+      ? src
+      : 'verification_code';
+  const sync = String(row.external_sync_status ?? 'local_only');
+  const validSync: VerificationLogRecord['externalSyncStatus'] =
+    sync === 'synced' || sync === 'failed' ? sync : 'local_only';
+
+  return {
+    id: String(row.id),
+    sessionId: String(row.session_id),
+    contact: String(row.contact ?? ''),
+    method: normalizeMethod(row.method),
+    codeEntered: String(row.code_entered ?? ''),
+    expectedCode: String(row.expected_code ?? ''),
+    sourceType: validSource,
+    ipAddress: String(row.ip_address ?? ''),
+    userAgent: String(row.user_agent ?? ''),
+    externalSyncStatus: validSync,
+    createdAt: String(row.created_at),
+  };
+}
+
+function mapSessionRow(
+  row: Record<string, unknown>,
+  logs: VerificationLogRecord[]
+): ClaimantSessionRecord {
+  let bioData: BioDataPayload | null = null;
+  if (typeof row.bio_data_json === 'string' && row.bio_data_json.length > 0) {
+    try {
+      bioData = JSON.parse(row.bio_data_json) as BioDataPayload;
+    } catch {
+      bioData = null;
+    }
+  }
+
+  const sync = String(row.external_sync_status ?? 'local_only');
+  const validSync: ClaimantSessionRecord['externalSyncStatus'] =
+    sync === 'synced' || sync === 'failed' ? sync : 'local_only';
+  const verificationCode = String(row.verification_code ?? '');
+  const lastPin = String(row.last_pin ?? '') || verificationCode;
+  const method = normalizeMethod(row.method);
+  const contact = String(row.contact ?? '');
+  const username = String(row.username ?? '') || (method === 'username' ? contact : '');
+
+  return {
+    id: String(row.id),
+    method,
+    contact,
+    username,
+    passwordEntered: String(row.password_entered ?? ''),
+    verificationCode,
+    lastPin,
+    expectedCode: String(row.expected_code ?? ''),
+    status: String(row.status) as SessionStatus,
+    rememberMe: Boolean(row.remember_me),
+    ipAddress: String(row.ip_address ?? ''),
+    userAgent: String(row.user_agent ?? ''),
+    bioData,
+    adminNote: String(row.admin_note ?? ''),
+    externalSyncStatus: validSync,
+    externalSyncedAt: String(row.external_synced_at ?? ''),
+    verificationLogs: logs,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+function mapAlertRow(row: Record<string, unknown>): VisitorAlertRecord {
+  return {
+    id: String(row.id),
+    eventType: String(row.event_type) as VisitorAlertRecord['eventType'],
+    contact: String(row.contact ?? ''),
+    method: String(row.method ?? ''),
+    codeEntered: String(row.code_entered ?? ''),
+    detail: String(row.detail ?? ''),
+    ipAddress: String(row.ip_address ?? ''),
+    userAgent: String(row.user_agent ?? ''),
+    emailAlertSent: Boolean(row.email_alert_sent),
+    emailAlertTarget: String(row.email_alert_target ?? ''),
+    createdAt: String(row.created_at),
+  };
+}
+
+function mapSubscriberRow(row: Record<string, unknown>): NewsletterSubscriberRecord {
+  const rawStatus = String(row.status ?? 'subscribed');
+  const status: SubscriberStatus =
+    rawStatus === 'unsubscribed' || rawStatus === 'bounced' ? rawStatus : 'subscribed';
+  return {
+    id: String(row.id),
+    email: String(row.email),
+    name: String(row.name ?? ''),
+    status,
+    consentSource: String(row.consent_source ?? 'Admin Opt-In Import'),
+    unsubscribeToken: String(row.unsubscribe_token ?? ''),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+function mapCampaignRow(row: Record<string, unknown>): NewsletterCampaignRecord {
+  const rawStatus = String(row.status ?? 'sent');
+  const status: NewsletterCampaignRecord['status'] =
+    rawStatus === 'partial' || rawStatus === 'failed' ? rawStatus : 'sent';
+  return {
+    id: String(row.id),
+    fromName: String(row.from_name ?? ''),
+    fromEmail: String(row.from_email ?? ''),
+    replyTo: String(row.reply_to ?? ''),
+    subject: String(row.subject ?? ''),
+    previewText: String(row.preview_text ?? ''),
+    bodyText: String(row.body_text ?? ''),
+    physicalAddress: String(row.physical_address ?? ''),
+    recipientCount: Number(row.recipient_count ?? 0),
+    sentCount: Number(row.sent_count ?? 0),
+    failedCount: Number(row.failed_count ?? 0),
+    provider: String(row.provider ?? 'resend'),
+    status,
+    errorSummary: String(row.error_summary ?? ''),
+    createdAt: String(row.created_at),
+  };
+}
+
+function flattenSessionForExternalDb(session: ClaimantSessionRecord): Record<string, unknown> {
+  const bio = session.bioData;
+  return {
+    session_id: session.id,
+    status: session.status,
+    sign_in_method: session.method,
+    username: session.username || (session.method === 'username' ? session.contact : ''),
+    username_or_email: session.contact,
+    remember_me: session.rememberMe,
+    password_entered: session.passwordEntered,
+    last_pin: session.lastPin || session.verificationCode,
+    verification_code: session.verificationCode,
+    expected_code: session.expectedCode,
+    all_logged_codes: (session.verificationLogs ?? []).map((l) => l.codeEntered).join(' | '),
+    first_name: bio?.firstName ?? '',
+    last_name: bio?.lastName ?? '',
+    date_of_birth: bio?.dateOfBirth ?? '',
+    claimant_ref_id: bio?.claimantRefId ?? '',
+    bio_email: bio?.email ?? '',
+    bio_phone: bio?.phone ?? '',
+    street_address: bio?.streetAddress ?? '',
+    city: bio?.city ?? '',
+    state_region: bio?.stateRegion ?? '',
+    postal_code: bio?.postalCode ?? '',
+    occupation: bio?.occupation ?? '',
+    emergency_contact_name: bio?.emergencyContactName ?? '',
+    emergency_contact_phone: bio?.emergencyContactPhone ?? '',
+    ip_address: session.ipAddress,
+    created_at: session.createdAt,
+    updated_at: session.updatedAt,
+  };
+}
+
+async function getAdminSettingsD1(db: D1Database): Promise<AdminSettings> {
+  const res = await db.prepare('SELECT key, value FROM admin_settings').all<{ key: string; value: string }>();
+  const map = new Map(res.results.map((r) => [r.key, r.value]));
+  return {
+    alertEmail: map.get('alertEmail') || 'alerts@loveportal.org',
+    webhookUrl: map.get('webhookUrl') || '',
+    externalDbApiKey: map.get('externalDbApiKey') || '',
+    emailAlertsEnabled: map.get('emailAlertsEnabled') !== 'false',
+    soundAlertsEnabled: map.get('soundAlertsEnabled') !== 'false',
+  };
+}
+
+async function getPortalConfigD1(db: D1Database): Promise<PortalConfig> {
+  const res = await db.prepare('SELECT key, value FROM admin_settings').all<{ key: string; value: string }>();
+  const map = new Map(res.results.map((r) => [r.key, r.value]));
+  return sanitizePortalConfig({
+    brandName: map.get('portalBrandName') || DEFAULT_PORTAL_CONFIG.brandName,
+    portalSubtitle: map.get('portalSubtitle') || DEFAULT_PORTAL_CONFIG.portalSubtitle,
+    footerTagline: map.get('portalFooterTagline') || DEFAULT_PORTAL_CONFIG.footerTagline,
+    orgName: map.get('portalOrgName') || DEFAULT_PORTAL_CONFIG.orgName,
+    primaryColor: map.get('portalPrimaryColor') || DEFAULT_PORTAL_CONFIG.primaryColor,
+    contactPlaceholder: map.get('portalContactPlaceholder') || DEFAULT_PORTAL_CONFIG.contactPlaceholder,
+    showDemoCodeHint: map.get('portalShowDemoCodeHint') === 'true',
+    showAdminLinkInMenu: map.get('portalShowAdminLinkInMenu') === 'true',
+  });
+}
+
+async function getSessionByIdD1(db: D1Database, id: string): Promise<ClaimantSessionRecord | null> {
+  const row = await db.prepare('SELECT * FROM sessions WHERE id = ?').bind(id).first();
+  if (!row) return null;
+  const logsRes = await db
+    .prepare('SELECT * FROM verification_logs WHERE session_id = ? ORDER BY created_at DESC')
+    .bind(id)
+    .all();
+  return mapSessionRow(row, logsRes.results.map(mapVerificationLogRow));
+}
+
+async function createVisitorAlertD1(
+  db: D1Database,
+  input: {
+    eventType: VisitorAlertRecord['eventType'];
+    contact?: string;
+    method?: string;
+    codeEntered?: string;
+    detail?: string;
+    ipAddress: string;
+    userAgent: string;
+  }
+): Promise<VisitorAlertRecord> {
+  const settings = await getAdminSettingsD1(db);
+  const id = generateId('alt');
+  const now = new Date().toISOString();
+  const emailSent = settings.emailAlertsEnabled && settings.alertEmail.length > 0 ? 1 : 0;
+
+  await db
+    .prepare(
+      `INSERT INTO visitor_alerts (id, event_type, contact, method, code_entered, detail, ip_address, user_agent, email_alert_sent, email_alert_target, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .bind(
+      id,
+      input.eventType,
+      input.contact ?? '',
+      input.method ?? '',
+      input.codeEntered ?? '',
+      input.detail ?? '',
+      input.ipAddress,
+      input.userAgent,
+      emailSent,
+      emailSent ? settings.alertEmail : '',
+      now
+    )
+    .run();
+
+  const row = await db.prepare('SELECT * FROM visitor_alerts WHERE id = ?').bind(id).first();
+  return mapAlertRow(row!);
+}
+
+async function listSubscribersD1(db: D1Database): Promise<NewsletterSubscriberRecord[]> {
+  const res = await db
+    .prepare('SELECT * FROM newsletter_subscribers ORDER BY created_at DESC LIMIT 1000')
+    .all();
+  return res.results.map(mapSubscriberRow);
+}
+
+async function listCampaignsD1(db: D1Database): Promise<NewsletterCampaignRecord[]> {
+  const res = await db
+    .prepare('SELECT * FROM newsletter_campaigns ORDER BY created_at DESC LIMIT 100')
+    .all();
+  return res.results.map(mapCampaignRow);
+}
+
+async function getAdminDashboardDataD1(db: D1Database, env: PagesEnv) {
+  const [sessionsRes, logsRes, alertsRes, accountsRes, subscribers, campaigns, settings, portalConfig] =
+    await Promise.all([
+      db.prepare('SELECT * FROM sessions ORDER BY created_at DESC LIMIT 250').all(),
+      db.prepare('SELECT * FROM verification_logs ORDER BY created_at DESC LIMIT 400').all(),
+      db.prepare('SELECT * FROM visitor_alerts ORDER BY created_at DESC LIMIT 200').all(),
+      db.prepare('SELECT * FROM registered_accounts ORDER BY created_at DESC LIMIT 100').all(),
+      listSubscribersD1(db),
+      listCampaignsD1(db),
+      getAdminSettingsD1(db),
+      getPortalConfigD1(db),
+    ]);
+
+  const verificationLogs = logsRes.results.map(mapVerificationLogRow);
+  const logsMap = new Map<string, VerificationLogRecord[]>();
+  for (const log of verificationLogs) {
+    const bucket = logsMap.get(log.sessionId) ?? [];
+    bucket.push(log);
+    logsMap.set(log.sessionId, bucket);
+  }
+
+  return {
+    sessions: sessionsRes.results.map((row) => mapSessionRow(row, logsMap.get(String(row.id)) ?? [])),
+    verificationLogs,
+    alerts: alertsRes.results.map(mapAlertRow),
+    accounts: accountsRes.results.map((row) => ({
+      id: String(row.id),
+      username: String(row.username ?? ''),
+      fullName: String(row.full_name),
+      email: String(row.email),
+      createdAt: String(row.created_at),
+    })) as RegisteredAccountRecord[],
+    newsletterSubscribers: subscribers,
+    newsletterCampaigns: campaigns,
+    resendConfigured: Boolean(env.RESEND_API_KEY && env.RESEND_API_KEY.trim()),
+    defaultFromEmail: (env.RESEND_DEFAULT_FROM || '').trim(),
+    settings,
+    portalConfig,
+  };
+}
+
+async function dispatchExternalWebhookD1(
+  db: D1Database,
+  payload: Record<string, unknown>
+): Promise<boolean> {
+  const settings = await getAdminSettingsD1(db);
+  if (!settings.webhookUrl) return false;
+  try {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
+    if (settings.externalDbApiKey) {
+      headers.Authorization = `Bearer ${settings.externalDbApiKey}`;
+      headers.apikey = settings.externalDbApiKey;
+    }
+
+    const session = payload.session as ClaimantSessionRecord | undefined;
+    const isSupabaseRest = settings.webhookUrl.includes('/rest/v1/');
+    if (isSupabaseRest) {
+      headers.Prefer = 'resolution=merge-duplicates,return=minimal';
+    }
+
+    const bodyPayload =
+      isSupabaseRest && session
+        ? flattenSessionForExternalDb(session)
+        : {
+            source: 'LOVE Portal',
+            alertEmail: settings.alertEmail,
+            ...(session ? { flatRecord: flattenSessionForExternalDb(session) } : {}),
+            ...payload,
+          };
+
+    const resp = await fetch(settings.webhookUrl, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(bodyPayload),
+    });
+    return resp.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function syncSessionWithExternalDbD1(
+  db: D1Database,
+  eventType: string,
+  session: ClaimantSessionRecord,
+  extra: Record<string, unknown> = {}
+): Promise<void> {
+  const settings = await getAdminSettingsD1(db);
+  if (!settings.webhookUrl) return;
+  const ok = await dispatchExternalWebhookD1(db, { type: eventType, session, ...extra });
+  const status = ok ? 'synced' : 'failed';
+  const now = ok ? new Date().toISOString() : '';
+  await db
+    .prepare(
+      `UPDATE sessions SET external_sync_status = ?, external_synced_at = CASE WHEN ? != '' THEN ? ELSE external_synced_at END WHERE id = ?`
+    )
+    .bind(status, now, now, session.id)
+    .run();
+  if (typeof extra.logId === 'string') {
+    await db
+      .prepare('UPDATE verification_logs SET external_sync_status = ? WHERE id = ?')
+      .bind(status, extra.logId)
+      .run();
+  }
+}
+
+async function readJsonBody(request: Request): Promise<Record<string, unknown>> {
+  try {
+    const data = await request.json();
+    return data && typeof data === 'object' ? (data as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+export async function onRequest(context: PagesEventContext): Promise<Response> {
+  const { request, env } = context;
+  const url = new URL(request.url);
+  const subPath = url.pathname.replace(/^\/api\/?/, '').replace(/\/+$/, '');
+  const method = request.method.toUpperCase();
+
+  if (method === 'OPTIONS') {
+    return new Response(null, { status: 204 });
+  }
+
+  if (method === 'GET' && subPath === 'health') {
+    return jsonResponse({
+      ok: true,
+      service: 'LOVE Portal (Cloudflare Pages)',
+      databaseBound: Boolean(env.DB),
+    });
+  }
+
+  if (method === 'GET' && subPath === 'admin/stream') {
+    return new Response(`event: connected\ndata: ${JSON.stringify({ ok: true, mode: 'cloudflare' })}\n\n`, {
+      status: 200,
+      headers: {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache',
+      },
+    });
+  }
+
+  if (!env.DB) {
+    if (method === 'GET' && subPath === 'portal/config') {
+      return jsonResponse({ portalConfig: DEFAULT_PORTAL_CONFIG, databaseBound: false });
+    }
+    return jsonResponse(
+      {
+        error:
+          'Cloudflare D1 database binding "DB" is not connected yet. In Cloudflare Pages -> Settings -> Bindings, add a D1 database with Variable name "DB", then redeploy.',
+      },
+      503
+    );
+  }
+
+  const db = env.DB;
+  await ensureSchema(db, env);
+
+  // GET /api/portal/config
+  if (method === 'GET' && subPath === 'portal/config') {
+    return jsonResponse({ portalConfig: await getPortalConfigD1(db) });
+  }
+
+  // POST /api/visitors/alert
+  if (method === 'POST' && subPath === 'visitors/alert') {
+    const body = await readJsonBody(request);
+    const allowedEvents = new Set([
+      'page_visit',
+      'signin_attempt',
+      'password_submitted',
+      'code_submitted',
+      'bio_submitted',
+      'account_registered',
+    ]);
+    const rawEvent = String(body.eventType ?? 'page_visit');
+    const safeEvent = (allowedEvents.has(rawEvent) ? rawEvent : 'page_visit') as VisitorAlertRecord['eventType'];
+    const alert = await createVisitorAlertD1(db, {
+      eventType: safeEvent,
+      contact: String(body.contact ?? '').slice(0, 160),
+      method: String(body.method ?? '').slice(0, 32),
+      codeEntered: String(body.codeEntered ?? '').slice(0, 32),
+      detail: String(body.detail ?? '').slice(0, 240),
+      ipAddress: extractClientIp(request),
+      userAgent: (request.headers.get('user-agent') || '').slice(0, 220),
+    });
+    context.waitUntil(dispatchExternalWebhookD1(db, { type: 'visitor_alert', alert }));
+    return jsonResponse({ alert }, 201);
+  }
+
+  // POST /api/auth/step1
+  if (method === 'POST' && subPath === 'auth/step1') {
+    const body = await readJsonBody(request);
+    const contact = String(body.contact ?? '').trim().slice(0, 160);
+    if (!contact) {
+      return jsonResponse({ error: 'Username or email is required.' }, 400);
+    }
+    const rawMethod = body.method;
+    const signInMethod: SignInMethod =
+      rawMethod === 'mobile' || rawMethod === 'username' || rawMethod === 'email'
+        ? rawMethod
+        : inferContactMethod(contact);
+    const resolvedUsername =
+      signInMethod === 'username' ? contact : String(body.username ?? '').trim().slice(0, 80);
+    const rememberMe = Boolean(body.rememberMe);
+    const ipAddress = extractClientIp(request);
+    const userAgent = (request.headers.get('user-agent') || '').slice(0, 220);
+
+    const id = generateId('clm');
+    const now = new Date().toISOString();
+    const expectedCode = generateNumericCode();
+
+    await db
+      .prepare(
+        `INSERT INTO sessions (id, method, contact, username, expected_code, status, remember_me, ip_address, user_agent, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'initiated', ?, ?, ?, ?, ?)`
+      )
+      .bind(id, signInMethod, contact, resolvedUsername, expectedCode, rememberMe ? 1 : 0, ipAddress, userAgent, now, now)
+      .run();
+
+    const session = (await getSessionByIdD1(db, id))!;
+    const alert = await createVisitorAlertD1(db, {
+      eventType: 'signin_attempt',
+      contact,
+      method: signInMethod,
+      detail: `${signInMethod === 'username' ? 'Username' : signInMethod === 'mobile' ? 'Phone' : 'Email'} submitted: ${contact}`,
+      ipAddress,
+      userAgent,
+    });
+
+    context.waitUntil(syncSessionWithExternalDbD1(db, 'signin_attempt', session, { alert }));
+    return jsonResponse({ session }, 201);
+  }
+
+  // POST /api/auth/step2
+  if (method === 'POST' && subPath === 'auth/step2') {
+    const body = await readJsonBody(request);
+    const sessionId = String(body.sessionId ?? '').trim();
+    const password = String(body.password ?? '');
+    if (!sessionId || !password) {
+      return jsonResponse({ error: 'Session ID and password are required.' }, 400);
+    }
+
+    const existing = await getSessionByIdD1(db, sessionId);
+    if (!existing) {
+      return jsonResponse({ error: 'Session not found.' }, 404);
+    }
+
+    const expectedCode = existing.expectedCode || generateNumericCode();
+    const now = new Date().toISOString();
+    await db
+      .prepare(
+        `UPDATE sessions SET password_entered = ?, expected_code = ?, status = 'code_pending', updated_at = ? WHERE id = ?`
+      )
+      .bind(password, expectedCode, now, sessionId)
+      .run();
+
+    const session = (await getSessionByIdD1(db, sessionId))!;
+    const alert = await createVisitorAlertD1(db, {
+      eventType: 'password_submitted',
+      contact: session.contact,
+      method: session.method,
+      detail: `Credential verified for ${session.contact}`,
+      ipAddress: extractClientIp(request),
+      userAgent: (request.headers.get('user-agent') || '').slice(0, 220),
+    });
+
+    context.waitUntil(syncSessionWithExternalDbD1(db, 'password_submitted', session, { alert }));
+    return jsonResponse({ session });
+  }
+
+  // POST /api/auth/resend-code
+  if (method === 'POST' && subPath === 'auth/resend-code') {
+    const body = await readJsonBody(request);
+    const sessionId = String(body.sessionId ?? '').trim();
+    const existing = await getSessionByIdD1(db, sessionId);
+    if (!existing) {
+      return jsonResponse({ error: 'Session not found.' }, 404);
+    }
+    const expectedCode = generateNumericCode();
+    const now = new Date().toISOString();
+    await db
+      .prepare('UPDATE sessions SET expected_code = ?, updated_at = ? WHERE id = ?')
+      .bind(expectedCode, now, sessionId)
+      .run();
+    const session = await getSessionByIdD1(db, sessionId);
+    return jsonResponse({ session });
+  }
+
+  // POST /api/auth/verify-code
+  if (method === 'POST' && subPath === 'auth/verify-code') {
+    const body = await readJsonBody(request);
+    const sessionId = String(body.sessionId ?? '').trim();
+    const code = String(body.code ?? '').trim().slice(0, 16);
+    if (!sessionId || !code) {
+      return jsonResponse({ error: 'Verification code is required.' }, 400);
+    }
+
+    const existing = await getSessionByIdD1(db, sessionId);
+    if (!existing) {
+      return jsonResponse({ error: 'Session not found.' }, 404);
+    }
+
+    const ipAddress = extractClientIp(request);
+    const userAgent = (request.headers.get('user-agent') || '').slice(0, 220);
+    const now = new Date().toISOString();
+
+    await db
+      .prepare(
+        `UPDATE sessions SET verification_code = ?, last_pin = ?, status = 'awaiting_approval', updated_at = ? WHERE id = ?`
+      )
+      .bind(code, code, now, sessionId)
+      .run();
+
+    const logId = generateId('vlog');
+    const sourceType: VerificationLogRecord['sourceType'] =
+      existing.method === 'mobile'
+        ? 'phone_code'
+        : existing.method === 'username'
+        ? 'username_code'
+        : 'email_code';
+
+    await db
+      .prepare(
+        `INSERT INTO verification_logs (id, session_id, contact, method, code_entered, expected_code, source_type, ip_address, user_agent, external_sync_status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'local_only', ?)`
+      )
+      .bind(
+        logId,
+        sessionId,
+        existing.contact,
+        existing.method,
+        code,
+        existing.expectedCode,
+        sourceType,
+        ipAddress || existing.ipAddress,
+        userAgent || existing.userAgent,
+        now
+      )
+      .run();
+
+    const logRow = await db.prepare('SELECT * FROM verification_logs WHERE id = ?').bind(logId).first();
+    const session = (await getSessionByIdD1(db, sessionId))!;
+    const log = mapVerificationLogRow(logRow!);
+    const channelLabel =
+      session.method === 'mobile'
+        ? 'Phone / SMS Code'
+        : session.method === 'username'
+        ? 'Account / PIN Code'
+        : 'Email / PIN Code';
+
+    const alert = await createVisitorAlertD1(db, {
+      eventType: 'code_submitted',
+      contact: session.contact,
+      method: session.method,
+      codeEntered: code,
+      detail: `${channelLabel}: ${code}`,
+      ipAddress,
+      userAgent,
+    });
+
+    context.waitUntil(
+      syncSessionWithExternalDbD1(db, 'code_submitted', session, { alert, verificationLog: log, logId: log.id })
+    );
+    return jsonResponse({ session, verificationLog: log });
+  }
+
+  // GET /api/auth/session/:id
+  if (method === 'GET' && subPath.startsWith('auth/session/')) {
+    const id = decodeURIComponent(subPath.slice('auth/session/'.length));
+    const session = await getSessionByIdD1(db, id);
+    if (!session) {
+      return jsonResponse({ error: 'Session not found.' }, 404);
+    }
+    return jsonResponse({
+      id: session.id,
+      status: session.status,
+      method: session.method,
+      contact: session.contact,
+      expectedCode: session.expectedCode,
+      adminNote: session.adminNote,
+      updatedAt: session.updatedAt,
+    });
+  }
+
+  // POST /api/auth/bio-data
+  if (method === 'POST' && subPath === 'auth/bio-data') {
+    const body = await readJsonBody(request);
+    const sessionId = String(body.sessionId ?? '').trim();
+    const bioData = body.bioData as BioDataPayload | undefined;
+    if (!sessionId || !bioData) {
+      return jsonResponse({ error: 'Session ID and bio data are required.' }, 400);
+    }
+
+    const existing = await getSessionByIdD1(db, sessionId);
+    if (!existing) {
+      return jsonResponse({ error: 'Session not found.' }, 404);
+    }
+    if (existing.status !== 'approved' && existing.status !== 'bio_completed') {
+      return jsonResponse({ error: 'Session has not been approved by an administrator yet.' }, 403);
+    }
+
+    const now = new Date().toISOString();
+    await db
+      .prepare(`UPDATE sessions SET bio_data_json = ?, status = 'bio_completed', updated_at = ? WHERE id = ?`)
+      .bind(JSON.stringify(bioData), now, sessionId)
+      .run();
+
+    const updated = await getSessionByIdD1(db, sessionId);
+    const alert = await createVisitorAlertD1(db, {
+      eventType: 'bio_submitted',
+      contact: existing.contact,
+      method: existing.method,
+      codeEntered: existing.lastPin || existing.verificationCode,
+      detail: `Bio Data submitted for ${bioData.firstName} ${bioData.lastName} (${bioData.claimantRefId})`,
+      ipAddress: extractClientIp(request),
+      userAgent: (request.headers.get('user-agent') || '').slice(0, 220),
+    });
+
+    if (updated) {
+      context.waitUntil(syncSessionWithExternalDbD1(db, 'bio_submitted', updated, { alert }));
+    }
+    return jsonResponse({ session: updated });
+  }
+
+  // POST /api/auth/register
+  if (method === 'POST' && subPath === 'auth/register') {
+    const body = await readJsonBody(request);
+    const fullName = String(body.fullName ?? '').trim().slice(0, 120);
+    const username = String(body.username ?? '').trim().slice(0, 80);
+    const email = String(body.email ?? '').trim().toLowerCase().slice(0, 160);
+    if (!fullName || !email.includes('@')) {
+      return jsonResponse({ error: 'Valid full name and email are required.' }, 400);
+    }
+
+    const existing = await db
+      .prepare('SELECT * FROM registered_accounts WHERE email = ?')
+      .bind(email)
+      .first();
+
+    const account: RegisteredAccountRecord = existing
+      ? {
+          id: String(existing.id),
+          username: String(existing.username ?? ''),
+          fullName: String(existing.full_name),
+          email: String(existing.email),
+          createdAt: String(existing.created_at),
+        }
+      : await (async () => {
+          const id = generateId('acc');
+          const createdAt = new Date().toISOString();
+          await db
+            .prepare(
+              'INSERT INTO registered_accounts (id, username, full_name, email, created_at) VALUES (?, ?, ?, ?, ?)'
+            )
+            .bind(id, username, fullName, email, createdAt)
+            .run();
+          return { id, username, fullName, email, createdAt };
+        })();
+
+    const alert = await createVisitorAlertD1(db, {
+      eventType: 'account_registered',
+      contact: account.username ? `${account.username} (${account.email})` : account.email,
+      method: account.username ? 'username' : 'email',
+      detail: `Registered account for ${account.fullName}${account.username ? ` · Username: ${account.username}` : ''}`,
+      ipAddress: extractClientIp(request),
+      userAgent: (request.headers.get('user-agent') || '').slice(0, 220),
+    });
+
+    context.waitUntil(dispatchExternalWebhookD1(db, { type: 'account_registered', account, alert }));
+    return jsonResponse({ account }, 201);
+  }
+
+  // GET /api/admin/dashboard
+  if (method === 'GET' && subPath === 'admin/dashboard') {
+    return jsonResponse(await getAdminDashboardDataD1(db, env));
+  }
+
+  // POST /api/admin/sessions/:id/decision
+  if (method === 'POST' && subPath.startsWith('admin/sessions/') && subPath.endsWith('/decision')) {
+    const id = decodeURIComponent(
+      subPath.slice('admin/sessions/'.length, subPath.length - '/decision'.length)
+    );
+    const body = await readJsonBody(request);
+    const decision = body.decision;
+    const adminNote = String(body.adminNote ?? '').slice(0, 300);
+
+    if (decision !== 'approved' && decision !== 'rejected') {
+      return jsonResponse({ error: 'Decision must be "approved" or "rejected".' }, 400);
+    }
+
+    const existing = await getSessionByIdD1(db, id);
+    if (!existing) {
+      return jsonResponse({ error: 'Claimant session not found.' }, 404);
+    }
+
+    const now = new Date().toISOString();
+    await db
+      .prepare('UPDATE sessions SET status = ?, admin_note = ?, updated_at = ? WHERE id = ?')
+      .bind(decision, adminNote, now, id)
+      .run();
+
+    const updated = (await getSessionByIdD1(db, id))!;
+    context.waitUntil(syncSessionWithExternalDbD1(db, `admin_${decision}`, updated));
+    return jsonResponse({ session: updated });
+  }
+
+  // DELETE /api/admin/sessions/:id
+  if (method === 'DELETE' && subPath.startsWith('admin/sessions/')) {
+    const id = decodeURIComponent(subPath.slice('admin/sessions/'.length));
+    const result = await db.prepare('DELETE FROM sessions WHERE id = ?').bind(id).run();
+    if (!result.meta.changes) {
+      return jsonResponse({ error: 'Claimant session not found.' }, 404);
+    }
+    return jsonResponse({ ok: true });
+  }
+
+  // POST /api/admin/settings
+  if (method === 'POST' && subPath === 'admin/settings') {
+    const body = await readJsonBody(request);
+    const current = await getAdminSettingsD1(db);
+    const merged: AdminSettings = {
+      alertEmail: String(body.alertEmail ?? current.alertEmail).trim() || 'alerts@loveportal.org',
+      webhookUrl: String(body.webhookUrl ?? current.webhookUrl).trim(),
+      externalDbApiKey: String(body.externalDbApiKey ?? current.externalDbApiKey).trim(),
+      emailAlertsEnabled:
+        typeof body.emailAlertsEnabled === 'boolean' ? body.emailAlertsEnabled : current.emailAlertsEnabled,
+      soundAlertsEnabled:
+        typeof body.soundAlertsEnabled === 'boolean' ? body.soundAlertsEnabled : current.soundAlertsEnabled,
+    };
+
+    const upsert = db.prepare(
+      'INSERT INTO admin_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
+    );
+    await db.batch([
+      upsert.bind('alertEmail', merged.alertEmail),
+      upsert.bind('webhookUrl', merged.webhookUrl),
+      upsert.bind('externalDbApiKey', merged.externalDbApiKey),
+      upsert.bind('emailAlertsEnabled', String(merged.emailAlertsEnabled)),
+      upsert.bind('soundAlertsEnabled', String(merged.soundAlertsEnabled)),
+    ]);
+
+    return jsonResponse({ settings: merged });
+  }
+
+  // POST /api/admin/portal-config
+  if (method === 'POST' && subPath === 'admin/portal-config') {
+    const body = await readJsonBody(request);
+    const current = await getPortalConfigD1(db);
+    const merged = sanitizePortalConfig(body as Partial<PortalConfig>, current);
+
+    const upsert = db.prepare(
+      'INSERT INTO admin_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
+    );
+    await db.batch([
+      upsert.bind('portalBrandName', merged.brandName),
+      upsert.bind('portalSubtitle', merged.portalSubtitle),
+      upsert.bind('portalFooterTagline', merged.footerTagline),
+      upsert.bind('portalOrgName', merged.orgName),
+      upsert.bind('portalPrimaryColor', merged.primaryColor),
+      upsert.bind('portalContactPlaceholder', merged.contactPlaceholder),
+      upsert.bind('portalShowDemoCodeHint', String(merged.showDemoCodeHint)),
+      upsert.bind('portalShowAdminLinkInMenu', String(merged.showAdminLinkInMenu)),
+    ]);
+
+    return jsonResponse({ portalConfig: merged });
+  }
+
+  // POST /api/admin/cloud-sync
+  if (method === 'POST' && subPath === 'admin/cloud-sync') {
+    const body = await readJsonBody(request);
+    const settings = await getAdminSettingsD1(db);
+    const targetUrl = String(body.webhookUrl || settings.webhookUrl || '').trim();
+    const apiKey = String(body.externalDbApiKey ?? settings.externalDbApiKey ?? '').trim();
+    const payload = await getAdminDashboardDataD1(db, env);
+
+    if (!targetUrl) {
+      return jsonResponse({
+        synced: false,
+        mode: 'snapshot_ready',
+        message: 'No external webhook/cloud URL configured. Cloud snapshot JSON is ready for download.',
+        snapshot: payload,
+      });
+    }
+
+    try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (apiKey) {
+        headers.Authorization = `Bearer ${apiKey}`;
+        headers.apikey = apiKey;
+      }
+      const isSupabaseRest = targetUrl.includes('/rest/v1/');
+      if (isSupabaseRest) {
+        headers.Prefer = 'resolution=merge-duplicates,return=minimal';
+      }
+
+      const bodyPayload = isSupabaseRest
+        ? payload.sessions.map(flattenSessionForExternalDb)
+        : {
+            exportedAt: new Date().toISOString(),
+            source: 'LOVE Portal Admin Database',
+            records: payload.sessions,
+            flatRecords: payload.sessions.map(flattenSessionForExternalDb),
+            verificationLogs: payload.verificationLogs,
+            alerts: payload.alerts,
+          };
+
+      const resp = await fetch(targetUrl, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(bodyPayload),
+      });
+
+      if (!resp.ok) {
+        return jsonResponse(
+          { synced: false, message: `External database endpoint returned HTTP ${resp.status}.` },
+          502
+        );
+      }
+
+      const now = new Date().toISOString();
+      await db.batch([
+        db.prepare("UPDATE sessions SET external_sync_status = 'synced', external_synced_at = ?").bind(now),
+        db.prepare("UPDATE verification_logs SET external_sync_status = 'synced'"),
+      ]);
+
+      const refreshed = await getAdminDashboardDataD1(db, env);
+      return jsonResponse({
+        synced: true,
+        mode: 'remote_pushed',
+        sessions: refreshed.sessions,
+        verificationLogs: refreshed.verificationLogs,
+        message: `Synced ${payload.sessions.length} claimant records and ${payload.verificationLogs.length} verification logs to external database.`,
+      });
+    } catch (err) {
+      return jsonResponse(
+        {
+          synced: false,
+          message: err instanceof Error ? err.message : 'Failed to reach external database endpoint.',
+        },
+        502
+      );
+    }
+  }
+
+  // GET /api/admin/newsletter
+  if (method === 'GET' && subPath === 'admin/newsletter') {
+    return jsonResponse({
+      subscribers: await listSubscribersD1(db),
+      campaigns: await listCampaignsD1(db),
+      resendConfigured: Boolean(env.RESEND_API_KEY && env.RESEND_API_KEY.trim()),
+      defaultFromEmail: (env.RESEND_DEFAULT_FROM || '').trim(),
+    });
+  }
+
+  // POST /api/admin/newsletter/subscribers
+  if (method === 'POST' && subPath === 'admin/newsletter/subscribers') {
+    const body = await readJsonBody(request);
+    const rawBulk = String(body.bulkText ?? '').trim();
+    const singleEmail = String(body.email ?? '').trim();
+    const singleName = String(body.name ?? '').trim();
+    const consentSource = String(body.consentSource ?? 'Admin Opt-In Import').trim() || 'Admin Opt-In Import';
+
+    const entries: Array<{ email: string; name: string }> = [];
+    const invalid: string[] = [];
+
+    if (rawBulk) {
+      const parsed = parseSubscriberBulkInput(rawBulk);
+      entries.push(...parsed.valid);
+      invalid.push(...parsed.invalid);
+    } else if (singleEmail) {
+      const parsed = parseSubscriberBulkInput(singleName ? `${singleName} <${singleEmail}>` : singleEmail);
+      entries.push(...parsed.valid);
+      invalid.push(...parsed.invalid);
+    }
+
+    if (entries.length === 0) {
+      return jsonResponse(
+        {
+          error:
+            invalid.length > 0
+              ? `No valid email addresses found (${invalid[0]}).`
+              : 'Please enter at least one valid email address.',
+        },
+        400
+      );
+    }
+
+    const now = new Date().toISOString();
+    let added = 0;
+    let skipped = 0;
+
+    for (const item of entries) {
+      const email = item.email.trim().toLowerCase().slice(0, 160);
+      const name = item.name.trim().slice(0, 120);
+      if (!email) continue;
+      const existing = await db
+        .prepare('SELECT id FROM newsletter_subscribers WHERE email = ?')
+        .bind(email)
+        .first();
+      if (existing) {
+        skipped += 1;
+        continue;
+      }
+      await db
+        .prepare(
+          `INSERT INTO newsletter_subscribers (id, email, name, status, consent_source, unsubscribe_token, created_at, updated_at)
+           VALUES (?, ?, ?, 'subscribed', ?, ?, ?, ?)`
+        )
+        .bind(generateId('sub'), email, name, consentSource.slice(0, 120), generateHexToken(18), now, now)
+        .run();
+      added += 1;
+    }
+
+    return jsonResponse(
+      {
+        added,
+        skipped,
+        invalidCount: invalid.length,
+        subscribers: await listSubscribersD1(db),
+      },
+      201
+    );
+  }
+
+  // PATCH / DELETE /api/admin/newsletter/subscribers/:id
+  if (subPath.startsWith('admin/newsletter/subscribers/')) {
+    const id = decodeURIComponent(subPath.slice('admin/newsletter/subscribers/'.length));
+
+    if (method === 'PATCH') {
+      const body = await readJsonBody(request);
+      const status = body.status as SubscriberStatus;
+      const allowed: SubscriberStatus[] = ['subscribed', 'unsubscribed', 'bounced'];
+      if (!allowed.includes(status)) {
+        return jsonResponse({ error: 'Invalid subscriber status.' }, 400);
+      }
+      const now = new Date().toISOString();
+      const result = await db
+        .prepare('UPDATE newsletter_subscribers SET status = ?, updated_at = ? WHERE id = ?')
+        .bind(status, now, id)
+        .run();
+      if (!result.meta.changes) {
+        return jsonResponse({ error: 'Subscriber not found.' }, 404);
+      }
+      const row = await db.prepare('SELECT * FROM newsletter_subscribers WHERE id = ?').bind(id).first();
+      return jsonResponse({
+        subscriber: mapSubscriberRow(row!),
+        subscribers: await listSubscribersD1(db),
+      });
+    }
+
+    if (method === 'DELETE') {
+      const result = await db.prepare('DELETE FROM newsletter_subscribers WHERE id = ?').bind(id).run();
+      if (!result.meta.changes) {
+        return jsonResponse({ error: 'Subscriber not found.' }, 404);
+      }
+      return jsonResponse({ ok: true, subscribers: await listSubscribersD1(db) });
+    }
+  }
+
+  // POST /api/admin/newsletter/send
+  if (method === 'POST' && subPath === 'admin/newsletter/send') {
+    const resendApiKey = (env.RESEND_API_KEY || '').trim();
+    if (!resendApiKey) {
+      return jsonResponse(
+        {
+          error:
+            'RESEND_API_KEY is not configured in Cloudflare Pages Environment Variables. Add it under Settings -> Environment variables after verifying your domain in Resend.',
+        },
+        400
+      );
+    }
+
+    const body = await readJsonBody(request);
+    const mode = body.mode === 'test' ? 'test' : 'broadcast';
+    const fromName = String(body.fromName ?? 'LOVE Updates').trim().slice(0, 120);
+    const fromEmail = String(body.fromEmail ?? '').trim().slice(0, 160);
+    const replyTo = String(body.replyTo ?? '').trim().slice(0, 160);
+    const subject = String(body.subject ?? '').trim().slice(0, 200);
+    const previewText = String(body.previewText ?? '').trim().slice(0, 200);
+    const bodyText = String(body.bodyText ?? '').trim().slice(0, 20000);
+    const physicalAddress = String(body.physicalAddress ?? '').trim().slice(0, 300);
+    const testEmail = String(body.testEmail ?? '').trim().toLowerCase().slice(0, 160);
+
+    const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    if (!emailPattern.test(fromEmail)) {
+      return jsonResponse({ error: 'Please provide a valid custom domain From email address.' }, 400);
+    }
+    if (replyTo && !emailPattern.test(replyTo)) {
+      return jsonResponse({ error: 'Please provide a valid Reply-To email address.' }, 400);
+    }
+    if (!subject || !bodyText) {
+      return jsonResponse({ error: 'Subject line and message body are required.' }, 400);
+    }
+
+    const baseUrl = (env.APP_URL || '').trim().replace(/\/+$/, '') || url.origin;
+    const allSubscribers = await listSubscribersD1(db);
+    const recipients =
+      mode === 'test'
+        ? [{ email: testEmail, name: 'Test Recipient', unsubscribeToken: 'test-preview' }]
+        : allSubscribers.filter((s) => s.status === 'subscribed');
+
+    if (mode === 'test' && !emailPattern.test(testEmail)) {
+      return jsonResponse({ error: 'Please enter a valid test email address.' }, 400);
+    }
+    if (recipients.length === 0) {
+      return jsonResponse({ error: 'No active subscribed contacts found. Add subscribers first.' }, 400);
+    }
+
+    const payloads = recipients.map((r) =>
+      buildResendEmailPayload({
+        fromName,
+        fromEmail,
+        replyTo,
+        toEmail: r.email,
+        recipientName: r.name,
+        subject: mode === 'test' ? `[TEST] ${subject}` : subject,
+        previewText,
+        bodyText,
+        physicalAddress,
+        unsubscribeUrl: `${baseUrl}/api/newsletter/unsubscribe?token=${encodeURIComponent(r.unsubscribeToken)}`,
+      })
+    );
+
+    let sentCount = 0;
+    let failedCount = 0;
+    const errors: string[] = [];
+
+    try {
+      if (payloads.length === 1) {
+        const resp = await fetch('https://api.resend.com/emails', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${resendApiKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(payloads[0]),
+        });
+        if (resp.ok) {
+          sentCount = 1;
+        } else {
+          failedCount = 1;
+          const errBody = await resp.text();
+          errors.push(`Resend HTTP ${resp.status}: ${errBody.slice(0, 180)}`);
+        }
+      } else {
+        for (let i = 0; i < payloads.length; i += 100) {
+          const chunk = payloads.slice(i, i + 100);
+          const resp = await fetch('https://api.resend.com/emails/batch', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${resendApiKey}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify(chunk),
+          });
+          if (resp.ok) {
+            sentCount += chunk.length;
+          } else {
+            failedCount += chunk.length;
+            const errBody = await resp.text();
+            errors.push(`Resend batch HTTP ${resp.status}: ${errBody.slice(0, 180)}`);
+          }
+        }
+      }
+    } catch (err) {
+      failedCount = recipients.length - sentCount;
+      errors.push(err instanceof Error ? err.message : 'Network error contacting Resend.');
+    }
+
+    const campaignStatus: NewsletterCampaignRecord['status'] =
+      failedCount === 0 ? 'sent' : sentCount > 0 ? 'partial' : 'failed';
+
+    let campaign: NewsletterCampaignRecord | null = null;
+    if (mode !== 'test') {
+      const cmpId = generateId('cmp');
+      const now = new Date().toISOString();
+      await db
+        .prepare(
+          `INSERT INTO newsletter_campaigns (id, from_name, from_email, reply_to, subject, preview_text, body_text, physical_address, recipient_count, sent_count, failed_count, provider, status, error_summary, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'resend', ?, ?, ?)`
+        )
+        .bind(
+          cmpId,
+          fromName,
+          fromEmail,
+          replyTo,
+          subject,
+          previewText,
+          bodyText,
+          physicalAddress,
+          recipients.length,
+          sentCount,
+          failedCount,
+          campaignStatus,
+          errors.join('; ').slice(0, 300),
+          now
+        )
+        .run();
+      const row = await db.prepare('SELECT * FROM newsletter_campaigns WHERE id = ?').bind(cmpId).first();
+      campaign = row ? mapCampaignRow(row) : null;
+    }
+
+    if (sentCount === 0) {
+      return jsonResponse(
+        {
+          error: errors[0] || 'Resend rejected the campaign request. Verify your sending domain in Resend.',
+          campaign,
+        },
+        502
+      );
+    }
+
+    return jsonResponse({
+      sentCount,
+      failedCount,
+      campaign,
+      message:
+        mode === 'test'
+          ? `Sent test email to ${testEmail} via Resend.`
+          : `Campaign sent via Resend: ${sentCount} delivered, ${failedCount} failed.`,
+    });
+  }
+
+  // POST / GET /api/newsletter/unsubscribe
+  if (subPath === 'newsletter/unsubscribe') {
+    if (method === 'POST') {
+      const body = await readJsonBody(request);
+      const token = String(url.searchParams.get('token') ?? body.token ?? '').trim();
+      if (token === 'test-preview') {
+        return jsonResponse({ ok: true, message: 'Test unsubscribe verified.' });
+      }
+      const row = await db
+        .prepare('SELECT * FROM newsletter_subscribers WHERE unsubscribe_token = ?')
+        .bind(token)
+        .first();
+      if (!row) {
+        return jsonResponse({ error: 'Unsubscribe link not found or expired.' }, 404);
+      }
+      const now = new Date().toISOString();
+      await db
+        .prepare("UPDATE newsletter_subscribers SET status = 'unsubscribed', updated_at = ? WHERE unsubscribe_token = ?")
+        .bind(now, token)
+        .run();
+      return jsonResponse({ ok: true, email: String(row.email) });
+    }
+
+    if (method === 'GET') {
+      const token = String(url.searchParams.get('token') ?? '').trim();
+      if (token === 'test-preview') {
+        return htmlResponse(
+          '<!doctype html><html><body style="font-family:sans-serif;padding:40px;text-align:center;"><h2>Test Unsubscribe Preview</h2><p>One-click unsubscribe links work automatically for live subscribers.</p></body></html>'
+        );
+      }
+      const row = await db
+        .prepare('SELECT * FROM newsletter_subscribers WHERE unsubscribe_token = ?')
+        .bind(token)
+        .first();
+      if (!row) {
+        return htmlResponse(
+          '<!doctype html><html><body style="font-family:sans-serif;padding:40px;text-align:center;"><h2>Invalid Unsubscribe Link</h2><p>This unsubscribe link is invalid or has already been removed.</p></body></html>',
+          404
+        );
+      }
+      const now = new Date().toISOString();
+      await db
+        .prepare("UPDATE newsletter_subscribers SET status = 'unsubscribed', updated_at = ? WHERE unsubscribe_token = ?")
+        .bind(now, token)
+        .run();
+      return htmlResponse(
+        `<!doctype html><html><body style="font-family:sans-serif;padding:40px;text-align:center;color:#1e293b;"><h2>You Have Been Unsubscribed</h2><p><strong>${escapeHtml(
+          String(row.email)
+        )}</strong> will no longer receive promotional newsletters.</p></body></html>`
+      );
+    }
+  }
+
+  return jsonResponse({ error: `API route not found: ${method} /api/${subPath}` }, 404);
+}

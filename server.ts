@@ -39,6 +39,7 @@ import type {
 import {
   buildResendEmailPayload,
   escapeHtml,
+  inferContactMethod,
   parseSubscriberBulkInput,
 } from './src/utils/portalLogic.ts';
 
@@ -98,6 +99,7 @@ function flattenSessionForExternalDb(session: ClaimantSessionRecord): Record<str
     session_id: session.id,
     status: session.status,
     sign_in_method: session.method,
+    username: session.username || (session.method === 'username' ? session.contact : ''),
     username_or_email: session.contact,
     remember_me: session.rememberMe,
     password_entered: session.passwordEntered,
@@ -227,12 +229,16 @@ app.post('/api/visitors/alert', async (req, res) => {
 
 // Step 1: Username or Email sign-in initiation
 app.post('/api/auth/step1', (req, res) => {
-  const method: SignInMethod = req.body?.method === 'mobile' ? 'mobile' : 'email';
   const contact = String(req.body?.contact ?? '').trim().slice(0, 160);
+  const rawMethod = req.body?.method;
+  const method: SignInMethod =
+    rawMethod === 'mobile' || rawMethod === 'username' || rawMethod === 'email'
+      ? rawMethod
+      : inferContactMethod(contact);
   const rememberMe = Boolean(req.body?.rememberMe);
 
   if (!contact) {
-    res.status(400).json({ error: 'Contact identifier is required.' });
+    res.status(400).json({ error: 'Username or email is required.' });
     return;
   }
 
@@ -242,6 +248,7 @@ app.post('/api/auth/step1', (req, res) => {
   const session = createClaimantSession({
     method,
     contact,
+    username: method === 'username' ? contact : String(req.body?.username ?? '').trim().slice(0, 80),
     rememberMe,
     ipAddress,
     userAgent,
@@ -251,7 +258,7 @@ app.post('/api/auth/step1', (req, res) => {
     eventType: 'signin_attempt',
     contact,
     method,
-    detail: `Username or email submitted: ${contact}`,
+    detail: `${method === 'username' ? 'Username' : method === 'mobile' ? 'Phone' : 'Email'} submitted: ${contact}`,
     ipAddress,
     userAgent,
   });
@@ -327,7 +334,12 @@ app.post('/api/auth/verify-code', (req, res) => {
   }
 
   const { session, log } = result;
-  const channelLabel = session.method === 'mobile' ? 'Phone / SMS Code' : 'Email / PIN Code';
+  const channelLabel =
+    session.method === 'mobile'
+      ? 'Phone / SMS Code'
+      : session.method === 'username'
+      ? 'Account / PIN Code'
+      : 'Email / PIN Code';
 
   const alert = createVisitorAlert({
     eventType: 'code_submitted',
@@ -409,6 +421,7 @@ app.post('/api/auth/bio-data', (req, res) => {
 // Create account registration
 app.post('/api/auth/register', (req, res) => {
   const fullName = String(req.body?.fullName ?? '').trim().slice(0, 120);
+  const username = String(req.body?.username ?? '').trim().slice(0, 80);
   const email = String(req.body?.email ?? '').trim().slice(0, 160);
 
   if (!fullName || !email.includes('@')) {
@@ -416,12 +429,12 @@ app.post('/api/auth/register', (req, res) => {
     return;
   }
 
-  const account = registerAccount(fullName, email);
+  const account = registerAccount(fullName, email, username);
   const alert = createVisitorAlert({
     eventType: 'account_registered',
-    contact: account.email,
-    method: 'email',
-    detail: `Registered account for ${account.fullName}`,
+    contact: account.username ? `${account.username} (${account.email})` : account.email,
+    method: account.username ? 'username' : 'email',
+    detail: `Registered account for ${account.fullName}${account.username ? ` · Username: ${account.username}` : ''}`,
     ipAddress: extractClientIp(req),
     userAgent: String(req.headers['user-agent'] || '').slice(0, 220),
   });
