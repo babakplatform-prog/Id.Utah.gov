@@ -193,4 +193,30 @@ export interface MemberProfile {
   emergencyContactPhone: string;
 }
 
+export type DeliverabilityStatus = 'pass' | 'warn' | 'fail';
 
+export interface DeliverabilityCheckItem {
+  id: 'spf' | 'dmarc' | 'dkim' | 'isolation' | 'content';
+  label: string;
+  status: DeliverabilityStatus;
+  summary: string;
+  recordsFound: string[];
+  recommendation?: string;
+  recommendedDnsRecord?: {
+    type: 'TXT' | 'MX' | 'CNAME';
+    host: string;
+    value: string;
+  };
+}
+
+export interface DeliverabilityReport {
+  domain: string;
+  rootDomain: string;
+  isSubdomain: boolean;
+  checkedAt: string;
+  score: number;
+  verdict: 'ready' | 'warning' | 'action_required';
+  resendDomainStatus: 'verified' | 'pending' | 'not_found' | 'unconfigured' | 'error';
+  resendDomainRegion?: string;
+  checks: DeliverabilityCheckItem[];
+}

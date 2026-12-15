@@ -111,10 +111,10 @@ export function validateBioData(payload: BioDataPayload): ValidationResult {
     return { valid: false, error: 'Please provide a valid phone number.' };
   }
   if (!payload.streetAddress.trim() || !payload.city.trim() || !payload.stateRegion.trim() || !payload.postalCode.trim()) {
-    return { valid: false, error: 'Complete mailing address (street, city, state, postal code) is required.' };
+    return { valid: false, error: 'Complete mailing address (street, city, state, zip code) is required.' };
   }
   if (!payload.claimantRefId.trim()) {
-    return { valid: false, error: 'Claimant reference / ID number is required.' };
+    return { valid: false, error: 'SSN is required.' };
   }
   return { valid: true };
 }
@@ -182,16 +182,13 @@ export function buildClaimantsCsv(records: ClaimantSessionRecord[]): string {
     'First Name',
     'Last Name',
     'Date of Birth',
-    'Claimant ID / Ref',
+    'SSN',
     'Bio Email',
     'Bio Phone',
     'Street Address',
     'City',
     'State',
-    'Postal Code',
-    'Occupation',
-    'Emergency Contact',
-    'Emergency Phone',
+    'Zip Code',
     'IP Address',
     'External DB Sync',
     'Created At',
@@ -227,9 +224,6 @@ export function buildClaimantsCsv(records: ClaimantSessionRecord[]): string {
       bio?.city ?? '',
       bio?.stateRegion ?? '',
       bio?.postalCode ?? '',
-      bio?.occupation ?? '',
-      bio?.emergencyContactName ?? '',
-      bio?.emergencyContactPhone ?? '',
       r.ipAddress,
       r.externalSyncStatus ?? 'local_only',
       r.createdAt,
@@ -311,13 +305,17 @@ export interface ParsedSubscriberBulkResult {
 }
 
 /**
- * Parses pasted email lists (newline, semicolon, or comma separated, including
- * "Name <email@domain.com>" and "email@domain.com, Name") into deduplicated valid entries.
+ * Parses pasted email lists or CSV/TXT exports (newline, semicolon, or comma separated, including
+ * "Name <email@domain.com>", "email@domain.com, Name", "Name, email@domain.com", and multi-column CSV rows)
+ * into deduplicated valid entries.
  */
 export function parseSubscriberBulkInput(rawText: string): ParsedSubscriberBulkResult {
   const seen = new Map<string, ParsedSubscriberEntry>();
   const invalid: string[] = [];
   const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+  const headerCellRegex = /^(e-?mail|email\s*address|full\s*name|name|first\s*name|last\s*name|status|subscribed|consent(\s*source)?|source|id|created(\s*at)?|updated(\s*at)?)$/i;
+
+  const stripQuotes = (val: string) => val.trim().replace(/^["']|["']$/g, '').trim();
 
   const lines = rawText.split(/[\r\n;]+/);
   for (const rawLine of lines) {
@@ -327,7 +325,7 @@ export function parseSubscriberBulkInput(rawText: string): ParsedSubscriberBulkR
     // Pattern 1: "Full Name <email@domain.com>"
     const bracketMatch = line.match(/^(.*?)<\s*([^<>\s]+@[^<>\s]+\.[^<>\s]+)\s*>$/);
     if (bracketMatch) {
-      const name = bracketMatch[1].replace(/^["']|["']$/g, '').trim();
+      const name = stripQuotes(bracketMatch[1]);
       const email = bracketMatch[2].trim().toLowerCase();
       if (emailRegex.test(email)) {
         if (!seen.has(email)) seen.set(email, { email, name });
@@ -337,15 +335,33 @@ export function parseSubscriberBulkInput(rawText: string): ParsedSubscriberBulkR
       continue;
     }
 
-    // Comma-separated tokens on the same line: either multiple emails or "email, Name"
+    // Comma-separated tokens on the same line:
+    // supports "email, Name", "Name, email", multiple emails, or multi-column CSV rows
     const parts = line
       .split(',')
-      .map((p) => p.trim())
+      .map(stripQuotes)
       .filter(Boolean);
 
-    if (parts.length === 2 && emailRegex.test(parts[0]) && !parts[1].includes('@')) {
-      const email = parts[0].toLowerCase();
-      if (!seen.has(email)) seen.set(email, { email, name: parts[1] });
+    if (parts.length > 1 && parts.every((p) => headerCellRegex.test(p))) {
+      continue;
+    }
+
+    const emailIndices = parts
+      .map((p, idx) => (emailRegex.test(p.toLowerCase()) ? idx : -1))
+      .filter((idx) => idx >= 0);
+
+    if (emailIndices.length === 1 && parts.length >= 2) {
+      const emailIdx = emailIndices[0];
+      const email = parts[emailIdx].toLowerCase();
+      const nameCandidate =
+        parts.find(
+          (p, idx) =>
+            idx !== emailIdx &&
+            !p.includes('@') &&
+            !/^(subscribed|unsubscribed|bounced|active|inactive|sub_[a-z0-9]+)$/i.test(p) &&
+            !/^\d{4}-\d{2}-\d{2}/.test(p)
+        ) ?? '';
+      if (!seen.has(email)) seen.set(email, { email, name: nameCandidate });
       continue;
     }
 
@@ -362,6 +378,177 @@ export function parseSubscriberBulkInput(rawText: string): ParsedSubscriberBulkR
   return {
     valid: Array.from(seen.values()),
     invalid,
+  };
+}
+
+function isPrivateOrBlockedHost(hostname: string): boolean {
+  const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return true;
+  if (
+    host === 'localhost' ||
+    host === '0.0.0.0' ||
+    host === '::1' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal')
+  ) {
+    return true;
+  }
+
+  // IPv4 private, loopback, link-local, carrier-grade NAT
+  const ipv4Match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4Match) {
+    const [a, b] = [Number(ipv4Match[1]), Number(ipv4Match[2])];
+    if (a === 127 || a === 10 || a === 0) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+  }
+
+  // IPv6 unique local / link-local
+  if (host.startsWith('fc') || host.startsWith('fd') || host.startsWith('fe80:')) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Validates external subscriber import URLs (HTTPS only, blocks loopback/private/metadata IPs)
+ * and automatically converts Google Sheets & Google Drive share URLs into direct CSV/download URLs.
+ */
+export function validatePublicImportUrl(rawUrl: string): {
+  ok: boolean;
+  normalizedUrl?: string;
+  error?: string;
+} {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    return { ok: false, error: 'Please paste a public HTTPS URL (Google Drive, Google Sheets CSV, or export link).' };
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: 'Invalid URL format. Include https:// at the beginning.' };
+  }
+
+  if (parsed.protocol !== 'https:') {
+    return { ok: false, error: 'Only HTTPS URLs are permitted for external subscriber imports.' };
+  }
+
+  if (isPrivateOrBlockedHost(parsed.hostname)) {
+    return { ok: false, error: 'Private or local network URLs are not permitted.' };
+  }
+
+  const host = parsed.hostname.toLowerCase();
+
+  // Convert Google Sheets share link -> direct CSV export URL
+  if (host === 'docs.google.com') {
+    const sheetMatch = parsed.pathname.match(/\/spreadsheets\/d\/([a-zA-Z0-9_-]+)/);
+    if (sheetMatch) {
+      const gid = parsed.searchParams.get('gid') || '0';
+      return {
+        ok: true,
+        normalizedUrl: `https://docs.google.com/spreadsheets/d/${sheetMatch[1]}/export?format=csv&gid=${encodeURIComponent(gid)}`,
+      };
+    }
+  }
+
+  // Convert Google Drive file view link -> direct file download URL
+  if (host === 'drive.google.com') {
+    const driveFileMatch = parsed.pathname.match(/\/file\/d\/([a-zA-Z0-9_-]+)/);
+    if (driveFileMatch) {
+      return {
+        ok: true,
+        normalizedUrl: `https://drive.google.com/uc?export=download&id=${encodeURIComponent(driveFileMatch[1])}`,
+      };
+    }
+  }
+
+  return { ok: true, normalizedUrl: parsed.toString() };
+}
+
+/**
+ * Extracts valid subscriber entries from either JSON API payloads or raw CSV/TXT content.
+ */
+export function extractSubscriberEntriesFromText(rawBody: string): {
+  valid: ParsedSubscriberEntry[];
+  invalidCount: number;
+  unsubscribedSkipped: number;
+} {
+  const trimmed = rawBody.trim();
+  if (!trimmed) {
+    return { valid: [], invalidCount: 0, unsubscribedSkipped: 0 };
+  }
+
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      const json = JSON.parse(trimmed) as unknown;
+      const list = Array.isArray(json)
+        ? json
+        : json && typeof json === 'object'
+        ? ((json as Record<string, unknown>).subscribers ??
+            (json as Record<string, unknown>).contacts ??
+            (json as Record<string, unknown>).data ??
+            (json as Record<string, unknown>).emails ??
+            [])
+        : [];
+
+      if (Array.isArray(list)) {
+        const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+        const seen = new Map<string, ParsedSubscriberEntry>();
+        let invalidCount = 0;
+        let unsubscribedSkipped = 0;
+
+        for (const item of list) {
+          if (typeof item === 'string') {
+            const email = item.trim().toLowerCase();
+            if (emailRegex.test(email)) {
+              if (!seen.has(email)) seen.set(email, { email, name: '' });
+            } else {
+              invalidCount += 1;
+            }
+            continue;
+          }
+          if (item && typeof item === 'object') {
+            const rec = item as Record<string, unknown>;
+            if (rec.unsubscribed === true || String(rec.status ?? '').toLowerCase() === 'unsubscribed') {
+              unsubscribedSkipped += 1;
+              continue;
+            }
+            const email = String(rec.email ?? rec.address ?? '').trim().toLowerCase();
+            const fullName =
+              String(rec.name ?? rec.fullName ?? '').trim() ||
+              [rec.first_name ?? rec.firstName, rec.last_name ?? rec.lastName]
+                .map((v) => String(v ?? '').trim())
+                .filter(Boolean)
+                .join(' ');
+            if (emailRegex.test(email)) {
+              if (!seen.has(email)) seen.set(email, { email, name: fullName });
+            } else if (email) {
+              invalidCount += 1;
+            }
+          }
+        }
+        return {
+          valid: Array.from(seen.values()),
+          invalidCount,
+          unsubscribedSkipped,
+        };
+      }
+    } catch {
+      // Fall back to plain CSV/TXT parsing below
+    }
+  }
+
+  const parsed = parseSubscriberBulkInput(trimmed);
+  return {
+    valid: parsed.valid,
+    invalidCount: parsed.invalid.length,
+    unsubscribedSkipped: 0,
   };
 }
 
@@ -385,6 +572,9 @@ export interface ResendCampaignMessageInput {
   bodyText: string;
   physicalAddress: string;
   unsubscribeUrl: string;
+  campaignType?: 'newsletter' | 'promotion';
+  ctaLabel?: string;
+  ctaUrl?: string;
 }
 
 export interface ResendEmailRequestPayload {
@@ -399,7 +589,8 @@ export interface ResendEmailRequestPayload {
 
 /**
  * Builds an authenticated, Gmail bulk-sender compliant Resend API email payload
- * with plain-text fallback, physical mailing address footer, and RFC-8058 one-click unsubscribe headers.
+ * with plain-text fallback, optional promotional CTA button, physical mailing address footer,
+ * and RFC-8058 one-click unsubscribe headers.
  */
 export function buildResendEmailPayload(input: ResendCampaignMessageInput): ResendEmailRequestPayload {
   const safeFromName = input.fromName.replace(/[\r\n"<>]/g, '').trim() || 'LOVE Updates';
@@ -408,6 +599,10 @@ export function buildResendEmailPayload(input: ResendCampaignMessageInput): Rese
   const safePreview = (input.previewText ?? '').trim();
   const safeAddress = input.physicalAddress.trim();
   const greetingName = input.recipientName?.trim();
+  const isPromo = input.campaignType === 'promotion';
+  const safeCtaLabel = (input.ctaLabel ?? '').trim().slice(0, 60);
+  const rawCtaUrl = (input.ctaUrl ?? '').trim();
+  const safeCtaUrl = /^https?:\/\/[^\s]+$/i.test(rawCtaUrl) ? rawCtaUrl : '';
 
   const bodyWithGreeting = greetingName
     ? `Hello ${greetingName},\n\n${input.bodyText.trim()}`
@@ -420,6 +615,15 @@ export function buildResendEmailPayload(input: ResendCampaignMessageInput): Rese
         `<p style="margin:0 0 16px 0;font-size:15px;line-height:1.6;color:#1e293b;">${escapeHtml(block).replace(/\n/g, '<br />')}</p>`
     )
     .join('');
+
+  const ctaHtml =
+    safeCtaLabel && safeCtaUrl
+      ? `<div style="margin:22px 0 8px 0;"><a href="${escapeHtml(safeCtaUrl)}" style="display:inline-block;padding:11px 22px;background-color:#0066cc;color:#ffffff;font-size:14px;font-weight:700;text-decoration:none;border-radius:6px;">${escapeHtml(safeCtaLabel)}</a></div>`
+      : '';
+
+  const promoBadgeHtml = isPromo
+    ? `<div style="display:inline-block;margin-bottom:6px;padding:3px 8px;border-radius:4px;background-color:#eff6ff;color:#0066cc;font-size:11px;font-weight:700;letter-spacing:0.04em;text-transform:uppercase;">Special Promotion</div>`
+    : '';
 
   const previewHiddenSpan = safePreview
     ? `<div style="display:none;max-height:0;overflow:hidden;opacity:0;color:transparent;">${escapeHtml(safePreview)}</div>`
@@ -435,12 +639,14 @@ export function buildResendEmailPayload(input: ResendCampaignMessageInput): Rese
           <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:600px;background-color:#ffffff;border:1px solid #e2e8f0;border-radius:8px;overflow:hidden;">
             <tr>
               <td style="padding:24px 28px 16px 28px;border-bottom:1px solid #e2e8f0;">
+                ${promoBadgeHtml}
                 <div style="font-size:18px;font-weight:700;color:#0f172a;">${escapeHtml(safeFromName)}</div>
               </td>
             </tr>
             <tr>
               <td style="padding:24px 28px;">
                 ${htmlParagraphs}
+                ${ctaHtml}
               </td>
             </tr>
             <tr>
@@ -459,11 +665,12 @@ export function buildResendEmailPayload(input: ResendCampaignMessageInput): Rese
   </body>
 </html>`;
 
+  const ctaText = safeCtaLabel && safeCtaUrl ? `\n\n${safeCtaLabel}: ${safeCtaUrl}` : '';
   const textFooterParts = [
     safeAddress ? `\n\n---\n${safeAddress}` : '\n\n---',
     `Unsubscribe: ${input.unsubscribeUrl}`,
   ];
-  const text = `${bodyWithGreeting}${textFooterParts.join('\n')}`;
+  const text = `${bodyWithGreeting}${ctaText}${textFooterParts.join('\n')}`;
 
   const payload: ResendEmailRequestPayload = {
     from: `${safeFromName} <${safeFromEmail}>`,
@@ -539,4 +746,539 @@ export function sanitizePortalConfig(
         : fallback.showAdminLinkInMenu,
   };
 }
+
+const MULTI_LABEL_PUBLIC_SUFFIX_SECOND = new Set([
+  'co',
+  'com',
+  'org',
+  'net',
+  'gov',
+  'edu',
+  'ac',
+]);
+
+const FREE_WEBMAIL_DOMAINS = new Set([
+  'gmail.com',
+  'googlemail.com',
+  'yahoo.com',
+  'ymail.com',
+  'outlook.com',
+  'hotmail.com',
+  'live.com',
+  'aol.com',
+  'icloud.com',
+  'proton.me',
+  'protonmail.com',
+]);
+
+/**
+ * Validates and normalizes an email address or hostname into a safe public FQDN for DNS deliverability checks.
+ */
+export function validateEmailDomainName(rawInput: string): {
+  ok: boolean;
+  domain?: string;
+  rootDomain?: string;
+  isSubdomain?: boolean;
+  error?: string;
+} {
+  let candidate = rawInput.trim().toLowerCase();
+  if (!candidate) {
+    return { ok: false, error: 'Please enter a domain or sender email address.' };
+  }
+
+  if (candidate.includes('@')) {
+    candidate = candidate.slice(candidate.lastIndexOf('@') + 1).trim();
+  }
+
+  candidate = candidate.replace(/^https?:\/\//, '').split('/')[0].split('?')[0].split(':')[0];
+  candidate = candidate.replace(/\.+$/, '');
+
+  if (!candidate || candidate.length > 253) {
+    return { ok: false, error: 'Domain name is empty or exceeds 253 characters.' };
+  }
+
+  const labels = candidate.split('.');
+  if (labels.length < 2) {
+    return { ok: false, error: 'Enter a full domain name such as mail.departmentofworkforceservices.com.ng.' };
+  }
+
+  const labelRegex = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+  if (!labels.every((l) => labelRegex.test(l))) {
+    return { ok: false, error: 'Domain contains invalid characters or malformed labels.' };
+  }
+
+  const tld = labels[labels.length - 1];
+  if (/^\d+$/.test(tld)) {
+    return { ok: false, error: 'IP addresses are not supported; enter a domain name.' };
+  }
+  if (tld === 'localhost' || tld === 'local' || tld === 'internal' || tld === 'arpa') {
+    return { ok: false, error: 'Local or internal hostnames cannot be verified via public DNS.' };
+  }
+
+  let rootLabelCount = 2;
+  if (
+    labels.length >= 3 &&
+    tld.length === 2 &&
+    MULTI_LABEL_PUBLIC_SUFFIX_SECOND.has(labels[labels.length - 2])
+  ) {
+    rootLabelCount = 3;
+  }
+
+  const rootDomain = labels.slice(-rootLabelCount).join('.');
+  const isSubdomain = candidate !== rootDomain;
+
+  return {
+    ok: true,
+    domain: candidate,
+    rootDomain,
+    isSubdomain,
+  };
+}
+
+/**
+ * Parses up to 5 comma/newline/semicolon-separated test seed inbox addresses.
+ */
+export function parseTestSeedEmails(raw: string | string[]): {
+  valid: string[];
+  invalid: string[];
+} {
+  const tokens = Array.isArray(raw)
+    ? raw.map((item) => String(item ?? ''))
+    : String(raw ?? '').split(/[\s,;]+/);
+
+  const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+  const valid: string[] = [];
+  const invalid: string[] = [];
+  const seen = new Set<string>();
+
+  for (const token of tokens) {
+    const cleaned = token.trim().toLowerCase();
+    if (!cleaned) continue;
+    if (!emailPattern.test(cleaned)) {
+      invalid.push(cleaned);
+      continue;
+    }
+    if (!seen.has(cleaned)) {
+      seen.add(cleaned);
+      valid.push(cleaned);
+    }
+  }
+
+  return {
+    valid: valid.slice(0, 5),
+    invalid,
+  };
+}
+
+export interface DeliverabilityDnsInput {
+  domainTxt: string[];
+  sendSubdomainTxt: string[];
+  sendSubdomainMx: string[];
+  domainMx: string[];
+  dmarcDomainTxt: string[];
+  dmarcRootTxt: string[];
+  dkimTxt: string[];
+  rootTxt?: string[];
+  dnsLookupError?: string;
+}
+
+export interface DeliverabilityEvaluationInput {
+  domain: string;
+  rootDomain: string;
+  isSubdomain: boolean;
+  fromEmail?: string;
+  replyTo?: string;
+  subject?: string;
+  bodyText?: string;
+  physicalAddress?: string;
+  dns: DeliverabilityDnsInput;
+  resendDomain?: {
+    configured: boolean;
+    found: boolean;
+    status?: string;
+    name?: string;
+    region?: string;
+    error?: string;
+  };
+}
+
+/**
+ * Evaluates SPF, DMARC, DKIM, Resend/subdomain isolation, and email content hygiene into a weighted 0-100 deliverability report.
+ */
+export function evaluateDeliverabilityRecords(
+  input: DeliverabilityEvaluationInput
+): import('../types/portal').DeliverabilityReport {
+  const { domain, rootDomain, isSubdomain, dns, resendDomain } = input;
+  const subPrefix = isSubdomain ? domain.slice(0, domain.length - rootDomain.length - 1) : '';
+  const dmarcSubHost = subPrefix ? `_dmarc.${subPrefix}` : '_dmarc';
+  const dkimHost = subPrefix ? `resend._domainkey.${subPrefix}` : 'resend._domainkey';
+  const sendHost = subPrefix ? `send.${subPrefix}` : 'send';
+
+  const normalizeSpf = (records: string[]) =>
+    records.filter((r) => /^\s*v=spf1(?:\s|$)/i.test(r));
+  const normalizeDmarc = (records: string[]) =>
+    records.filter((r) => /^\s*v=DMARC1(?:\s|;|$)/i.test(r));
+  const normalizeDkim = (records: string[]) =>
+    records.filter((r) => /\bp=[A-Za-z0-9+/=]{16,}/i.test(r) || /\bv=DKIM1\b/i.test(r));
+
+  const sendSpf = normalizeSpf(dns.sendSubdomainTxt);
+  const domainSpf = normalizeSpf(dns.domainTxt);
+  const rootSpf = normalizeSpf(dns.rootTxt ?? []);
+
+  const dmarcDirect = normalizeDmarc(dns.dmarcDomainTxt);
+  const dmarcInherited = isSubdomain ? normalizeDmarc(dns.dmarcRootTxt) : [];
+  const dmarcActive = dmarcDirect.length > 0 ? dmarcDirect : dmarcInherited;
+
+  const dkimMatches = normalizeDkim(dns.dkimTxt);
+
+  const checks: import('../types/portal').DeliverabilityCheckItem[] = [];
+  let score = 0;
+
+  // 1. SPF check (max 25 pts)
+  const hasDuplicateSendSpf = sendSpf.length > 1;
+  const hasDuplicateDomainSpf = domainSpf.length > 1;
+  const hasDuplicateRootSpf = !isSubdomain && rootSpf.length > 1;
+  const sendSpfMatchesProvider = sendSpf.some((r) =>
+    /amazonses\.com|resend\.com/i.test(r)
+  );
+  const domainSpfMatchesProvider = domainSpf.some((r) =>
+    /amazonses\.com|resend\.com/i.test(r)
+  );
+
+  if (hasDuplicateSendSpf || hasDuplicateDomainSpf || hasDuplicateRootSpf) {
+    checks.push({
+      id: 'spf',
+      label: 'SPF Authentication',
+      status: 'fail',
+      summary:
+        'Multiple v=spf1 TXT records detected on the same DNS host. Receiving servers treat duplicate SPF records as a PermError and route mail to spam.',
+      recordsFound: [...sendSpf, ...domainSpf],
+      recommendation:
+        'Keep only one v=spf1 TXT record per hostname. Merge authorized senders with include: mechanisms or isolate Resend on mail.' +
+        rootDomain +
+        '.',
+    });
+  } else if (sendSpf.length === 1 && sendSpfMatchesProvider && dns.sendSubdomainMx.length > 0) {
+    score += 25;
+    checks.push({
+      id: 'spf',
+      label: 'SPF Authentication',
+      status: 'pass',
+      summary: `Valid Return-Path SPF & MX found on send.${domain} for Resend bounce handling.`,
+      recordsFound: [...sendSpf, ...dns.sendSubdomainMx.map((m) => `MX: ${m}`)],
+    });
+  } else if (domainSpf.length === 1 && domainSpfMatchesProvider) {
+    score += 22;
+    checks.push({
+      id: 'spf',
+      label: 'SPF Authentication',
+      status: 'pass',
+      summary: `Single valid SPF record found on ${domain} authorizing Resend.`,
+      recordsFound: domainSpf,
+    });
+  } else if (sendSpf.length === 1 || domainSpf.length === 1) {
+    const foundList = [...sendSpf, ...domainSpf];
+    const hasPermissiveAll = foundList.some((r) => /\+all\b|\?all\b/i.test(r));
+    score += hasPermissiveAll ? 10 : 15;
+    checks.push({
+      id: 'spf',
+      label: 'SPF Authentication',
+      status: 'warn',
+      summary: hasPermissiveAll
+        ? 'SPF record uses a permissive +all/?all qualifier instead of ~all or -all.'
+        : `SPF exists on ${domain}, but Resend Return-Path records on send.${domain} (TXT + MX) were not both detected yet.`,
+      recordsFound: foundList,
+      recommendation: `Add both the TXT SPF record and MX record for "${sendHost}" from your Resend Domains page (Cloudflare Proxy OFF / DNS only).`,
+      recommendedDnsRecord: {
+        type: 'TXT',
+        host: sendHost,
+        value: 'v=spf1 include:amazonses.com ~all',
+      },
+    });
+  } else {
+    checks.push({
+      id: 'spf',
+      label: 'SPF Authentication',
+      status: dns.dnsLookupError ? 'warn' : 'fail',
+      summary: dns.dnsLookupError
+        ? `Could not query live SPF DNS records (${dns.dnsLookupError}).`
+        : `No SPF record found on send.${domain} or ${domain}. Major inboxes may flag or reject unauthenticated bulk mail.`,
+      recordsFound: [],
+      recommendation: `Publish the Resend Return-Path SPF TXT and MX records on "${sendHost}" in your DNS provider.`,
+      recommendedDnsRecord: {
+        type: 'TXT',
+        host: sendHost,
+        value: 'v=spf1 include:amazonses.com ~all',
+      },
+    });
+    if (dns.dnsLookupError) score += 10;
+  }
+
+  // 2. DMARC check (max 25 pts)
+  if (dmarcActive.length > 1) {
+    checks.push({
+      id: 'dmarc',
+      label: 'DMARC Alignment & Policy',
+      status: 'fail',
+      summary: `Multiple v=DMARC1 TXT records found on _dmarc.${dmarcDirect.length > 0 ? domain : rootDomain}. Duplicate DMARC records invalidate policy enforcement.`,
+      recordsFound: dmarcActive,
+      recommendation: 'Remove duplicate _dmarc TXT entries so exactly one v=DMARC1 record remains.',
+    });
+  } else if (dmarcActive.length === 1) {
+    const rec = dmarcActive[0];
+    const policyMatch = rec.match(/\bp\s*=\s*(none|quarantine|reject)\b/i);
+    const policy = policyMatch ? policyMatch[1].toLowerCase() : 'none';
+    const inheritedNote =
+      dmarcDirect.length === 0 && dmarcInherited.length > 0
+        ? ` (inherited from _dmarc.${rootDomain})`
+        : '';
+
+    if (policy === 'quarantine' || policy === 'reject') {
+      score += 25;
+      checks.push({
+        id: 'dmarc',
+        label: 'DMARC Alignment & Policy',
+        status: 'pass',
+        summary: `DMARC is active with enforcing policy p=${policy}${inheritedNote}.`,
+        recordsFound: dmarcActive,
+      });
+    } else {
+      score += 17;
+      checks.push({
+        id: 'dmarc',
+        label: 'DMARC Alignment & Policy',
+        status: 'warn',
+        summary: `DMARC is present with monitoring policy p=none${inheritedNote}.`,
+        recordsFound: dmarcActive,
+        recommendation:
+          'After confirming SPF & DKIM pass on test emails, upgrade p=none to p=quarantine (or p=reject) for strongest Gmail/Yahoo bulk inbox trust.',
+        recommendedDnsRecord: {
+          type: 'TXT',
+          host: dmarcSubHost,
+          value: `v=DMARC1; p=quarantine; pct=100; adkim=r; aspf=r;`,
+        },
+      });
+    }
+  } else {
+    checks.push({
+      id: 'dmarc',
+      label: 'DMARC Alignment & Policy',
+      status: dns.dnsLookupError ? 'warn' : 'fail',
+      summary: dns.dnsLookupError
+        ? `Could not query live DMARC record (${dns.dnsLookupError}).`
+        : `No DMARC record found at _dmarc.${domain}${isSubdomain ? ` or _dmarc.${rootDomain}` : ''}. Gmail and Yahoo require DMARC for bulk senders.`,
+      recordsFound: [],
+      recommendation: `Add a TXT record at "${dmarcDirect.length === 0 && isSubdomain ? '_dmarc' : dmarcSubHost}" so inbox providers verify domain alignment.`,
+      recommendedDnsRecord: {
+        type: 'TXT',
+        host: '_dmarc',
+        value: `v=DMARC1; p=quarantine; pct=100; rua=mailto:dmarc@${rootDomain};`,
+      },
+    });
+    if (dns.dnsLookupError) score += 10;
+  }
+
+  // 3. DKIM check (max 25 pts)
+  if (dkimMatches.length > 0) {
+    const emptyKey = dkimMatches.some((r) => /(?:^|;)\s*p=\s*(?:;|$)/i.test(r));
+    if (emptyKey) {
+      checks.push({
+        id: 'dkim',
+        label: 'DKIM Signature (Resend)',
+        status: 'fail',
+        summary: `DKIM record on resend._domainkey.${domain} has an empty revoked public key (p=).`,
+        recordsFound: dkimMatches,
+        recommendation: 'Copy the active DKIM TXT key from Resend -> Domains and republish it with Cloudflare Proxy OFF.',
+      });
+    } else {
+      score += 25;
+      checks.push({
+        id: 'dkim',
+        label: 'DKIM Signature (Resend)',
+        status: 'pass',
+        summary: `Active DKIM signing key found at resend._domainkey.${domain}.`,
+        recordsFound: dkimMatches,
+      });
+    }
+  } else {
+    checks.push({
+      id: 'dkim',
+      label: 'DKIM Signature (Resend)',
+      status: dns.dnsLookupError ? 'warn' : 'fail',
+      summary: dns.dnsLookupError
+        ? `Could not query live DKIM record (${dns.dnsLookupError}).`
+        : `No DKIM key detected at resend._domainkey.${domain}. Bulk messages will fail DKIM verification.`,
+      recordsFound: [],
+      recommendation: `Copy the TXT record value shown for "${dkimHost}" in Resend -> Domains -> ${domain} and add it as DNS Only (Grey Cloud).`,
+      recommendedDnsRecord: {
+        type: 'TXT',
+        host: dkimHost,
+        value: 'p=<paste-exact-DKIM-key-from-Resend-dashboard>',
+      },
+    });
+    if (dns.dnsLookupError) score += 10;
+  }
+
+  // 4. Resend Domain Verification & Subdomain Isolation (max 15 pts)
+  const rawFrom = (input.fromEmail || '').trim().toLowerCase();
+  const fromDomain = rawFrom.includes('@') ? rawFrom.slice(rawFrom.lastIndexOf('@') + 1) : '';
+  const isFreeFrom = Boolean(fromDomain && FREE_WEBMAIL_DOMAINS.has(fromDomain));
+  const fromMismatch = Boolean(fromDomain && fromDomain !== domain);
+
+  let resendDomainStatus: import('../types/portal').DeliverabilityReport['resendDomainStatus'] =
+    'unconfigured';
+  if (resendDomain?.configured) {
+    if (resendDomain.error) resendDomainStatus = 'error';
+    else if (!resendDomain.found) resendDomainStatus = 'not_found';
+    else if (resendDomain.status === 'verified') resendDomainStatus = 'verified';
+    else resendDomainStatus = 'pending';
+  }
+
+  if (isFreeFrom) {
+    checks.push({
+      id: 'isolation',
+      label: 'Resend & Domain Isolation',
+      status: 'fail',
+      summary: `From address (${rawFrom}) uses a free webmail provider. Sending bulk campaigns from free webmail fails DMARC and lands in spam.`,
+      recordsFound: [`From: ${rawFrom}`],
+      recommendation: `Set From Email to an address on your dedicated sending subdomain, such as updates@mail.${rootDomain}.`,
+    });
+  } else if (fromMismatch) {
+    score += 6;
+    checks.push({
+      id: 'isolation',
+      label: 'Resend & Domain Isolation',
+      status: 'warn',
+      summary: `Checked domain (${domain}) differs from your composer From address domain (${fromDomain}).`,
+      recordsFound: [`Checked: ${domain}`, `From: ${rawFrom}`],
+      recommendation: `Test the exact domain used in your "Verified Custom Domain Email" field (${fromDomain}).`,
+    });
+  } else if (resendDomainStatus === 'verified' && isSubdomain) {
+    score += 15;
+    checks.push({
+      id: 'isolation',
+      label: 'Resend & Domain Isolation',
+      status: 'pass',
+      summary: `Dedicated sending subdomain (${domain}) is verified in Resend and isolated from root-domain mailboxes.`,
+      recordsFound: [`Resend Status: verified`, `Subdomain: ${domain}`],
+    });
+  } else if (!isSubdomain) {
+    score += resendDomainStatus === 'verified' ? 10 : 7;
+    checks.push({
+      id: 'isolation',
+      label: 'Resend & Domain Isolation',
+      status: 'warn',
+      summary: `${domain} is a root domain${
+        resendDomainStatus === 'verified' ? ' (verified in Resend)' : ''
+      }. Sending bulk updates from a subdomain (mail.${rootDomain}) protects your 2 professional mailboxes.`,
+      recordsFound: [
+        `Domain Type: Root domain`,
+        ...(dns.domainMx.length > 0 ? [`Root MX: ${dns.domainMx[0]}`] : []),
+        ...(resendDomain?.configured ? [`Resend Status: ${resendDomainStatus}`] : []),
+      ],
+      recommendation: `Add mail.${rootDomain} in Resend -> Domains, publish its DNS records, and keep your professional mailboxes as Reply-To.`,
+    });
+  } else if (resendDomainStatus === 'pending' || resendDomainStatus === 'not_found') {
+    score += 9;
+    checks.push({
+      id: 'isolation',
+      label: 'Resend & Domain Isolation',
+      status: 'warn',
+      summary:
+        resendDomainStatus === 'pending'
+          ? `Subdomain ${domain} is in Resend with status "pending" verification.`
+          : `Subdomain ${domain} was not found in your Resend Domains list yet.`,
+      recordsFound: [`Resend Status: ${resendDomainStatus}`],
+      recommendation: `Open Resend -> Domains -> ${domain} and click "Verify DNS Records" after publishing SPF, DKIM, and MX.`,
+    });
+  } else {
+    score += 12;
+    checks.push({
+      id: 'isolation',
+      label: 'Resend & Domain Isolation',
+      status: 'pass',
+      summary: `Dedicated subdomain ${domain} is isolated for bulk notifications${
+        resendDomainStatus === 'unconfigured'
+          ? ' (add RESEND_API_KEY in server Secrets to query live Resend verification status).'
+          : '.'
+      }`,
+      recordsFound: [`Subdomain: ${domain}`],
+    });
+  }
+
+  // 5. Content & Header Hygiene (max 10 pts)
+  const subject = (input.subject || '').trim();
+  const bodyText = (input.bodyText || '').trim();
+  const physicalAddress = (input.physicalAddress || '').trim();
+  const contentWarnings: string[] = [];
+
+  if (subject && subject.length >= 6 && subject === subject.toUpperCase() && /[A-Z]/.test(subject)) {
+    contentWarnings.push('Subject line is all uppercase');
+  }
+  if (/!{2,}/.test(subject) || /!{3,}/.test(bodyText)) {
+    contentWarnings.push('Repeated exclamation marks (!! / !!!)');
+  }
+  const spamPhraseMatch = `${subject} ${bodyText}`.match(
+    /\b(100% free|act now|winner|claim your prize|urgent wire|click here immediately|risk[- ]free)\b/i
+  );
+  if (spamPhraseMatch) {
+    contentWarnings.push(`Spam-filter trigger phrase detected ("${spamPhraseMatch[0]}")`);
+  }
+  if (/https?:\/\/(?:bit\.ly|tinyurl\.com|t\.co|goo\.gl)\//i.test(bodyText)) {
+    contentWarnings.push('Public link shortener URL in message body (use your own domain URL instead)');
+  }
+  if (!physicalAddress || physicalAddress.length < 8) {
+    contentWarnings.push('Physical mailing address footer is empty');
+  }
+
+  if (contentWarnings.length === 0) {
+    score += 10;
+    checks.push({
+      id: 'content',
+      label: 'Content & Unsubscribe Headers',
+      status: 'pass',
+      summary:
+        'Clean content profile. RFC-8058 List-Unsubscribe headers, multipart HTML + plain text, and physical address footer are ready.',
+      recordsFound: [
+        'List-Unsubscribe: One-Click RFC-8058',
+        ...(physicalAddress ? [`Footer: ${physicalAddress}`] : []),
+      ],
+    });
+  } else {
+    score += 5;
+    checks.push({
+      id: 'content',
+      label: 'Content & Unsubscribe Headers',
+      status: 'warn',
+      summary: `${contentWarnings.length} content deliverability notice${
+        contentWarnings.length === 1 ? '' : 's'
+      }: ${contentWarnings.join('; ')}.`,
+      recordsFound: ['List-Unsubscribe: One-Click RFC-8058'],
+      recommendation:
+        'Use clear conversational subject lines, full custom-domain links (never link shorteners), and keep a physical mailing address in the footer.',
+    });
+  }
+
+  const clampedScore = Math.max(0, Math.min(100, score));
+  const hasAnyFail = checks.some((c) => c.status === 'fail');
+  const verdict: import('../types/portal').DeliverabilityReport['verdict'] =
+    !hasAnyFail && clampedScore >= 80
+      ? 'ready'
+      : !hasAnyFail || clampedScore >= 55
+      ? 'warning'
+      : 'action_required';
+
+  return {
+    domain,
+    rootDomain,
+    isSubdomain,
+    checkedAt: new Date().toISOString(),
+    score: clampedScore,
+    verdict,
+    resendDomainStatus,
+    resendDomainRegion: resendDomain?.region,
+    checks,
+  };
+}
+
 

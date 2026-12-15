@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowLeft,
   Bell,
   BookOpen,
   Check,
+  CheckCircle2,
   CloudUpload,
   Copy,
   Database,
@@ -11,19 +13,24 @@ import {
   Eye,
   Globe,
   HardDrive,
+  Link2,
   Mail,
   Printer,
   RefreshCw,
   Search,
   Send,
+  ShieldCheck,
   Trash2,
+  Upload,
   UserPlus,
   X,
+  XCircle,
 } from 'lucide-react';
 import { DocFolderModal } from './DocFolderModal';
 import type {
   AdminSettings,
   ClaimantSessionRecord,
+  DeliverabilityReport,
   LocalStorageBackup,
   NewsletterCampaignRecord,
   NewsletterSubscriberRecord,
@@ -134,23 +141,34 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
   const [docsOpen, setDocsOpen] = useState(false);
 
   // Newsletter state
-  const [subAddMode, setSubAddMode] = useState<'single' | 'bulk'>('single');
+  const [subAddMode, setSubAddMode] = useState<'single' | 'bulk' | 'url'>('single');
   const [singleSubName, setSingleSubName] = useState('');
   const [singleSubEmail, setSingleSubEmail] = useState('');
   const [bulkSubText, setBulkSubText] = useState('');
+  const [subImportUrl, setSubImportUrl] = useState('');
   const [subConsentSource, setSubConsentSource] = useState('Opt-In Newsletter List');
   const [subSearch, setSubSearch] = useState('');
   const [isAddingSubs, setIsAddingSubs] = useState(false);
+  const [isSyncingResend, setIsSyncingResend] = useState(false);
 
+  const [campType, setCampType] = useState<'newsletter' | 'promotion'>('newsletter');
   const [campFromName, setCampFromName] = useState('LOVE Updates');
   const [campFromEmail, setCampFromEmail] = useState('news@yourdomain.com');
   const [campReplyTo, setCampReplyTo] = useState('');
   const [campSubject, setCampSubject] = useState('');
   const [campPreviewText, setCampPreviewText] = useState('');
   const [campBodyText, setCampBodyText] = useState('');
+  const [campCtaLabel, setCampCtaLabel] = useState('');
+  const [campCtaUrl, setCampCtaUrl] = useState('');
   const [campPhysicalAddress, setCampPhysicalAddress] = useState('LOVE Organization, Salt Lake City, UT 84101');
   const [campTestEmail, setCampTestEmail] = useState('');
   const [isSendingCampaign, setIsSendingCampaign] = useState(false);
+  const [isImportingEmails, setIsImportingEmails] = useState(false);
+  const [deliverabilityTarget, setDeliverabilityTarget] = useState('');
+  const [isCheckingDeliverability, setIsCheckingDeliverability] = useState(false);
+  const [deliverabilityReport, setDeliverabilityReport] = useState<DeliverabilityReport | null>(null);
+  const [copiedDnsId, setCopiedDnsId] = useState<string | null>(null);
+  const [lastTestedSeeds, setLastTestedSeeds] = useState<string[]>([]);
 
   const [backups, setBackups] = useState<LocalStorageBackup[]>(() => {
     try {
@@ -182,6 +200,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
           ...data.settings,
           externalDbApiKey: data.settings.externalDbApiKey ?? '',
         }));
+        if (
+          data.settings.alertEmail &&
+          data.settings.alertEmail !== 'alerts@loveportal.org'
+        ) {
+          setCampReplyTo((curr) => (curr ? curr : data.settings.alertEmail));
+        }
       }
       if (data.portalConfig) {
         setPortalConfig(sanitizePortalConfig(data.portalConfig));
@@ -323,6 +347,26 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
     e.preventDefault();
     setIsAddingSubs(true);
     try {
+      if (subAddMode === 'url') {
+        const res = await fetch(apiUrl('/api/admin/newsletter/import-url'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: subImportUrl, consentSource: subConsentSource }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          showStatusMessage(data.error || 'Could not fetch subscribers from URL.', 'error');
+          return;
+        }
+        setSubscribers(data.subscribers || []);
+        setSubImportUrl('');
+        showStatusMessage(
+          data.message || `Added ${data.added} subscribers from URL.`,
+          'success'
+        );
+        return;
+      }
+
       const payload =
         subAddMode === 'bulk'
           ? { bulkText: bulkSubText, consentSource: subConsentSource }
@@ -352,6 +396,60 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
       showStatusMessage('Network error saving subscribers.', 'error');
     } finally {
       setIsAddingSubs(false);
+    }
+  };
+
+  const handleUploadSubscriberFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setIsAddingSubs(true);
+    try {
+      const text = await file.text();
+      const res = await fetch(apiUrl('/api/admin/newsletter/subscribers'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          bulkText: text,
+          consentSource: `File Upload (${file.name.slice(0, 40)})`,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showStatusMessage(data.error || 'Could not parse uploaded subscriber file.', 'error');
+        return;
+      }
+      setSubscribers(data.subscribers || []);
+      showStatusMessage(
+        `Imported ${data.added} subscriber${data.added === 1 ? '' : 's'} from ${file.name}${
+          data.skipped > 0 ? ` (${data.skipped} already listed)` : ''
+        }.`,
+        'success'
+      );
+    } catch {
+      showStatusMessage('Failed to read or import the uploaded file.', 'error');
+    } finally {
+      setIsAddingSubs(false);
+    }
+  };
+
+  const handleSyncResendContacts = async () => {
+    setIsSyncingResend(true);
+    try {
+      const res = await fetch(apiUrl('/api/admin/newsletter/import-resend'), {
+        method: 'POST',
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showStatusMessage(data.error || 'Could not sync contacts from Resend.', 'error');
+        return;
+      }
+      setSubscribers(data.subscribers || []);
+      showStatusMessage(data.message || 'Synced subscribers from Resend.', 'success');
+    } catch {
+      showStatusMessage('Network error contacting Resend Contacts API.', 'error');
+    } finally {
+      setIsSyncingResend(false);
     }
   };
 
@@ -402,6 +500,141 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
     showStatusMessage(`Exported ${filteredSubscribers.length} newsletter subscribers to CSV.`, 'success');
   };
 
+  const handleImportPortalEmails = async () => {
+    const emailMap = new Map<string, string>();
+    for (const s of sessions) {
+      const bioEmail = s.bioData?.email?.trim().toLowerCase() ?? '';
+      const bioName = [s.bioData?.firstName, s.bioData?.lastName].filter(Boolean).join(' ').trim();
+      if (bioEmail.includes('@') && !emailMap.has(bioEmail)) {
+        emailMap.set(bioEmail, bioName);
+      }
+      const contactEmail = s.contact.trim().toLowerCase();
+      if (contactEmail.includes('@') && !emailMap.has(contactEmail)) {
+        emailMap.set(contactEmail, bioName || s.username || '');
+      }
+    }
+    for (const acc of accounts) {
+      const accEmail = acc.email.trim().toLowerCase();
+      if (accEmail.includes('@') && !emailMap.has(accEmail)) {
+        emailMap.set(accEmail, acc.fullName || '');
+      }
+    }
+    if (emailMap.size === 0) {
+      showStatusMessage('No claimant or registered account emails available to import yet.', 'info');
+      return;
+    }
+    const bulkText = Array.from(emailMap.entries())
+      .map(([email, name]) => (name ? `${name} <${email}>` : email))
+      .join('\n');
+
+    setIsImportingEmails(true);
+    try {
+      const res = await fetch(apiUrl('/api/admin/newsletter/subscribers'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          bulkText,
+          consentSource: 'Portal & Bio Data Opt-In',
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showStatusMessage(data.error || 'Could not import claimant emails.', 'error');
+        return;
+      }
+      setSubscribers(data.subscribers || []);
+      showStatusMessage(
+        data.added > 0
+          ? `Imported ${data.added} subscriber${data.added === 1 ? '' : 's'} from portal records${
+              data.skipped > 0 ? ` (${data.skipped} already listed)` : ''
+            }.`
+          : `All ${emailMap.size} portal email${emailMap.size === 1 ? '' : 's'} are already in your subscriber list.`,
+        'success'
+      );
+    } catch {
+      showStatusMessage('Network error importing claimant emails.', 'error');
+    } finally {
+      setIsImportingEmails(false);
+    }
+  };
+
+  const handleCheckDeliverability = async (overrideTarget?: string) => {
+    const rawTarget = (overrideTarget ?? deliverabilityTarget).trim() || campFromEmail.trim();
+    if (!rawTarget || rawTarget === 'news@yourdomain.com') {
+      showStatusMessage(
+        'Enter your sending domain (e.g. mail.departmentofworkforceservices.com.ng) or From email to verify SPF and DMARC.',
+        'error'
+      );
+      return;
+    }
+
+    setIsCheckingDeliverability(true);
+    try {
+      const res = await fetch(apiUrl('/api/admin/newsletter/deliverability-check'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          domain: rawTarget,
+          fromEmail: campFromEmail,
+          replyTo: campReplyTo,
+          subject: campSubject,
+          bodyText: campBodyText,
+          physicalAddress: campPhysicalAddress,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showStatusMessage(data.error || 'Could not check domain deliverability.', 'error');
+        return;
+      }
+      setDeliverabilityReport(data.report);
+      if (!deliverabilityTarget.trim() && data.report?.domain) {
+        setDeliverabilityTarget(data.report.domain);
+      }
+      const r: DeliverabilityReport = data.report;
+      showStatusMessage(
+        `Deliverability check for ${r.domain}: ${r.score}/100 (${
+          r.verdict === 'ready'
+            ? 'Ready for bulk notifications'
+            : r.verdict === 'warning'
+            ? 'Warnings found — review before bulk send'
+            : 'DNS setup required before bulk send'
+        }).`,
+        r.verdict === 'ready' ? 'success' : r.verdict === 'warning' ? 'info' : 'error'
+      );
+    } catch {
+      showStatusMessage('Network error running DNS deliverability check.', 'error');
+    } finally {
+      setIsCheckingDeliverability(false);
+    }
+  };
+
+  const handleCopyDnsValue = async (keyId: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedDnsId(keyId);
+      setTimeout(() => setCopiedDnsId(null), 2000);
+      showStatusMessage('Copied DNS record value to clipboard.', 'success');
+    } catch {
+      showStatusMessage(`DNS value: ${text}`, 'info');
+    }
+  };
+
+  const handleLoadSampleDraft = () => {
+    if (!campSubject.trim()) {
+      setCampSubject('Important Portal Verification Update');
+    }
+    if (!campPreviewText.trim()) {
+      setCampPreviewText('Review your claimant record status in the portal');
+    }
+    if (!campBodyText.trim()) {
+      setCampBodyText(
+        'Hello,\n\nPlease sign in to your claimant portal to review your verification status and confirm your contact details.\n\nIf you have questions, reply directly to this message.'
+      );
+    }
+    showStatusMessage('Loaded sample claimant notification draft for inbox placement testing.', 'info');
+  };
+
   const handleSendCampaign = async (mode: 'test' | 'broadcast') => {
     setIsSendingCampaign(true);
     try {
@@ -410,12 +643,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           mode,
+          campaignType: campType,
           fromName: campFromName,
           fromEmail: campFromEmail,
           replyTo: campReplyTo,
           subject: campSubject,
           previewText: campPreviewText,
           bodyText: campBodyText,
+          ctaLabel: campType === 'promotion' ? campCtaLabel : '',
+          ctaUrl: campType === 'promotion' ? campCtaUrl : '',
           physicalAddress: campPhysicalAddress,
           testEmail: campTestEmail,
         }),
@@ -428,12 +664,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
         showStatusMessage(data.error || 'Campaign dispatch failed.', 'error');
         return;
       }
+      if (mode === 'test' && Array.isArray(data.testedAddresses)) {
+        setLastTestedSeeds(data.testedAddresses);
+      }
       if (data.campaign) {
         setCampaigns((prev) => [data.campaign, ...prev.filter((c) => c.id !== data.campaign.id)]);
       }
       showStatusMessage(data.message || 'Campaign sent via Resend.', 'success');
     } catch {
-      showStatusMessage('Network error dispatching newsletter campaign.', 'error');
+      showStatusMessage('Network error dispatching campaign.', 'error');
     } finally {
       setIsSendingCampaign(false);
     }
@@ -462,7 +701,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
       if (!q) return true;
       const bio = s.bioData;
       const bioText = bio
-        ? `${bio.firstName} ${bio.lastName} ${bio.claimantRefId} ${bio.email} ${bio.phone} ${bio.streetAddress} ${bio.city} ${bio.occupation}`.toLowerCase()
+        ? `${bio.firstName} ${bio.lastName} ${bio.claimantRefId} ${bio.email} ${bio.phone} ${bio.streetAddress} ${bio.city} ${bio.stateRegion} ${bio.postalCode}`.toLowerCase()
         : '';
       const loggedCodes = (s.verificationLogs ?? []).map((l) => l.codeEntered.toLowerCase()).join(' ');
       return (
@@ -841,7 +1080,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              Newsletter ({subscribers.length})
+              Email Sender ({subscribers.length})
             </button>
             <button
               type="button"
@@ -898,7 +1137,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search username, email, phone, PIN, code, name, or claimant ID..."
+                  placeholder="Search username, email, phone, PIN, code, name, or SSN..."
                   className="w-full h-8.5 pl-8.5 pr-3 text-xs sm:text-[13px] bg-white border border-slate-300 rounded-md focus:outline-none focus:border-[#0066CC]"
                 />
               </div>
@@ -933,7 +1172,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
               </div>
             ) : (
               <div className="overflow-x-auto">
-                <table className="w-full min-w-[2520px] text-left border-collapse text-xs">
+                <table className="w-full min-w-[2180px] text-left border-collapse text-xs">
                   <thead>
                     <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold text-slate-600 whitespace-nowrap">
                       <th className="py-2.5 px-3">Session ID</th>
@@ -949,16 +1188,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
                       <th className="py-2.5 px-3">First Name</th>
                       <th className="py-2.5 px-3">Last Name</th>
                       <th className="py-2.5 px-3">Date of Birth</th>
-                      <th className="py-2.5 px-3">Claimant ID / Ref</th>
+                      <th className="py-2.5 px-3">SSN</th>
                       <th className="py-2.5 px-3">Bio Email</th>
                       <th className="py-2.5 px-3">Bio Phone</th>
                       <th className="py-2.5 px-3">Street Address</th>
                       <th className="py-2.5 px-3">City</th>
                       <th className="py-2.5 px-3">State</th>
-                      <th className="py-2.5 px-3">Postal Code</th>
-                      <th className="py-2.5 px-3">Occupation</th>
-                      <th className="py-2.5 px-3">Emergency Contact</th>
-                      <th className="py-2.5 px-3">Emergency Phone</th>
+                      <th className="py-2.5 px-3">Zip Code</th>
                       <th className="py-2.5 px-3">IP Address</th>
                       <th className="py-2.5 px-3">External DB Sync</th>
                       <th className="py-2.5 px-3">Created At</th>
@@ -1029,11 +1265,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
                           <td className="py-2.5 px-3 text-slate-700">{bio?.city || '—'}</td>
                           <td className="py-2.5 px-3 text-slate-700">{bio?.stateRegion || '—'}</td>
                           <td className="py-2.5 px-3 text-slate-700 tabular-nums">{bio?.postalCode || '—'}</td>
-                          <td className="py-2.5 px-3 text-slate-700">{bio?.occupation || '—'}</td>
-                          <td className="py-2.5 px-3 text-slate-700">{bio?.emergencyContactName || '—'}</td>
-                          <td className="py-2.5 px-3 text-slate-700 tabular-nums">
-                            {bio?.emergencyContactPhone || '—'}
-                          </td>
                           <td className="py-2.5 px-3 font-mono text-[11px] text-slate-500">{item.ipAddress}</td>
                           <td className="py-2.5 px-3 text-[11px]">
                             <span
@@ -1212,24 +1443,54 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
                   <div>
                     <h2 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
                       <UserPlus className="w-4 h-4 text-[#0066CC]" />
-                      <span>Newsletter Subscribers</span>
+                      <span>Bulk Subscribers</span>
                     </h2>
                     <p className="text-[11.5px] text-slate-500 mt-0.5">
                       {activeSubscribedCount} active subscribed · {subscribers.length} total saved
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    onClick={handleExportSubscribersCsv}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 text-[11.5px] font-semibold rounded border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    <span>Export CSV</span>
-                  </button>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <button
+                      type="button"
+                      disabled={isImportingEmails}
+                      onClick={handleImportPortalEmails}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[11.5px] font-semibold rounded border border-blue-200 bg-blue-50 text-[#0066CC] hover:bg-blue-100 disabled:opacity-60"
+                    >
+                      <UserPlus className="w-3.5 h-3.5" />
+                      <span>{isImportingEmails ? 'Importing...' : 'Import Portal Emails'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isSyncingResend}
+                      onClick={handleSyncResendContacts}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[11.5px] font-semibold rounded border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 disabled:opacity-60"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${isSyncingResend ? 'animate-spin' : ''}`} />
+                      <span>{isSyncingResend ? 'Syncing...' : 'Sync Resend Contacts'}</span>
+                    </button>
+                    <label className="inline-flex items-center gap-1 px-2.5 py-1 text-[11.5px] font-semibold rounded border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer">
+                      <Upload className="w-3.5 h-3.5" />
+                      <span>Upload CSV / TXT</span>
+                      <input
+                        type="file"
+                        accept=".csv,.txt,text/csv,text/plain"
+                        onChange={handleUploadSubscriberFile}
+                        className="sr-only"
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      onClick={handleExportSubscribersCsv}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[11.5px] font-semibold rounded border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>Export CSV</span>
+                    </button>
+                  </div>
                 </div>
 
                 <form onSubmit={handleAddSubscribers} className="p-4 border-b border-slate-200 space-y-3 bg-slate-50/60">
-                  <div className="inline-flex p-0.5 bg-slate-200/80 rounded-md">
+                  <div className="inline-flex flex-wrap p-0.5 bg-slate-200/80 rounded-md">
                     <button
                       type="button"
                       onClick={() => setSubAddMode('single')}
@@ -1246,7 +1507,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
                         subAddMode === 'bulk' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600'
                       }`}
                     >
-                      Bulk Paste Emails
+                      Bulk Paste / CSV
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSubAddMode('url')}
+                      className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11.5px] font-semibold rounded ${
+                        subAddMode === 'url' ? 'bg-white text-[#0066CC] shadow-sm' : 'text-slate-600'
+                      }`}
+                    >
+                      <Link2 className="w-3 h-3" />
+                      <span>Drive / URL Sync</span>
                     </button>
                   </div>
 
@@ -1280,10 +1551,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
                         />
                       </div>
                     </div>
-                  ) : (
+                  ) : subAddMode === 'bulk' ? (
                     <div>
                       <label htmlFor="sub-bulk-text" className="block text-[11px] font-semibold text-slate-700 mb-1">
-                        Paste Opt-In Emails (one per line, comma-separated, or &ldquo;Name &lt;email&gt;&rdquo;)
+                        Paste Opt-In Emails or CSV Rows (one per line, comma-separated, or &ldquo;Name &lt;email&gt;&rdquo;)
                       </label>
                       <textarea
                         id="sub-bulk-text"
@@ -1294,6 +1565,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
                         className="w-full p-2.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-[#0066CC] font-mono"
                         required
                       />
+                    </div>
+                  ) : (
+                    <div className="space-y-1.5">
+                      <label htmlFor="sub-import-url" className="block text-[11px] font-semibold text-slate-700">
+                        Google Drive / Google Sheets Link or Previous Export URL <span className="text-red-600">*</span>
+                      </label>
+                      <input
+                        type="url"
+                        id="sub-import-url"
+                        value={subImportUrl}
+                        onChange={(e) => setSubImportUrl(e.target.value)}
+                        placeholder="https://docs.google.com/spreadsheets/d/... or https://drive.google.com/file/d/..."
+                        className="w-full h-8.5 px-2.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-[#0066CC]"
+                        required
+                      />
+                      <p className="text-[11px] text-slate-500">
+                        Share the Google Sheet/Drive CSV as <em>Anyone with the link (Viewer)</em>, or export it as CSV from Drive and click <strong>Upload CSV / TXT</strong> above.
+                      </p>
                     </div>
                   )}
 
@@ -1308,7 +1597,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
                         value={subConsentSource}
                         onChange={(e) => setSubConsentSource(e.target.value)}
                         className="w-full h-8.5 px-2.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-[#0066CC]"
-                        placeholder="Website Signup / Customer List"
+                        placeholder="Website Signup / Previous List"
                       />
                     </div>
                     <button
@@ -1316,7 +1605,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
                       disabled={isAddingSubs}
                       className="h-8.5 px-3.5 text-[11.5px] font-semibold rounded-md bg-[#0066CC] text-white hover:bg-[#0052A3] whitespace-nowrap shrink-0"
                     >
-                      {isAddingSubs ? 'Saving...' : subAddMode === 'bulk' ? 'Add Emails to List' : 'Add Subscriber'}
+                      {isAddingSubs
+                        ? 'Importing...'
+                        : subAddMode === 'url'
+                        ? 'Fetch Subscribers'
+                        : subAddMode === 'bulk'
+                        ? 'Add Emails to List'
+                        : 'Add Subscriber'}
                     </button>
                   </div>
                 </form>
@@ -1390,10 +1685,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
                     <div>
                       <h2 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
                         <Send className="w-4 h-4 text-[#0066CC]" />
-                        <span>Resend Campaign Composer</span>
+                        <span>Bulk Email &amp; Promotion Sender</span>
                       </h2>
                       <p className="text-[11.5px] text-slate-500 mt-0.5">
-                        Sends authenticated HTML + plain-text emails with RFC-8058 one-click unsubscribe headers.
+                        Send newsletters or promotions in bulk via Resend with HTML, plain-text, and one-click unsubscribe headers.
                       </p>
                     </div>
                     <span
@@ -1405,6 +1700,34 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
                     >
                       {resendConfigured ? 'Resend API Connected' : 'Add RESEND_API_KEY in Secrets'}
                     </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pb-1">
+                    <span className="text-[11px] font-semibold text-slate-700">Campaign Type</span>
+                    <div className="inline-flex p-0.5 bg-slate-100 border border-slate-200 rounded-md">
+                      <button
+                        type="button"
+                        onClick={() => setCampType('newsletter')}
+                        className={`px-3 py-1 text-[11.5px] font-semibold rounded ${
+                          campType === 'newsletter'
+                            ? 'bg-white text-slate-900 shadow-xs'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        Newsletter
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setCampType('promotion')}
+                        className={`px-3 py-1 text-[11.5px] font-semibold rounded ${
+                          campType === 'promotion'
+                            ? 'bg-white text-[#0066CC] shadow-xs'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        Promotion
+                      </button>
+                    </div>
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -1435,7 +1758,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
                     </div>
                     <div>
                       <label htmlFor="camp-reply-to" className="block text-[11px] font-semibold text-slate-700 mb-1">
-                        Reply-To Email (Optional)
+                        Reply-To Professional Mailbox (Optional)
                       </label>
                       <input
                         type="email"
@@ -1458,7 +1781,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
                         id="camp-subject"
                         value={campSubject}
                         onChange={(e) => setCampSubject(e.target.value)}
-                        placeholder="Monthly Updates & Announcements"
+                        placeholder={
+                          campType === 'promotion'
+                            ? 'Limited-Time Offer Inside'
+                            : 'Monthly Updates & Announcements'
+                        }
                         className="w-full h-8.5 px-2.5 text-xs border border-slate-300 rounded-md focus:outline-none focus:border-[#0066CC]"
                       />
                     </div>
@@ -1477,6 +1804,37 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
                     </div>
                   </div>
 
+                  {campType === 'promotion' && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-blue-50/60 border border-blue-200 rounded-md p-3">
+                      <div>
+                        <label htmlFor="camp-cta-label" className="block text-[11px] font-semibold text-slate-700 mb-1">
+                          Promotion Button Label (Optional)
+                        </label>
+                        <input
+                          type="text"
+                          id="camp-cta-label"
+                          value={campCtaLabel}
+                          onChange={(e) => setCampCtaLabel(e.target.value)}
+                          placeholder="Claim Offer Now"
+                          className="w-full h-8.5 px-2.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-[#0066CC]"
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="camp-cta-url" className="block text-[11px] font-semibold text-slate-700 mb-1">
+                          Promotion Link URL (Optional)
+                        </label>
+                        <input
+                          type="url"
+                          id="camp-cta-url"
+                          value={campCtaUrl}
+                          onChange={(e) => setCampCtaUrl(e.target.value)}
+                          placeholder="https://yourdomain.com/promo"
+                          className="w-full h-8.5 px-2.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:border-[#0066CC]"
+                        />
+                      </div>
+                    </div>
+                  )}
+
                   <div>
                     <label htmlFor="camp-body" className="block text-[11px] font-semibold text-slate-700 mb-1">
                       Message Body <span className="text-red-600">*</span>
@@ -1486,7 +1844,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
                       rows={5}
                       value={campBodyText}
                       onChange={(e) => setCampBodyText(e.target.value)}
-                      placeholder="Write your newsletter announcement here. Plain-text and responsive HTML with a physical footer and one-click unsubscribe link are generated automatically."
+                      placeholder={
+                        campType === 'promotion'
+                          ? 'Write your promotional message here. Include offer details, expiration date, or call to action.'
+                          : 'Write your newsletter announcement here. Plain-text and responsive HTML with a physical footer and one-click unsubscribe link are generated automatically.'
+                      }
                       className="w-full p-2.5 text-xs border border-slate-300 rounded-md focus:outline-none focus:border-[#0066CC]"
                     />
                   </div>
@@ -1506,16 +1868,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
 
                   <div className="pt-2 border-t border-slate-200 flex flex-col sm:flex-row sm:items-end justify-between gap-3">
                     <div className="flex items-end gap-2 flex-1">
-                      <div className="flex-1 max-w-xs">
+                      <div className="flex-1 max-w-md">
                         <label htmlFor="camp-test-email" className="block text-[11px] font-semibold text-slate-700 mb-1">
-                          Send Test First
+                          Inbox Placement Seed Test (up to 5 comma-separated emails)
                         </label>
                         <input
-                          type="email"
+                          type="text"
                           id="camp-test-email"
                           value={campTestEmail}
                           onChange={(e) => setCampTestEmail(e.target.value)}
-                          placeholder="your-inbox@gmail.com"
+                          placeholder="you@gmail.com, inbox@outlook.com, support@yourdomain.com"
                           className="w-full h-8.5 px-2.5 text-xs border border-slate-300 rounded-md focus:outline-none focus:border-[#0066CC]"
                         />
                       </div>
@@ -1525,7 +1887,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
                         onClick={() => handleSendCampaign('test')}
                         className="h-8.5 px-3 text-[11.5px] font-semibold rounded-md border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 whitespace-nowrap"
                       >
-                        Send Test
+                        Send Placement Test
                       </button>
                     </div>
 
@@ -1537,28 +1899,225 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
                     >
                       {isSendingCampaign
                         ? 'Sending via Resend...'
-                        : `Send Campaign (${activeSubscribedCount} Subscribed)`}
+                        : `Send ${campType === 'promotion' ? 'Promotion' : 'Newsletter'} (${activeSubscribedCount} Subscribed)`}
                     </button>
                   </div>
                 </section>
 
-                {/* CLOUDFLARE DNS & PAGES CONNECTION CHECKLIST */}
+                {/* PRE-SEND DELIVERABILITY & DNS VERIFICATION TOOL (SPF, DMARC, DKIM & INBOX TEST) */}
+                <section className="bg-white border border-slate-200 rounded-lg p-4 sm:p-5 space-y-3.5">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div>
+                      <h2 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
+                        <ShieldCheck className="w-4 h-4 text-[#0066CC]" />
+                        <span>Deliverability &amp; DNS Pre-Flight Tester</span>
+                      </h2>
+                      <p className="text-[11.5px] text-slate-500 mt-0.5">
+                        Verify live SPF, DMARC, DKIM, domain isolation, and spam triggers before sending bulk claimant notifications.
+                      </p>
+                    </div>
+                    {(!campSubject.trim() || !campBodyText.trim()) && (
+                      <button
+                        type="button"
+                        onClick={handleLoadSampleDraft}
+                        className="px-2.5 py-1 text-[11px] font-semibold rounded border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+                      >
+                        Load Sample Notification Draft
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="flex flex-col sm:flex-row sm:items-end gap-2.5">
+                    <div className="flex-1">
+                      <label
+                        htmlFor="deliv-domain-input"
+                        className="block text-[11px] font-semibold text-slate-700 mb-1"
+                      >
+                        Sending Domain or From Email to Audit
+                      </label>
+                      <input
+                        type="text"
+                        id="deliv-domain-input"
+                        value={deliverabilityTarget}
+                        onChange={(e) => setDeliverabilityTarget(e.target.value)}
+                        placeholder={
+                          campFromEmail && campFromEmail !== 'news@yourdomain.com'
+                            ? campFromEmail
+                            : 'mail.departmentofworkforceservices.com.ng'
+                        }
+                        className="w-full h-8.5 px-2.5 text-xs font-mono border border-slate-300 rounded-md focus:outline-none focus:border-[#0066CC]"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      disabled={isCheckingDeliverability}
+                      onClick={() => handleCheckDeliverability()}
+                      className="h-8.5 px-3.5 text-[11.5px] font-semibold rounded-md bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-60 inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0"
+                    >
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 ${isCheckingDeliverability ? 'animate-spin' : ''}`}
+                      />
+                      <span>
+                        {isCheckingDeliverability ? 'Checking DNS...' : 'Verify SPF, DMARC & DKIM'}
+                      </span>
+                    </button>
+                  </div>
+
+                  {deliverabilityReport && (
+                    <div className="border border-slate-200 rounded-md overflow-hidden">
+                      <div className="px-3.5 py-2.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="flex flex-wrap items-center gap-2 min-w-0">
+                          <span className="font-mono font-bold text-slate-900">
+                            {deliverabilityReport.domain}
+                          </span>
+                          <span className="px-1.5 py-0.5 text-[10.5px] font-semibold rounded bg-slate-200/80 text-slate-700">
+                            {deliverabilityReport.isSubdomain ? 'Dedicated Subdomain' : 'Root Domain'}
+                          </span>
+                          {deliverabilityReport.resendDomainStatus !== 'unconfigured' && (
+                            <span
+                              className={`px-1.5 py-0.5 text-[10.5px] font-semibold rounded border ${
+                                deliverabilityReport.resendDomainStatus === 'verified'
+                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                  : 'bg-amber-50 text-amber-800 border-amber-200'
+                              }`}
+                            >
+                              Resend: {deliverabilityReport.resendDomainStatus}
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span
+                            className={`px-2 py-0.5 text-[11px] font-bold rounded border tabular-nums ${
+                              deliverabilityReport.verdict === 'ready'
+                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                : deliverabilityReport.verdict === 'warning'
+                                ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                : 'bg-red-50 text-red-700 border-red-200'
+                            }`}
+                          >
+                            Score {deliverabilityReport.score}/100 ·{' '}
+                            {deliverabilityReport.verdict === 'ready'
+                              ? 'Ready for Bulk Send'
+                              : deliverabilityReport.verdict === 'warning'
+                              ? 'Review Warnings'
+                              : 'Action Required'}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="divide-y divide-slate-200">
+                        {deliverabilityReport.checks.map((chk) => (
+                          <div key={chk.id} className="p-3 space-y-1.5 text-xs">
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="flex items-center gap-1.5 font-semibold text-slate-900">
+                                {chk.status === 'pass' ? (
+                                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                                ) : chk.status === 'warn' ? (
+                                  <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                                ) : (
+                                  <XCircle className="w-3.5 h-3.5 text-red-600 shrink-0" />
+                                )}
+                                <span>{chk.label}</span>
+                              </div>
+                              <span
+                                className={`px-1.5 py-0.5 text-[10px] font-bold uppercase rounded border shrink-0 ${
+                                  chk.status === 'pass'
+                                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                    : chk.status === 'warn'
+                                    ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                    : 'bg-red-50 text-red-700 border-red-200'
+                                }`}
+                              >
+                                {chk.status}
+                              </span>
+                            </div>
+
+                            <p className="text-[11.5px] text-slate-600 leading-relaxed">{chk.summary}</p>
+
+                            {chk.recordsFound.length > 0 && (
+                              <div className="bg-slate-50 border border-slate-200 rounded px-2.5 py-1.5 space-y-1">
+                                {chk.recordsFound.map((rec, idx) => (
+                                  <div
+                                    key={`${chk.id}-rec-${idx}`}
+                                    className="font-mono text-[10.5px] text-slate-700 break-all"
+                                  >
+                                    {rec}
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+
+                            {chk.recommendation && (
+                              <p className="text-[11px] text-slate-700">
+                                <strong>Fix:</strong> {chk.recommendation}
+                              </p>
+                            )}
+
+                            {chk.recommendedDnsRecord && (
+                              <div className="bg-blue-50/70 border border-blue-200 rounded px-2.5 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                                <div className="text-[10.5px] font-mono text-slate-800 break-all space-y-0.5">
+                                  <div>
+                                    <span className="font-bold text-[#0066CC]">
+                                      {chk.recommendedDnsRecord.type}
+                                    </span>{' '}
+                                    · Host: <strong>{chk.recommendedDnsRecord.host}</strong>
+                                  </div>
+                                  <div>Value: {chk.recommendedDnsRecord.value}</div>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleCopyDnsValue(chk.id, chk.recommendedDnsRecord!.value)
+                                  }
+                                  className="inline-flex items-center gap-1 px-2 py-1 text-[10.5px] font-semibold rounded border border-blue-300 bg-white text-[#0066CC] hover:bg-blue-50 shrink-0 self-start sm:self-center"
+                                >
+                                  {copiedDnsId === chk.id ? (
+                                    <Check className="w-3 h-3" />
+                                  ) : (
+                                    <Copy className="w-3 h-3" />
+                                  )}
+                                  <span>{copiedDnsId === chk.id ? 'Copied' : 'Copy Value'}</span>
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {lastTestedSeeds.length > 0 && (
+                    <div className="bg-emerald-50 border border-emerald-200 rounded-md p-3 space-y-1 text-[11.5px] text-emerald-950">
+                      <div className="font-bold flex items-center gap-1.5">
+                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700" />
+                        <span>
+                          Inbox Placement Test Dispatched to {lastTestedSeeds.join(', ')}
+                        </span>
+                      </div>
+                      <p className="text-emerald-900 leading-relaxed">
+                        Open those inboxes, confirm the test landed in <strong>Primary Inbox</strong> (not Spam/Junk), and inspect message headers (&ldquo;Show original&rdquo; in Gmail) to verify <strong>SPF: PASS</strong>, <strong>DKIM: PASS</strong>, and <strong>DMARC: PASS</strong> before launching the full subscriber broadcast.
+                      </p>
+                    </div>
+                  )}
+                </section>
+
+                {/* CLOUDFLARE DNS, ROOT VS SUBDOMAIN & PROFESSIONAL MAILBOX CHECKLIST */}
                 <section className="bg-white border border-slate-200 rounded-lg p-4 space-y-2 text-xs">
                   <div className="font-bold text-slate-900">
-                    Cloudflare DNS + Resend Domain Setup Checklist
+                    Subdomain + Professional Mailbox Deliverability Checklist
                   </div>
-                  <ol className="list-decimal list-inside space-y-1 text-[11.5px] text-slate-600 leading-relaxed">
+                  <ol className="list-decimal list-inside space-y-1.5 text-[11.5px] text-slate-600 leading-relaxed">
                     <li>
-                      In <strong>Resend → Domains</strong>, add your custom domain (e.g. <code>mail.yourdomain.com</code>) to generate your <strong>SPF</strong>, <strong>DKIM</strong>, and <strong>DMARC</strong> records.
+                      <strong>How to create the subdomain:</strong> In <strong>Resend → Domains → Add Domain</strong>, enter <code>mail.yourdomain.com</code> (no separate hosting needed), then add its DNS records (<code>TXT</code> DKIM, <code>MX</code>, and <code>TXT</code> SPF on <code>mail</code>/<code>send.mail</code>) as <strong>DNS only (Grey Cloud)</strong> in Cloudflare or your domain DNS.
                     </li>
                     <li>
-                      In <strong>Cloudflare DNS</strong>, paste those TXT/MX/CNAME records with Proxy Status set to <strong>DNS only (Grey Cloud)</strong> so Gmail verifies SPF &amp; DKIM cleanly.
+                      <strong>Keep your 2 professional mailboxes on the root domain:</strong> Your 2 hMail/Hostinger mailboxes (<code>@yourdomain.com</code>) keep their root <code>MX</code> &amp; root <code>SPF</code> untouched so 1-on-1 mail works normally. Connect one as your <strong>Reply-To Professional Mailbox</strong> above and <strong>Alert Email</strong> in settings—never blast bulk lists directly from a 2-mailbox webmail account.
                     </li>
                     <li>
-                      Add <code>RESEND_API_KEY</code> and <code>RESEND_DEFAULT_FROM</code> in server environment Secrets (never in client code).
+                      <strong>DMARC + Single SPF + Grey Cloud:</strong> Add a <code>_dmarc</code> TXT record (<code>v=DMARC1; p=none;</code> or <code>p=quarantine;</code>), never duplicate <code>v=spf1</code> on the same host, and warm up newly verified domains in smaller batches.
                     </li>
                     <li>
-                      <strong>Cloudflare Pages note:</strong> Build static assets with <code>npm run build</code> (output <code>dist/</code>, SPA fallback <code>_redirects</code> included). Set <code>VITE_API_BASE_URL</code> in Cloudflare Pages build env to your Express/SQLite server URL, and set <code>CLOUDFLARE_PAGES_ORIGIN</code> on the server—or point Cloudflare DNS directly to your Node deployment.
+                      <strong>Server Secrets:</strong> Add <code>RESEND_API_KEY</code> and <code>RESEND_DEFAULT_FROM</code> in server environment Secrets (never in client code). For static Cloudflare Pages + external API setups, set <code>VITE_API_BASE_URL</code> and <code>CLOUDFLARE_PAGES_ORIGIN</code>.
                     </li>
                   </ol>
                 </section>
@@ -1949,7 +2508,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
               <form onSubmit={handleSaveSettings} className="space-y-3.5">
                 <div>
                   <label htmlFor="admin-alert-email" className="block text-[11.5px] font-semibold text-slate-700 mb-1">
-                    Custom Domain Alert Email
+                    Connected Professional Mailbox / Alert Email (hMail or Custom Domain)
                   </label>
                   <input
                     type="email"
@@ -1957,8 +2516,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
                     value={settings.alertEmail}
                     onChange={(e) => setSettings({ ...settings, alertEmail: e.target.value })}
                     className="w-full h-9 px-3 text-xs sm:text-[13px] border border-slate-300 rounded-md focus:outline-none focus:border-[#0066CC]"
-                    placeholder="alerts@yourdomain.com"
+                    placeholder="support@yourdomain.com"
                   />
+                  <p className="text-[11px] text-slate-500 mt-1">
+                    Receives real-time Resend alert emails when submissions arrive and auto-populates Reply-To in Email Sender.
+                  </p>
                 </div>
 
                 <div>
@@ -1999,7 +2561,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
                     className="w-3.5 h-3.5 accent-[#0066CC]"
                   />
                   <label htmlFor="toggle-email-alerts" className="text-xs sm:text-[13px] text-slate-700">
-                    Enable instant custom-domain email alert logging
+                    Send real-time email alerts to Connected Professional Mailbox (requires Resend Secrets)
                   </label>
                 </div>
 
@@ -2026,16 +2588,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
                   <button
                     type="button"
                     onClick={async () => {
-                      await fetch(apiUrl('/api/visitors/alert'), {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({
-                          eventType: 'page_visit',
-                          contact: settings.alertEmail,
-                          method: 'test',
-                        }),
-                      });
-                      showStatusMessage(`Test visitor alert dispatched to ${settings.alertEmail}.`, 'success');
+                      try {
+                        const resp = await fetch(apiUrl('/api/visitors/alert'), {
+                          method: 'POST',
+                          headers: { 'Content-Type': 'application/json' },
+                          body: JSON.stringify({
+                            eventType: 'page_visit',
+                            contact: settings.alertEmail,
+                            method: 'test',
+                          }),
+                        });
+                        const data = await resp.json();
+                        showStatusMessage(
+                          data.emailNote || `Test visitor alert logged for ${settings.alertEmail}.`,
+                          data.emailDispatched ? 'success' : 'info'
+                        );
+                      } catch {
+                        showStatusMessage('Could not dispatch test alert.', 'error');
+                      }
                     }}
                     className="px-3 py-1.5 text-[11.5px] font-semibold rounded-md border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
                   >
@@ -2043,6 +2613,25 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
                   </button>
                 </div>
               </form>
+
+              <div className="pt-3 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2.5">
+                <div className="text-xs">
+                  <div className="font-semibold text-slate-900">Bulk Newsletter &amp; Promotion Sender</div>
+                  <p className="text-[11.5px] text-slate-500">
+                    {resendConfigured
+                      ? `Resend API is active (${activeSubscribedCount} subscribed). Dispatch newsletters or promotions in bulk.`
+                      : `Set RESEND_API_KEY in server Secrets to send bulk newsletters & promotions (${activeSubscribedCount} subscribed).`}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('newsletter')}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11.5px] font-semibold rounded-md bg-[#0066CC] text-white hover:bg-[#0052A3] shrink-0"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  <span>Open Email &amp; Promotion Sender</span>
+                </button>
+              </div>
             </section>
 
             <section className="bg-white border border-slate-200 rounded-lg p-4 sm:p-5">
@@ -2228,15 +2817,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
                       <span className="font-medium text-slate-900">{selectedRecord.bioData.dateOfBirth}</span>
                     </div>
                     <div>
-                      <span className="text-slate-500 block">Claimant ID</span>
+                      <span className="text-slate-500 block">SSN</span>
                       <span className="font-mono font-medium text-slate-900">
                         {selectedRecord.bioData.claimantRefId}
-                      </span>
-                    </div>
-                    <div>
-                      <span className="text-slate-500 block">Occupation</span>
-                      <span className="font-medium text-slate-900">
-                        {selectedRecord.bioData.occupation || '—'}
                       </span>
                     </div>
                     <div>
@@ -2252,15 +2835,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
                       <span className="font-medium text-slate-900">
                         {selectedRecord.bioData.streetAddress}, {selectedRecord.bioData.city},{' '}
                         {selectedRecord.bioData.stateRegion} {selectedRecord.bioData.postalCode}
-                      </span>
-                    </div>
-                    <div className="sm:col-span-2">
-                      <span className="text-slate-500 block">Emergency Contact</span>
-                      <span className="font-medium text-slate-900">
-                        {selectedRecord.bioData.emergencyContactName || '—'}{' '}
-                        {selectedRecord.bioData.emergencyContactPhone
-                          ? `(${selectedRecord.bioData.emergencyContactPhone})`
-                          : ''}
                       </span>
                     </div>
                   </div>

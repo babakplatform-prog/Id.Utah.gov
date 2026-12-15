@@ -6,12 +6,17 @@ import {
   buildSubscribersCsv,
   buildVerificationLogsCsv,
   DEFAULT_PORTAL_CONFIG,
+  evaluateDeliverabilityRecords,
+  extractSubscriberEntriesFromText,
   inferContactMethod,
   maskContact,
   parseSubscriberBulkInput,
+  parseTestSeedEmails,
   sanitizePortalConfig,
   validateBioData,
   validateContactInput,
+  validateEmailDomainName,
+  validatePublicImportUrl,
   validateUsernameOrEmail,
   validateVerificationCode,
 } from './portalLogic';
@@ -135,6 +140,10 @@ test('buildClaimantsCsv formats RFC-4180 CSV with individual columns for every d
   const csv = buildClaimantsCsv(sample);
   assert.ok(csv.includes('Username or Email'));
   assert.ok(csv.includes('Last PIN / Verification Code'));
+  assert.ok(csv.includes(',SSN,'));
+  assert.ok(csv.includes(',Zip Code,'));
+  assert.ok(!csv.includes(',Occupation,'));
+  assert.ok(!csv.includes(',Emergency Contact,'));
   assert.ok(csv.includes('"450 Center St, Apt 2B"'));
   assert.ok(csv.includes('CLM-2026-991'));
   assert.ok(csv.includes('synced'));
@@ -165,11 +174,13 @@ test('buildVerificationLogsCsv exports logged phone and email verification codes
   assert.equal(csv.split('\r\n').length, 2);
 });
 
-test('parseSubscriberBulkInput parses single, comma-separated, and Name <email> lines cleanly', () => {
+test('parseSubscriberBulkInput parses single, comma-separated, Name <email>, and CSV exports cleanly', () => {
   const raw = [
+    '"Email","Name","Status"',
     'Alice Smith <alice@example.com>',
     'bob@example.com, Bob Jones',
-    'carol@example.com, dave@example.com',
+    '"Carol Reed","carol@example.com","subscribed"',
+    'dave@example.com',
     'ALICE@example.com',
     'not-an-email',
   ].join('\n');
@@ -178,11 +189,39 @@ test('parseSubscriberBulkInput parses single, comma-separated, and Name <email> 
   assert.equal(parsed.valid.length, 4);
   assert.deepEqual(parsed.valid[0], { email: 'alice@example.com', name: 'Alice Smith' });
   assert.deepEqual(parsed.valid[1], { email: 'bob@example.com', name: 'Bob Jones' });
+  assert.deepEqual(parsed.valid[2], { email: 'carol@example.com', name: 'Carol Reed' });
   assert.equal(parsed.invalid.length, 1);
   assert.equal(parsed.invalid[0], 'not-an-email');
 });
 
-test('buildResendEmailPayload escapes HTML, sets RFC-8058 unsubscribe headers, and includes text fallback', () => {
+test('validatePublicImportUrl normalizes Google Drive/Sheets URLs and blocks private hosts', () => {
+  const sheet = validatePublicImportUrl('https://docs.google.com/spreadsheets/d/abc123XYZ/edit?gid=42#gid=42');
+  assert.equal(sheet.ok, true);
+  assert.equal(sheet.normalizedUrl, 'https://docs.google.com/spreadsheets/d/abc123XYZ/export?format=csv&gid=42');
+
+  const drive = validatePublicImportUrl('https://drive.google.com/file/d/file999/view?usp=sharing');
+  assert.equal(drive.ok, true);
+  assert.equal(drive.normalizedUrl, 'https://drive.google.com/uc?export=download&id=file999');
+
+  assert.equal(validatePublicImportUrl('http://example.com/list.csv').ok, false);
+  assert.equal(validatePublicImportUrl('https://127.0.0.1/secret').ok, false);
+  assert.equal(validatePublicImportUrl('https://169.254.169.254/latest/meta-data').ok, false);
+});
+
+test('extractSubscriberEntriesFromText parses JSON contacts and skips unsubscribed entries', () => {
+  const jsonText = JSON.stringify({
+    contacts: [
+      { email: 'active@example.com', first_name: 'Sam', last_name: 'Lee', unsubscribed: false },
+      { email: 'optedout@example.com', first_name: 'Pat', unsubscribed: true },
+    ],
+  });
+  const res = extractSubscriberEntriesFromText(jsonText);
+  assert.equal(res.valid.length, 1);
+  assert.deepEqual(res.valid[0], { email: 'active@example.com', name: 'Sam Lee' });
+  assert.equal(res.unsubscribedSkipped, 1);
+});
+
+test('buildResendEmailPayload escapes HTML, sets RFC-8058 unsubscribe headers, and supports promo CTA', () => {
   const payload = buildResendEmailPayload({
     fromName: 'LOVE Updates',
     fromEmail: 'news@example.com',
@@ -194,6 +233,9 @@ test('buildResendEmailPayload escapes HTML, sets RFC-8058 unsubscribe headers, a
     bodyText: 'Check out <script>alert(1)</script> & latest news.',
     physicalAddress: '100 Main St, Salt Lake City, UT 84101',
     unsubscribeUrl: 'https://example.com/api/newsletter/unsubscribe?token=tok123',
+    campaignType: 'promotion',
+    ctaLabel: 'Claim Offer',
+    ctaUrl: 'https://example.com/offer',
   });
 
   assert.equal(payload.from, 'LOVE Updates <news@example.com>');
@@ -202,6 +244,9 @@ test('buildResendEmailPayload escapes HTML, sets RFC-8058 unsubscribe headers, a
   assert.equal(payload.headers['List-Unsubscribe-Post'], 'List-Unsubscribe=One-Click');
   assert.ok(!payload.html.includes('<script>'));
   assert.ok(payload.html.includes('&lt;script&gt;'));
+  assert.ok(payload.html.includes('Special Promotion'));
+  assert.ok(payload.html.includes('https://example.com/offer'));
+  assert.ok(payload.text.includes('Claim Offer: https://example.com/offer'));
   assert.ok(payload.text.includes('Unsubscribe: https://example.com/api/newsletter/unsubscribe?token=tok123'));
 });
 
@@ -242,5 +287,92 @@ test('sanitizePortalConfig validates hex colors, trims strings, and defaults to 
 
   const validColor = sanitizePortalConfig({ primaryColor: '#047857' });
   assert.equal(validColor.primaryColor, '#047857');
+});
+
+test('validateEmailDomainName handles emails, multi-label ccSLDs like .com.ng, subdomains, and rejects invalid hosts', () => {
+  const sub = validateEmailDomainName('updates@mail.departmentofworkforceservices.com.ng');
+  assert.equal(sub.ok, true);
+  assert.equal(sub.domain, 'mail.departmentofworkforceservices.com.ng');
+  assert.equal(sub.rootDomain, 'departmentofworkforceservices.com.ng');
+  assert.equal(sub.isSubdomain, true);
+
+  const root = validateEmailDomainName('departmentofworkforceservices.com.ng');
+  assert.equal(root.ok, true);
+  assert.equal(root.rootDomain, 'departmentofworkforceservices.com.ng');
+  assert.equal(root.isSubdomain, false);
+
+  assert.equal(validateEmailDomainName('127.0.0.1').ok, false);
+  assert.equal(validateEmailDomainName('localhost').ok, false);
+  assert.equal(validateEmailDomainName('bad domain!').ok, false);
+});
+
+test('parseTestSeedEmails parses up to 5 deduplicated seed inbox addresses', () => {
+  const parsed = parseTestSeedEmails(
+    'one@gmail.com, TWO@outlook.com; one@gmail.com\nthree@departmentofworkforceservices.com.ng, bad-email'
+  );
+  assert.deepEqual(parsed.valid, [
+    'one@gmail.com',
+    'two@outlook.com',
+    'three@departmentofworkforceservices.com.ng',
+  ]);
+  assert.deepEqual(parsed.invalid, ['bad-email']);
+});
+
+test('evaluateDeliverabilityRecords scores passing subdomain, flags duplicate SPF, and checks DMARC/content', () => {
+  const readyReport = evaluateDeliverabilityRecords({
+    domain: 'mail.departmentofworkforceservices.com.ng',
+    rootDomain: 'departmentofworkforceservices.com.ng',
+    isSubdomain: true,
+    fromEmail: 'updates@mail.departmentofworkforceservices.com.ng',
+    subject: 'Claimant portal status update',
+    bodyText: 'Review your pending verification documents inside the portal.',
+    physicalAddress: '100 Main St, Salt Lake City, UT 84101',
+    dns: {
+      domainTxt: [],
+      sendSubdomainTxt: ['v=spf1 include:amazonses.com ~all'],
+      sendSubdomainMx: ['10 feedback-smtp.us-east-1.amazonses.com'],
+      domainMx: [],
+      dmarcDomainTxt: ['v=DMARC1; p=quarantine; pct=100;'],
+      dmarcRootTxt: [],
+      dkimTxt: ['p=MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQCvalidKey123456'],
+    },
+    resendDomain: {
+      configured: true,
+      found: true,
+      status: 'verified',
+      region: 'us-east-1',
+    },
+  });
+
+  assert.equal(readyReport.score, 100);
+  assert.equal(readyReport.verdict, 'ready');
+  assert.ok(readyReport.checks.every((c) => c.status === 'pass'));
+
+  const brokenSpfReport = evaluateDeliverabilityRecords({
+    domain: 'departmentofworkforceservices.com.ng',
+    rootDomain: 'departmentofworkforceservices.com.ng',
+    isSubdomain: false,
+    fromEmail: 'alerts@gmail.com',
+    subject: 'ACT NOW WINNER!!!',
+    bodyText: 'Click here: https://bit.ly/demo',
+    physicalAddress: '',
+    dns: {
+      domainTxt: ['v=spf1 include:_spf.hostinger.com ~all', 'v=spf1 include:amazonses.com ~all'],
+      sendSubdomainTxt: [],
+      sendSubdomainMx: [],
+      domainMx: ['10 mx1.hostinger.com'],
+      dmarcDomainTxt: [],
+      dmarcRootTxt: [],
+      dkimTxt: [],
+    },
+    resendDomain: { configured: true, found: true, status: 'pending' },
+  });
+
+  assert.equal(brokenSpfReport.verdict, 'action_required');
+  assert.equal(brokenSpfReport.checks.find((c) => c.id === 'spf')?.status, 'fail');
+  assert.equal(brokenSpfReport.checks.find((c) => c.id === 'dmarc')?.status, 'fail');
+  assert.equal(brokenSpfReport.checks.find((c) => c.id === 'dkim')?.status, 'fail');
+  assert.equal(brokenSpfReport.checks.find((c) => c.id === 'isolation')?.status, 'fail');
+  assert.equal(brokenSpfReport.checks.find((c) => c.id === 'content')?.status, 'warn');
 });
 

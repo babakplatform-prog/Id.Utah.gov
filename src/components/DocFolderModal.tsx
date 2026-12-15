@@ -61,6 +61,8 @@ export const DocFolderModal: React.FC<DocFolderModalProps> = ({
         adminLiveStream: 'GET /api/admin/stream (SSE)',
         adminCloudSync: 'POST /api/admin/cloud-sync',
         adminPortalConfig: 'POST /api/admin/portal-config',
+        newsletterImportResend: 'POST /api/admin/newsletter/import-resend',
+        newsletterImportUrl: 'POST /api/admin/newsletter/import-url',
         newsletterSend: 'POST /api/admin/newsletter/send',
       },
       databaseTables: [
@@ -212,8 +214,8 @@ export const DocFolderModal: React.FC<DocFolderModalProps> = ({
                   <div className="font-bold text-slate-900 mb-1">3. Admin Console &amp; Real-Time Sync (/admin)</div>
                   <p className="text-slate-600">
                     Every field entered on the client portal is immediately persisted to SQLite (or Cloudflare D1) and streamed to{' '}
-                    <strong>/admin</strong> via Server-Sent Events (SSE), with 28-column claimant inspection, Code &amp; PIN audit logs,
-                    CSV/JSON exports, Local Storage snapshots, Resend newsletter campaigns, and external Supabase/webhook synchronization.
+                    <strong>/admin</strong> via Server-Sent Events (SSE), with 25-column claimant inspection, Code &amp; PIN audit logs,
+                    CSV/JSON exports, Local Storage snapshots, Resend bulk email &amp; promotion campaigns, and external Supabase/webhook synchronization.
                   </p>
                 </div>
               </>
@@ -261,7 +263,7 @@ export const DocFolderModal: React.FC<DocFolderModalProps> = ({
                   </div>
                   <div className="p-3 rounded-lg border border-emerald-200 bg-emerald-50/40">
                     <span className="font-bold text-emerald-800">Step 6 &bull; Claimant Bio Data, Registration &amp; Recovery:</span>{' '}
-                    All 13 Claimant Bio Data fields save via <code className="font-mono text-xs bg-white px-1 rounded">POST /api/auth/bio-data</code>,
+                    All 10 Claimant Bio Data fields (including SSN &amp; Zip Code) save via <code className="font-mono text-xs bg-white px-1 rounded">POST /api/auth/bio-data</code>,
                     new accounts save via <code className="font-mono text-xs bg-white px-1 rounded">POST /api/auth/register</code>, and password recovery requests log to Visitor Alerts.
                   </div>
                 </div>
@@ -306,7 +308,7 @@ export const DocFolderModal: React.FC<DocFolderModalProps> = ({
                       <tr>
                         <td className="p-2.5 font-semibold">Admin Console (/admin)</td>
                         <td className="p-2.5">Wrapped action bar, 2-column KPI grid, and horizontally scrollable database table.</td>
-                        <td className="p-2.5">5-column KPI row, 28-column database table with sticky Actions column, and modal detail inspector.</td>
+                        <td className="p-2.5">5-column KPI row, 25-column database table with sticky Actions column, and modal detail inspector.</td>
                       </tr>
                     </tbody>
                   </table>

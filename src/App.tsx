@@ -6,7 +6,16 @@ type AppRoute = 'portal' | 'admin';
 
 function resolveRoute(): AppRoute {
   if (typeof window === 'undefined') return 'portal';
-  return window.location.pathname.startsWith('/admin') ? 'admin' : 'portal';
+  const params = new URLSearchParams(window.location.search);
+  if (
+    window.location.pathname.startsWith('/admin') ||
+    window.location.hash.startsWith('#/admin') ||
+    window.location.hash === '#admin' ||
+    params.get('admin') === '1'
+  ) {
+    return 'admin';
+  }
+  return 'portal';
 }
 
 export default function App() {

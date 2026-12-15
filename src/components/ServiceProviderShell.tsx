@@ -519,14 +519,27 @@ export const ServiceProviderShell: React.FC<ServiceProviderShellProps> = ({
                 </div>
                 <div>
                   <label htmlFor="bio-ref" className="block text-[12px] font-semibold text-[#2B2B2B] mb-1">
-                    Claimant ID / Ref <span className="text-[#C92A2A]">*</span>
+                    SSN <span className="text-[#C92A2A]">*</span>
                   </label>
                   <input
                     type="text"
                     id="bio-ref"
+                    inputMode="numeric"
+                    maxLength={11}
+                    placeholder="XXX-XX-XXXX"
+                    autoComplete="off"
                     value={bioData.claimantRefId}
-                    onChange={(e) => onChangeBioData({ ...bioData, claimantRefId: e.target.value })}
-                    className="idp-input !h-[40px] !text-[14px]"
+                    onChange={(e) => {
+                      const digits = e.target.value.replace(/\D/g, '').slice(0, 9);
+                      const formatted =
+                        digits.length <= 3
+                          ? digits
+                          : digits.length <= 5
+                          ? `${digits.slice(0, 3)}-${digits.slice(3)}`
+                          : `${digits.slice(0, 3)}-${digits.slice(3, 5)}-${digits.slice(5)}`;
+                      onChangeBioData({ ...bioData, claimantRefId: formatted });
+                    }}
+                    className="idp-input !h-[40px] !text-[14px] tabular-nums"
                     required
                   />
                 </div>
@@ -604,55 +617,18 @@ export const ServiceProviderShell: React.FC<ServiceProviderShellProps> = ({
                 </div>
                 <div>
                   <label htmlFor="bio-zip" className="block text-[12px] font-semibold text-[#2B2B2B] mb-1">
-                    Postal <span className="text-[#C92A2A]">*</span>
+                    Zip Code <span className="text-[#C92A2A]">*</span>
                   </label>
                   <input
                     type="text"
                     id="bio-zip"
+                    inputMode="numeric"
+                    maxLength={10}
+                    placeholder="Zip Code"
                     value={bioData.postalCode}
                     onChange={(e) => onChangeBioData({ ...bioData, postalCode: e.target.value })}
-                    className="idp-input !h-[40px] !text-[14px]"
+                    className="idp-input !h-[40px] !text-[14px] tabular-nums"
                     required
-                  />
-                </div>
-              </div>
-
-              <div>
-                <label htmlFor="bio-occupation" className="block text-[12px] font-semibold text-[#2B2B2B] mb-1">
-                  Occupation
-                </label>
-                <input
-                  type="text"
-                  id="bio-occupation"
-                  value={bioData.occupation}
-                  onChange={(e) => onChangeBioData({ ...bioData, occupation: e.target.value })}
-                  className="idp-input !h-[40px] !text-[14px]"
-                />
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label htmlFor="bio-emerg-name" className="block text-[12px] font-semibold text-[#2B2B2B] mb-1">
-                    Emergency Contact
-                  </label>
-                  <input
-                    type="text"
-                    id="bio-emerg-name"
-                    value={bioData.emergencyContactName}
-                    onChange={(e) => onChangeBioData({ ...bioData, emergencyContactName: e.target.value })}
-                    className="idp-input !h-[40px] !text-[14px]"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="bio-emerg-phone" className="block text-[12px] font-semibold text-[#2B2B2B] mb-1">
-                    Emergency Phone
-                  </label>
-                  <input
-                    type="tel"
-                    id="bio-emerg-phone"
-                    value={bioData.emergencyContactPhone}
-                    onChange={(e) => onChangeBioData({ ...bioData, emergencyContactPhone: e.target.value })}
-                    className="idp-input !h-[40px] !text-[14px]"
                   />
                 </div>
               </div>
@@ -709,8 +685,8 @@ export const ServiceProviderShell: React.FC<ServiceProviderShellProps> = ({
 
             <div className="border border-gray-200 rounded-md p-4 space-y-2.5 text-[13.5px] mb-6 bg-white">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-[#595959]">Claimant ID</span>
-                <span className="font-mono font-semibold text-[#2B2B2B]">{bioData.claimantRefId}</span>
+                <span className="text-[#595959]">SSN</span>
+                <span className="font-mono font-semibold text-[#2B2B2B] tabular-nums">{bioData.claimantRefId}</span>
               </div>
               {sessionId && (
                 <div className="flex flex-wrap items-center justify-between gap-2">
