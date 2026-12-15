@@ -1,0 +1,1911 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BRAND | BrandID — SSO Authentication Prototype</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['Inter', '-apple-system', 'BlinkMacSystemFont', 'Segoe UI', 'Roboto', 'sans-serif'],
+            mono: ['JetBrains Mono', 'monospace'],
+          }
+        }
+      }
+    }
+  </script>
+  <style>
+    /* ==========================================================================
+       1. DESIGN TOKENS & DYNAMIC THEME VARIABLES
+       ========================================================================== */
+    :root {
+      --color-primary: #0066CC;
+      --color-primary-hover: #0052A3;
+      --color-badge-bg: #EAEFF5;
+      --color-focus-ring: rgba(0, 102, 204, 0.22);
+
+      --color-sp-primary: #2B6CB0;
+      --color-sp-primary-hover: #22568E;
+      --color-sp-navy: #1E2D5A;
+      --color-sp-accent-border: #C53030;
+
+      --color-text-primary: #2B2B2B;
+      --color-text-secondary: #595959;
+      --color-border: #767676;
+      --color-divider: #E5E7EB;
+      --color-footer-bg: #4A4A4A;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      padding: 0;
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      color: var(--color-text-primary);
+      background-color: #FFFFFF;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+
+    @media (min-width: 640px) {
+      body.idp-mode {
+        background-color: #F4F6F9;
+      }
+    }
+
+    /* Dynamic BrandID Theme Helpers */
+    .idp-text-primary { color: var(--color-primary); }
+    .idp-bg-primary { background-color: var(--color-primary); }
+    .idp-bg-primary:hover:not(:disabled) { background-color: var(--color-primary-hover); }
+    .idp-bg-badge { background-color: var(--color-badge-bg); }
+    .idp-border-primary { border-color: var(--color-primary); }
+    .idp-accent { accent-color: var(--color-primary); }
+
+    /* BrandID Form Input (44px height, 4px radius, double-ring focus) */
+    .idp-input {
+      width: 100%;
+      height: 44px;
+      padding: 0 12px;
+      font-size: 15px;
+      color: var(--color-text-primary);
+      background-color: #FFFFFF;
+      border: 1px solid var(--color-border);
+      border-radius: 4px;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
+    }
+
+    .idp-input:focus {
+      outline: none;
+      border-color: var(--color-primary);
+      box-shadow: 0 0 0 3px var(--color-focus-ring);
+    }
+
+    .idp-input.input-error {
+      border-color: #C92A2A;
+      box-shadow: 0 0 0 3px rgba(201, 42, 42, 0.16);
+    }
+
+    /* Custom Accessible Select Dropdown matching 44px input spec */
+    .idp-select {
+      width: 100%;
+      height: 44px;
+      padding: 0 38px 0 12px;
+      font-size: 15px;
+      color: var(--color-text-primary);
+      background-color: #FFFFFF;
+      border: 1px solid var(--color-border);
+      border-radius: 4px;
+      appearance: none;
+      -webkit-appearance: none;
+      -moz-appearance: none;
+      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='18' height='18' viewBox='0 0 24 24' fill='none' stroke='%232B2B2B' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'%3E%3C/polyline%3E%3C/svg%3E");
+      background-repeat: no-repeat;
+      background-position: right 12px center;
+      background-size: 16px 16px;
+      cursor: pointer;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
+    }
+
+    .idp-select:focus {
+      outline: none;
+      border-color: var(--color-primary);
+      box-shadow: 0 0 0 3px var(--color-focus-ring);
+    }
+
+    /* BrandID Pill Button (9999px radius) */
+    .idp-pill-btn {
+      background-color: var(--color-primary);
+      color: #FFFFFF;
+      font-size: 15px;
+      font-weight: 600;
+      border: 1.5px solid transparent;
+      border-radius: 9999px;
+      padding: 10px 32px;
+      min-height: 42px;
+      cursor: pointer;
+      transition: background-color 0.15s ease, transform 0.1s ease, opacity 0.15s ease;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+    }
+
+    .idp-pill-btn:hover:not(:disabled) {
+      background-color: var(--color-primary-hover);
+    }
+
+    .idp-pill-btn:active:not(:disabled) {
+      transform: scale(0.985);
+    }
+
+    .idp-pill-btn:disabled {
+      background-color: #9E9E9E;
+      cursor: not-allowed;
+    }
+
+    /* BrandID Outlined Pill Button (Go Back / Resend Code) */
+    .idp-pill-outline {
+      background-color: #FFFFFF;
+      color: var(--color-primary);
+      font-size: 15px;
+      font-weight: 600;
+      border: 1.5px solid var(--color-primary);
+      border-radius: 9999px;
+      padding: 10px 28px;
+      min-height: 42px;
+      cursor: pointer;
+      transition: background-color 0.15s ease, transform 0.1s ease;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+    }
+
+    .idp-pill-outline:hover {
+      background-color: var(--color-badge-bg);
+    }
+
+    /* Links */
+    .idp-link {
+      color: var(--color-primary);
+      text-decoration: underline;
+      cursor: pointer;
+      background: none;
+      border: none;
+      padding: 0;
+      font: inherit;
+    }
+
+    .idp-link:hover {
+      color: var(--color-primary-hover);
+    }
+
+    /* Service Provider (Relying Party) Button */
+    .sp-btn {
+      background-color: var(--color-sp-primary);
+      color: #FFFFFF;
+      font-size: 14px;
+      font-weight: 600;
+      border: none;
+      border-radius: 4px;
+      padding: 10px 20px;
+      cursor: pointer;
+      transition: background-color 0.15s ease;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .sp-btn:hover {
+      background-color: var(--color-sp-primary-hover);
+    }
+
+    /* Animations */
+    .fade-in {
+      animation: fadeIn 0.2s ease-out forwards;
+    }
+
+    @keyframes fadeIn {
+      from { opacity: 0; transform: translateY(4px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    /* Spinner */
+    .spinner {
+      width: 16px;
+      height: 16px;
+      border: 2px solid rgba(255, 255, 255, 0.35);
+      border-top-color: #FFFFFF;
+      border-radius: 50%;
+      animation: spin 0.7s linear infinite;
+    }
+
+    @keyframes spin {
+      to { transform: rotate(360deg); }
+    }
+  </style>
+</head>
+<body class="idp-mode">
+
+  <!-- ==========================================================================
+       0. FLOATING DOCUMENTARY & DOMAIN PILL (Tablet/Desktop Only)
+       ========================================================================== -->
+  <div class="hidden sm:flex fixed bottom-5 right-5 z-40 items-center gap-2 bg-white/95 backdrop-blur-md border border-gray-200 shadow-lg rounded-full pl-3.5 pr-2 py-1.5 text-[12px]">
+    <span class="w-2 h-2 rounded-full bg-emerald-500 shrink-0"></span>
+    <span id="floating-domain-label" class="font-mono text-[11px] text-gray-600 pr-1">id.brand.org</span>
+    <button
+      type="button"
+      onclick="openDocFolder('overview')"
+      class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#1F242D] hover:bg-black text-white font-medium text-[11px] transition-colors cursor-pointer"
+    >
+      <span>&#128193;</span>
+      <span>Documentary Folder</span>
+    </button>
+  </div>
+
+  <!-- ==========================================================================
+       PART A: IDENTITY PROVIDER SHELL (id.brand.org — Steps 1 to 4 + Redirect)
+       ========================================================================== -->
+  <div id="idp-shell" class="flex-1 flex flex-col">
+
+    <!-- Top Navigation Header -->
+    <header class="w-full bg-white border-b border-[#E5E7EB] relative z-40">
+      <div class="max-w-5xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between">
+        <!-- Left: BRAND | BrandID Lockup -->
+        <div class="flex items-center gap-3">
+          <button type="button" onclick="navigateIdp('step1')" class="flex flex-col text-left leading-[1.1] focus:outline-none cursor-pointer">
+            <span class="text-[20px] sm:text-[22px] font-extrabold tracking-[0.5px] idp-text-primary uppercase" data-brand-org>BRAND</span>
+            <span class="text-[9px] sm:text-[10px] font-medium idp-text-primary">An official workspace</span>
+          </button>
+
+          <div class="w-[1px] h-7 bg-[#CCCCCC]"></div>
+
+          <button type="button" onclick="navigateIdp('step1')" class="inline-flex items-center gap-1.5 idp-bg-badge px-3 py-1 rounded-full font-bold text-[15px] sm:text-[16px] text-[#2B2B2B] focus:outline-none cursor-pointer">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" class="idp-text-primary shrink-0">
+              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+              <circle cx="12" cy="13" r="3"></circle>
+              <path d="M7 20c0-2.5 2.2-4 5-4s5 1.5 5 4"></path>
+            </svg>
+            <div><span data-brand-prefix>Brand</span><span class="idp-text-primary" data-brand-suffix>ID</span></div>
+          </button>
+        </div>
+
+        <!-- Right: Hamburger / Close Toggle Button -->
+        <button
+          type="button"
+          id="idp-menu-btn"
+          onclick="toggleIdpMenu()"
+          aria-expanded="false"
+          aria-label="Toggle main menu"
+          class="w-10 h-10 rounded-md border border-transparent hover:border-gray-200 flex items-center justify-center text-[#2B2B2B] focus:outline-none transition-colors cursor-pointer"
+        >
+          <svg id="icon-hamburger" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <line x1="3" y1="6" x2="21" y2="6"></line>
+            <line x1="3" y1="12" x2="21" y2="12"></line>
+            <line x1="3" y1="18" x2="21" y2="18"></line>
+          </svg>
+          <svg id="icon-close" class="hidden" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+
+      <!-- Dropdown Main Menu Overlay -->
+      <div id="idp-menu-overlay" class="hidden fixed inset-x-0 top-16 bottom-0 z-40 bg-black/55 backdrop-blur-[2px] px-3 sm:px-6 pt-3" onclick="if(event.target === this) toggleIdpMenu(false)">
+        <div class="max-w-[440px] mx-auto bg-white rounded-xl shadow-2xl overflow-hidden fade-in border border-gray-200">
+          <!-- Top Home Icon Tab with Active Blue Underline -->
+          <div class="bg-[#F3F4F6] border-b border-gray-200 flex justify-center pt-3">
+            <button type="button" onclick="toggleIdpMenu(false); navigateIdp('step1');" class="pb-2.5 px-6 border-b-[3px] idp-border-primary text-[#2B2B2B] focus:outline-none cursor-pointer" aria-label="Home">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path>
+                <polyline points="9 22 9 12 15 12 15 22"></polyline>
+              </svg>
+            </button>
+          </div>
+
+          <!-- Menu Body -->
+          <div class="p-5">
+            <div class="text-[14px] font-medium text-[#2B2B2B] mb-3">Main Menu</div>
+            <ul class="border-l border-gray-200 pl-4 space-y-3.5 text-[14px] text-[#2B2B2B]">
+              <li>
+                <button type="button" onclick="toggleIdpMenu(false); openModal('about');" class="hover:underline text-left cursor-pointer">About</button>
+              </li>
+              <li>
+                <button type="button" onclick="toggleIdpMenu(false); openModal('help');" class="inline-flex items-center gap-1.5 hover:underline text-left cursor-pointer">
+                  <span>Get Help</span>
+                  <span class="idp-text-primary text-xs">&#8599;</span>
+                </button>
+              </li>
+              <li>
+                <button type="button" onclick="toggleIdpMenu(false); openModal('contact');" class="inline-flex items-center gap-1.5 hover:underline text-left cursor-pointer">
+                  <span>Contact</span>
+                  <span class="idp-text-primary text-xs">&#8599;</span>
+                </button>
+              </li>
+              <li>
+                <button type="button" onclick="toggleIdpMenu(false); openDocFolder('overview');" class="inline-flex items-center gap-1.5 font-semibold idp-text-primary hover:underline text-left cursor-pointer">
+                  <span>&#128193; Documentary Folder &amp; Flow Specs</span>
+                </button>
+              </li>
+            </ul>
+
+            <!-- Quick Step Switcher for Demo Evaluators -->
+            <div class="mt-5 pt-4 border-t border-gray-200">
+              <div class="text-[11px] font-bold uppercase tracking-wider text-[#595959] mb-2">Jump to Flow Step</div>
+              <div class="flex flex-wrap gap-1.5 text-[11px]">
+                <button type="button" onclick="toggleIdpMenu(false); navigateIdp('step1');" class="px-2.5 py-1 rounded border border-gray-300 hover:bg-gray-50 cursor-pointer">1. Identifier</button>
+                <button type="button" onclick="toggleIdpMenu(false); ensureDemoUser(); navigateIdp('step2');" class="px-2.5 py-1 rounded border border-gray-300 hover:bg-gray-50 cursor-pointer">2. Password</button>
+                <button type="button" onclick="toggleIdpMenu(false); ensureDemoUser(); navigateIdp('step3');" class="px-2.5 py-1 rounded border border-gray-300 hover:bg-gray-50 cursor-pointer">3. Method Dropdown</button>
+                <button type="button" onclick="toggleIdpMenu(false); ensureDemoUser(); triggerSendMfaCode();" class="px-2.5 py-1 rounded border border-gray-300 hover:bg-gray-50 cursor-pointer">4. OTP Code</button>
+                <button type="button" onclick="toggleIdpMenu(false); ensureDemoUser(); transitionToServiceProvider();" class="px-2.5 py-1 rounded border border-gray-300 hover:bg-gray-50 cursor-pointer">5. SP Redirect</button>
+              </div>
+            </div>
+
+            <!-- Live Brand & Color Theme Customizer inside Menu -->
+            <div class="mt-5 pt-4 border-t border-gray-200">
+              <div class="flex items-center justify-between mb-2.5">
+                <span class="text-[11px] font-bold uppercase tracking-wider text-[#595959]">Customize Brand &amp; Color</span>
+                <button type="button" onclick="resetTheme()" class="text-[11px] idp-link">Reset Default</button>
+              </div>
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 items-center">
+                <input
+                  type="text"
+                  id="brand-name-input"
+                  value="Brand"
+                  maxlength="14"
+                  oninput="updateBrandName(this.value)"
+                  placeholder="Brand name"
+                  class="h-9 px-2.5 text-[13px] border border-gray-300 rounded focus:outline-none focus:border-gray-500"
+                />
+                <div class="flex items-center gap-2">
+                  <button type="button" onclick="applyTheme('#0066CC','#0052A3','#EAEFF5')" class="w-6 h-6 rounded-full bg-[#0066CC] ring-1 ring-black/20 cursor-pointer" title="Default Blue"></button>
+                  <button type="button" onclick="applyTheme('#047857','#065F46','#ECFDF5')" class="w-6 h-6 rounded-full bg-[#047857] ring-1 ring-black/20 cursor-pointer" title="Emerald"></button>
+                  <button type="button" onclick="applyTheme('#4338CA','#3730A3','#EEF2FF')" class="w-6 h-6 rounded-full bg-[#4338CA] ring-1 ring-black/20 cursor-pointer" title="Indigo"></button>
+                  <button type="button" onclick="applyTheme('#B91C1C','#991B1B','#FEF2F2')" class="w-6 h-6 rounded-full bg-[#B91C1C] ring-1 ring-black/20 cursor-pointer" title="Crimson"></button>
+                  <label class="w-6 h-6 rounded-full border border-dashed border-gray-400 flex items-center justify-center text-[11px] font-bold text-gray-600 cursor-pointer relative overflow-hidden" title="Custom color">
+                    +
+                    <input type="color" value="#0066CC" onchange="applyCustomHex(this.value)" class="opacity-0 absolute inset-0 cursor-pointer" />
+                  </label>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <!-- Main Identity Provider Content Area -->
+    <main class="flex-1 w-full flex flex-col items-center justify-start sm:py-10 md:py-12 sm:px-6">
+      <div class="w-full max-w-[440px] sm:max-w-[460px] bg-white sm:rounded-xl sm:border sm:border-[#E5E7EB] sm:shadow-[0_8px_28px_-4px_rgba(15,23,42,0.07)] px-6 py-7 sm:px-10 sm:py-9">
+
+        <!-- Centered BrandID Logo Block -->
+        <div class="flex flex-col items-center text-center pb-5 mb-5 border-b border-[#E5E7EB]">
+          <svg class="w-[52px] h-[52px] idp-text-primary mb-2" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+            <circle cx="12" cy="13" r="3"></circle>
+            <path d="M7 20c0-2.5 2.2-4 5-4s5 1.5 5 4"></path>
+          </svg>
+          <div class="text-[32px] font-bold tracking-[-0.5px] leading-tight text-[#2B2B2B]">
+            <span data-brand-prefix>Brand</span><span class="idp-text-primary" data-brand-suffix>ID</span>
+          </div>
+        </div>
+
+        <!-- Inline Status / Notification Banner -->
+        <div id="idp-toast" class="hidden mb-5 px-3.5 py-2.5 rounded-[4px] text-[13px] border flex items-start gap-2.5 fade-in" role="alert">
+          <span id="idp-toast-icon" class="font-bold mt-0.5 shrink-0">i</span>
+          <div id="idp-toast-text" class="flex-1 leading-snug"></div>
+        </div>
+
+        <!-- ====================================================================
+             IDP STEP 1: SIGN IN — EXISTING USER IDENTIFIER (VISIBLE ON LOAD!)
+             ==================================================================== -->
+        <section id="idp-step1" class="fade-in">
+          <h1 class="text-[26px] sm:text-[28px] font-bold text-center text-[#2B2B2B] mb-3.5">Sign In</h1>
+
+          <p class="text-[14px] text-[#595959] leading-[1.5] mb-5">
+            Your <span data-brand-full>BrandID</span> serves as a central key, providing secure access to multiple <span data-brand-prefix>Brand</span> systems. Log in here, then return to the appropriate system to accomplish your work.
+          </p>
+
+          <form onsubmit="submitIdpStep1(event)" novalidate>
+            <div class="mb-3.5">
+              <div class="flex items-center justify-between mb-1.5">
+                <label for="idp-username" class="block text-[13px] font-semibold text-[#2B2B2B]">
+                  Username or Email <span class="text-[#C92A2A]">*</span>
+                </label>
+                <button
+                  type="button"
+                  onclick="fillExistingUser('Victoria1984')"
+                  class="text-[11px] font-mono idp-link"
+                  title="Click to populate existing user Victoria1984"
+                >
+                  Use demo: Victoria1984
+                </button>
+              </div>
+              <input
+                type="text"
+                id="idp-username"
+                name="username"
+                class="idp-input"
+                placeholder="Victoria1984 or name@workspace.org"
+                autocomplete="username"
+                required
+              />
+              <p id="err-username" class="hidden text-[12px] text-[#C92A2A] mt-1">Please enter your username or email address.</p>
+            </div>
+
+            <div class="flex items-center gap-2 mb-5">
+              <input type="checkbox" id="idp-remember" class="w-4 h-4 idp-accent cursor-pointer rounded-[2px]" checked />
+              <label for="idp-remember" class="text-[14px] text-[#2B2B2B] cursor-pointer select-none">Remember Me</label>
+            </div>
+
+            <p class="text-[13px] text-[#595959] leading-[1.45] mb-6">
+              By accessing and using this workspace computer system you are consenting to system monitoring for security and authorized operational purposes. Unauthorized use of, or access to, this computer system may subject you to administrative action and penalties.
+            </p>
+
+            <div class="flex flex-col items-end gap-3.5">
+              <button type="submit" id="btn-step1-submit" class="idp-pill-btn min-w-[136px]">
+                <span>Sign In</span>
+              </button>
+
+              <div class="text-right text-[14px] flex flex-col gap-2.5">
+                <div>Don't have a <span data-brand-full>BrandID</span>? <button type="button" onclick="navigateIdp('register')" class="idp-link">Create an account</button></div>
+                <div><button type="button" onclick="navigateIdp('forgot')" class="idp-link">Forgot password?</button></div>
+              </div>
+            </div>
+          </form>
+        </section>
+
+        <!-- ====================================================================
+             IDP STEP 2: SIGN IN — PASSWORD ENTRY
+             ==================================================================== -->
+        <section id="idp-step2" class="hidden fade-in">
+          <h1 class="text-[26px] sm:text-[28px] font-bold text-center text-[#2B2B2B] mb-5">Sign In</h1>
+
+          <form onsubmit="submitIdpStep2(event)" novalidate>
+            <div class="mb-3.5">
+              <label for="idp-password" class="block text-[13px] font-semibold text-[#2B2B2B] mb-1.5">
+                Password <span class="text-[#C92A2A]">*</span>
+              </label>
+              <input
+                type="password"
+                id="idp-password"
+                name="password"
+                class="idp-input"
+                placeholder="Enter your password"
+                autocomplete="current-password"
+                required
+              />
+              <p id="err-password" class="hidden text-[12px] text-[#C92A2A] mt-1">Please enter your password to continue.</p>
+            </div>
+
+            <div class="flex items-center gap-2 mb-6">
+              <input
+                type="checkbox"
+                id="idp-show-pass"
+                onchange="document.getElementById('idp-password').type = this.checked ? 'text' : 'password'"
+                class="w-4 h-4 idp-accent cursor-pointer rounded-[2px]"
+              />
+              <label for="idp-show-pass" class="text-[14px] text-[#2B2B2B] cursor-pointer select-none">Show password</label>
+            </div>
+
+            <div class="flex flex-col items-end gap-3.5">
+              <button type="submit" id="btn-step2-submit" class="idp-pill-btn min-w-[144px]">
+                <span>Continue</span>
+              </button>
+
+              <div class="text-right text-[14px] flex flex-col gap-2.5">
+                <div>Don't have a <span data-brand-full>BrandID</span>? <button type="button" onclick="navigateIdp('register')" class="idp-link">Create an account</button></div>
+                <div><button type="button" onclick="navigateIdp('forgot')" class="idp-link">Forgot password?</button></div>
+                <div><button type="button" onclick="startOverIdp()" class="idp-link">Start Over</button></div>
+              </div>
+            </div>
+          </form>
+        </section>
+
+        <!-- ====================================================================
+             IDP STEP 3: SECURITY CODE DELIVERY SELECTION (EMAIL OR PHONE DROPDOWN)
+             ==================================================================== -->
+        <section id="idp-step3" class="hidden fade-in">
+          <h1 class="text-[26px] sm:text-[28px] font-bold text-center text-[#2B2B2B] mb-4">Security Code</h1>
+
+          <p class="text-[14px] text-[#595959] leading-[1.5] mb-4">
+            In an effort to keep your account more secure, your account requires the use of an additional security code in order to proceed.
+          </p>
+
+          <p class="text-[14px] text-[#595959] leading-[1.5] mb-5">
+            Please select the method that you would like to receive your security code.
+          </p>
+
+          <!-- Interactive Delivery Method Dropdown (Email or Phone SMS) -->
+          <div class="mb-5">
+            <label for="idp-mfa-channel" class="block text-[13px] font-semibold text-[#2B2B2B] mb-1.5">
+              Delivery Method <span class="text-[#C92A2A]">*</span>
+            </label>
+            <select
+              id="idp-mfa-channel"
+              onchange="onMfaChannelChange(this.value)"
+              class="idp-select"
+              aria-label="Select security code delivery method"
+            >
+              <option value="email" id="opt-mfa-email">Email — vi*************@wo*******.***</option>
+              <option value="phone" id="opt-mfa-phone">Phone (SMS) — (***) ***-2567</option>
+            </select>
+          </div>
+
+          <!-- Dynamic Primary Pill Action Button -->
+          <button
+            type="button"
+            id="btn-send-mfa"
+            onclick="triggerSendMfaCode()"
+            class="w-full idp-pill-btn !justify-between !px-5 !py-3 mb-4 text-left"
+          >
+            <!-- Envelope Icon (Email) -->
+            <span id="mfa-icon-email" class="w-6 h-6 flex items-center justify-center shrink-0">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
+                <path d="M20 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm0 4-8 5-8-5V6l8 5 8-5v2z"/>
+              </svg>
+            </span>
+
+            <!-- Phone / SMS Icon (Shown when Phone selected) -->
+            <span id="mfa-icon-phone" class="hidden w-6 h-6 flex items-center justify-center shrink-0">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="5" y="2" width="14" height="20" rx="2" ry="2"></rect>
+                <line x1="12" y1="18" x2="12.01" y2="18"></line>
+              </svg>
+            </span>
+
+            <span class="flex-1 text-center text-[14px] leading-snug font-medium">
+              <span class="block" id="mfa-action-label">Send Code via Email</span>
+              <span class="block font-semibold tracking-wide" id="idp-masked-destination">vi*************@wo*******.***</span>
+            </span>
+
+            <span class="w-6 h-6 flex items-center justify-center shrink-0">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="9 18 15 12 9 6"></polyline>
+              </svg>
+            </span>
+          </button>
+
+          <div class="flex justify-end">
+            <button type="button" onclick="startOverIdp()" class="idp-link text-[14px]">Start Over</button>
+          </div>
+        </section>
+
+        <!-- ====================================================================
+             IDP STEP 4: SECURITY CODE VERIFICATION (CHANNEL-AWARE)
+             ==================================================================== -->
+        <section id="idp-step4" class="hidden fade-in">
+          <h1 class="text-[26px] sm:text-[28px] font-bold text-center text-[#2B2B2B] mb-4">Security Code</h1>
+
+          <p id="step4-delivery-copy" class="text-[14px] text-[#595959] leading-[1.5] mb-5">
+            A code has been sent to <span id="idp-full-destination" class="text-[#2B2B2B] font-medium">victoria@workspace.org</span>, codes typically arrive within 5 minutes, and are valid for 15 minutes.
+          </p>
+
+          <form onsubmit="submitIdpStep4(event)" novalidate>
+            <div class="mb-5">
+              <div class="flex items-center justify-between mb-1.5">
+                <label for="idp-mfa-code" class="block text-[13px] font-semibold text-[#2B2B2B]">
+                  Security Code <span class="text-[#C92A2A]">*</span>
+                </label>
+                <button
+                  type="button"
+                  id="quick-fill-otp-btn"
+                  onclick="autoFillActiveOtp()"
+                  class="hidden text-[11px] font-mono idp-link"
+                  title="Click to insert simulated OTP"
+                >
+                  Demo code: <span id="inline-otp-value">482910</span> — Click to fill
+                </button>
+              </div>
+              <input
+                type="text"
+                id="idp-mfa-code"
+                inputmode="numeric"
+                maxlength="6"
+                oninput="onMfaCodeInput(this)"
+                class="idp-input tracking-widest font-medium"
+                placeholder="Enter 6-digit code"
+                autocomplete="one-time-code"
+                required
+              />
+            </div>
+
+            <div class="flex flex-col gap-3 mb-5">
+              <button type="submit" id="btn-step4-submit" disabled class="w-full idp-pill-btn">
+                Submit
+              </button>
+
+              <button type="button" onclick="navigateIdp('step3')" class="w-full idp-pill-outline">
+                Go Back
+              </button>
+
+              <button type="button" onclick="resendMfaCode()" class="w-full idp-pill-outline">
+                Resend Code
+              </button>
+            </div>
+
+            <div class="flex flex-col items-end gap-2.5 text-[14px]">
+              <button type="button" onclick="openModal('where-code')" class="inline-flex items-center gap-1.5 text-[#2B2B2B] cursor-pointer">
+                <span class="w-4 h-4 rounded-full border border-[#2B2B2B] inline-flex items-center justify-center text-[11px] font-bold">?</span>
+                <span class="idp-link">Where is my Code?</span>
+                <span class="idp-text-primary text-xs">&#8599;</span>
+              </button>
+
+              <button type="button" onclick="startOverIdp()" class="idp-link">Start Over</button>
+            </div>
+          </form>
+        </section>
+
+        <!-- ====================================================================
+             SSO CROSS-PROVIDER REDIRECT TRANSITION SCREEN
+             ==================================================================== -->
+        <section id="idp-redirecting" class="hidden fade-in py-6 text-center">
+          <div class="w-12 h-12 rounded-full idp-bg-badge idp-text-primary flex items-center justify-center mx-auto mb-4">
+            <svg class="animate-spin" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+              <path d="M21 12a9 9 0 1 1-6.219-8.56"></path>
+            </svg>
+          </div>
+          <h2 class="text-[20px] font-bold text-[#2B2B2B] mb-2">Authentication Verified</h2>
+          <p class="text-[14px] text-[#595959] mb-4">
+            Issuing signed SAML/OIDC assertion token from <strong class="text-[#2B2B2B]">id.brand.org</strong> and redirecting to Service Provider <strong class="text-[#2B2B2B]">portal.brand.org</strong>...
+          </p>
+          <div class="inline-block px-3 py-1.5 rounded bg-gray-100 font-mono text-[11px] text-gray-600">
+            SSO Assertion Token: <span id="sso-token-preview">eyJhbGciOiJSUzI1Ni...</span>
+          </div>
+        </section>
+
+        <!-- ====================================================================
+             OPTIONAL SECONDARY IDP VIEWS (Create Account / Forgot Password)
+             ==================================================================== -->
+        <section id="idp-register" class="hidden fade-in">
+          <h1 class="text-[26px] font-bold text-center text-[#2B2B2B] mb-3.5">Create Account</h1>
+          <p class="text-[14px] text-[#595959] mb-5">Provision a new <span data-brand-full>BrandID</span> in the simulated directory.</p>
+          <form onsubmit="submitIdpRegister(event)" novalidate>
+            <div class="mb-3.5">
+              <label class="block text-[13px] font-semibold mb-1.5">Full Name <span class="text-[#C92A2A]">*</span></label>
+              <input type="text" id="reg-fullname" class="idp-input" placeholder="Victoria L Gigliotti" required />
+            </div>
+            <div class="mb-3.5">
+              <label class="block text-[13px] font-semibold mb-1.5">Username <span class="text-[#C92A2A]">*</span></label>
+              <input type="text" id="reg-username" class="idp-input" placeholder="Victoria1984" required />
+            </div>
+            <div class="mb-5">
+              <label class="block text-[13px] font-semibold mb-1.5">Email <span class="text-[#C92A2A]">*</span></label>
+              <input type="email" id="reg-email" class="idp-input" placeholder="victoria@workspace.org" required />
+            </div>
+            <div class="flex flex-col items-end gap-3">
+              <button type="submit" class="idp-pill-btn">Create Account</button>
+              <button type="button" onclick="navigateIdp('step1')" class="idp-link text-[14px]">Back to Sign In</button>
+            </div>
+          </form>
+        </section>
+
+        <section id="idp-forgot" class="hidden fade-in">
+          <h1 class="text-[26px] font-bold text-center text-[#2B2B2B] mb-3.5">Forgot Password</h1>
+          <p class="text-[14px] text-[#595959] mb-5">Enter your email address to receive account recovery instructions.</p>
+          <form onsubmit="submitIdpForgot(event)" novalidate>
+            <div class="mb-5">
+              <label class="block text-[13px] font-semibold mb-1.5">Email Address <span class="text-[#C92A2A]">*</span></label>
+              <input type="email" id="forgot-email" class="idp-input" placeholder="name@workspace.org" required />
+            </div>
+            <div class="flex flex-col items-end gap-3">
+              <button type="submit" class="idp-pill-btn">Send Recovery Link</button>
+              <button type="button" onclick="navigateIdp('step1')" class="idp-link text-[14px]">Back to Sign In</button>
+            </div>
+          </form>
+        </section>
+
+      </div>
+    </main>
+
+    <!-- Identity Provider Dark Slate Footer -->
+    <footer class="bg-[#4A4A4A] text-white mx-5 mb-6 sm:mx-0 sm:mb-0 px-5 py-7 sm:py-8 text-center mt-auto">
+      <div class="max-w-5xl mx-auto">
+        <div class="text-[26px] sm:text-[28px] font-extrabold tracking-[1px] leading-tight mb-1 uppercase" data-brand-org>BRAND</div>
+        <div class="text-[13px] font-semibold mb-1">An official portal of <span data-brand-org-title>your workspace</span></div>
+        <div class="text-[11px] opacity-90 mb-5">&copy; 2026 <span data-brand-org-title>Brand Organization</span></div>
+
+        <nav class="flex flex-wrap justify-center items-center gap-x-3 gap-y-2 text-[12px]" aria-label="Footer links">
+          <button type="button" onclick="navigateIdp('step1')" class="text-white hover:underline inline-flex items-center gap-1 cursor-pointer">
+            <span>Home</span><span>&#8599;</span>
+          </button>
+          <span class="opacity-50">|</span>
+          <button type="button" onclick="openModal('terms')" class="text-white hover:underline inline-flex items-center gap-1 cursor-pointer">
+            <span>Terms of Use</span><span>&#8599;</span>
+          </button>
+          <span class="opacity-50">|</span>
+          <button type="button" onclick="openModal('privacy')" class="text-white hover:underline inline-flex items-center gap-1 cursor-pointer">
+            <span>Privacy Policy</span><span>&#8599;</span>
+          </button>
+          <span class="opacity-50">|</span>
+          <button type="button" onclick="openModal('accessibility')" class="text-white hover:underline inline-flex items-center gap-1 cursor-pointer">
+            <span>Accessibility</span><span>&#8599;</span>
+          </button>
+          <span class="opacity-50">|</span>
+          <button type="button" onclick="openModal('translate')" class="text-white hover:underline inline-flex items-center gap-1 cursor-pointer">
+            <span>Translate</span>
+          </button>
+          <span class="opacity-50">|</span>
+          <button type="button" onclick="openModal('security')" class="text-white hover:underline inline-flex items-center gap-1 cursor-pointer">
+            <span>Security</span><span>&#8599;</span>
+          </button>
+        </nav>
+      </div>
+    </footer>
+  </div>
+
+  <!-- ==========================================================================
+       PART B: REDIRECTED SERVICE PROVIDER / RELYING PARTY PORTAL
+       (portal.brand.org — Workforce & Member Services — Verification Division)
+       ========================================================================== -->
+  <div id="sp-shell" class="hidden flex-1 flex flex-col bg-white fade-in">
+
+    <!-- Tablet / Desktop Top 3-Column Utility Bar -->
+    <div class="hidden sm:block bg-[#767676] text-white text-[12px] font-medium">
+      <div class="max-w-4xl mx-auto grid grid-cols-3 divide-x divide-white/30 text-center">
+        <button type="button" onclick="openModal('sp-directory')" class="py-2 hover:bg-black/10 transition-colors cursor-pointer">Member Search</button>
+        <button type="button" onclick="openModal('sp-orgs')" class="py-2 hover:bg-black/10 transition-colors cursor-pointer">Employers</button>
+        <button type="button" onclick="openModal('sp-assistance')" class="py-2 hover:bg-black/10 transition-colors cursor-pointer">Assistance</button>
+      </div>
+    </div>
+
+    <!-- Tablet / Desktop Secondary Right-Aligned Links -->
+    <div class="hidden sm:block bg-white">
+      <div class="max-w-4xl mx-auto px-6 pt-2 pb-1 flex justify-end items-center gap-5 text-[12px] text-[#595959]">
+        <button type="button" onclick="navigateSp('verify')" class="hover:underline cursor-pointer">Home</button>
+        <button type="button" onclick="openModal('about')" class="hover:underline cursor-pointer">About</button>
+        <button type="button" onclick="openModal('sp-orgs')" class="hover:underline cursor-pointer">Divisions</button>
+        <button type="button" onclick="openModal('sp-assistance')" class="hover:underline cursor-pointer">Partners</button>
+        <button type="button" onclick="resetFullDemo()" class="font-semibold text-[#2B2B2B] hover:underline cursor-pointer">Sign in</button>
+      </div>
+    </div>
+
+    <!-- Service Provider Main Header -->
+    <header class="w-full bg-white border-b border-gray-200">
+      <div class="max-w-4xl mx-auto px-4 sm:px-6 py-3.5 flex items-center justify-between">
+        <!-- Left: Hexagonal Emblem + Two-Line Division Title -->
+        <div class="flex items-center gap-3">
+          <div class="w-11 h-11 rounded-lg bg-[#1E2D5A] text-white flex items-center justify-center shrink-0 shadow-xs">
+            <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <polygon points="12 2 21 7 21 17 12 22 3 17 3 7 12 2"></polygon>
+              <path d="M8 14h8M9 11h6M10 8h4M7 17h10"></path>
+            </svg>
+          </div>
+          <div class="leading-tight">
+            <div class="text-[17px] sm:text-[19px] font-bold text-[#1E2D5A] tracking-tight">Workforce Services</div>
+            <div class="text-[12px] sm:text-[13px] text-[#2B2B2B]">Verification Division</div>
+          </div>
+        </div>
+
+        <!-- Right: Red-Bordered Hamburger Button -->
+        <button
+          type="button"
+          onclick="toggleSpMenu()"
+          aria-label="Toggle Service Provider navigation"
+          class="w-11 h-10 rounded-[4px] border border-[#C53030] bg-white hover:bg-red-50 flex items-center justify-center text-[#C53030] transition-colors cursor-pointer"
+        >
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+            <line x1="4" y1="7" x2="20" y2="7"></line>
+            <line x1="4" y1="12" x2="20" y2="12"></line>
+            <line x1="4" y1="17" x2="20" y2="17"></line>
+          </svg>
+        </button>
+      </div>
+
+      <!-- Mobile / Quick Dropdown for SP Menu -->
+      <div id="sp-menu-drawer" class="hidden border-t border-gray-200 bg-[#F9FAFB] px-4 py-3">
+        <div class="max-w-4xl mx-auto flex flex-wrap items-center justify-between gap-3 text-[13px]">
+          <div class="flex flex-wrap gap-4 text-[#2B2B2B] font-medium">
+            <button type="button" onclick="navigateSp('verify')" class="hover:underline cursor-pointer">Verify Member</button>
+            <button type="button" onclick="openDocFolder('handoff')" class="text-[#2B6CB0] font-semibold hover:underline cursor-pointer">&#128193; Documentary Folder</button>
+          </div>
+          <button type="button" onclick="resetFullDemo()" class="text-[#C53030] font-semibold hover:underline cursor-pointer">Sign Out &amp; Back to BrandID</button>
+        </div>
+      </div>
+
+      <!-- Right-Aligned Welcome [FIRSTNAME] Strip -->
+      <div class="border-t border-gray-200 bg-white">
+        <div class="max-w-4xl mx-auto px-4 sm:px-6 py-1.5 flex justify-end">
+          <span class="text-[13px] font-bold text-[#595959]">Welcome <span id="sp-welcome-firstname">VICTORIA</span></span>
+        </div>
+      </div>
+    </header>
+
+    <!-- Service Provider Main Content Container -->
+    <main class="flex-1 w-full max-w-4xl mx-auto px-5 sm:px-8 pt-6 pb-12">
+
+      <!-- ======================================================================
+           SP VIEW 1: VERIFY MEMBER & 4-DIGIT PIN
+           ====================================================================== -->
+      <section id="sp-view-verify" class="max-w-[540px] fade-in">
+        <h1 class="text-[24px] sm:text-[26px] font-normal text-[#2B2B2B] pb-2 mb-5 border-b border-gray-300">
+          Verify Member
+        </h1>
+
+        <!-- Pre-Seeded / Resolved Existing User Record -->
+        <div class="space-y-3 text-[14px] text-[#2B2B2B] mb-6 pl-2">
+          <div>
+            <div class="font-bold">Name</div>
+            <div id="sp-record-name" class="uppercase">VICTORIA L GIGLIOTTI</div>
+          </div>
+
+          <div>
+            <div class="font-bold">Address</div>
+            <div id="sp-record-addr1">9035 S 1075 W APT 205</div>
+            <div id="sp-record-addr2">WEST JORDAN, UT 84088</div>
+          </div>
+
+          <div>
+            <div class="font-bold">Phone</div>
+            <div id="sp-record-phone">(302) 713-2567</div>
+          </div>
+        </div>
+
+        <form onsubmit="submitSpVerify(event)" novalidate>
+          <fieldset class="mb-5">
+            <legend class="text-[16px] sm:text-[17px] font-bold text-[#2B2B2B] mb-3">
+              Please select an option:
+            </legend>
+
+            <div class="space-y-2.5 text-[14px] text-[#2B2B2B]">
+              <label class="flex items-start gap-2.5 cursor-pointer">
+                <input type="radio" name="sp_confirm" value="correct" checked class="mt-1 w-4 h-4 accent-[#0066CC] cursor-pointer" />
+                <span>This is you and the above information is correct.</span>
+              </label>
+
+              <label class="flex items-start gap-2.5 cursor-pointer">
+                <input type="radio" name="sp_confirm" value="incorrect" class="mt-1 w-4 h-4 accent-[#0066CC] cursor-pointer" />
+                <span>This is you and the above information is NOT correct.</span>
+              </label>
+
+              <label class="flex items-start gap-2.5 cursor-pointer">
+                <input type="radio" name="sp_confirm" value="not_me" class="mt-1 w-4 h-4 accent-[#0066CC] cursor-pointer" />
+                <span>This is NOT you.</span>
+              </label>
+            </div>
+          </fieldset>
+
+          <!-- Compact 4-Digit PIN Field -->
+          <div class="mb-6">
+            <label for="sp-pin-input" class="block text-[14px] font-bold text-[#2B2B2B] mb-1.5">
+              Enter your four-digit PIN:
+            </label>
+            <input
+              type="password"
+              id="sp-pin-input"
+              inputmode="numeric"
+              maxlength="4"
+              placeholder=""
+              class="w-[92px] h-[40px] px-2.5 text-center text-[18px] tracking-[0.25em] font-bold border border-gray-400 rounded-[4px] focus:outline-none focus:border-[#2B6CB0] focus:ring-2 focus:ring-[#2B6CB0]/25"
+              required
+            />
+            <div class="mt-1.5">
+              <button type="button" onclick="openModal('pin-help')" class="text-[13px] text-[#2B6CB0] hover:underline bg-transparent border-0 p-0 cursor-pointer">
+                Create/Forgot PIN?
+              </button>
+            </div>
+            <p id="sp-pin-error" class="hidden text-[12px] text-[#C92A2A] mt-1">Please enter your 4-digit PIN (e.g., 1234).</p>
+          </div>
+
+          <div class="flex items-center justify-between gap-3">
+            <button type="button" onclick="resetFullDemo()" class="text-[13px] text-[#595959] hover:underline cursor-pointer">
+              &larr; Sign Out / Back to BrandID
+            </button>
+            <button type="submit" class="sp-btn">
+              <span>Continue</span>
+              <span aria-hidden="true">&rsaquo;</span>
+            </button>
+          </div>
+        </form>
+      </section>
+
+      <!-- ======================================================================
+           SP VIEW 2: VERIFIED SERVICE PROVIDER PORTAL LANDING
+           ====================================================================== -->
+      <section id="sp-view-complete" class="hidden max-w-[560px] fade-in">
+        <div class="p-5 rounded-md border border-emerald-200 bg-emerald-50/70 mb-6">
+          <div class="flex items-center gap-2.5 text-emerald-800 font-bold text-[16px] mb-1.5">
+            <span>&#10003;</span>
+            <span>SSO Session &amp; Member PIN Verified</span>
+          </div>
+          <p class="text-[13px] text-emerald-900 leading-relaxed">
+            You signed in via <strong>BrandID</strong> (<code class="font-mono text-xs">id.brand.org</code>) and completed secondary verification on <strong>Workforce Services</strong> (<code class="font-mono text-xs">portal.brand.org</code>).
+          </p>
+        </div>
+
+        <div class="border border-gray-200 rounded-md p-5 mb-6 space-y-3 text-[14px]">
+          <div class="font-bold text-[#1E2D5A] border-b border-gray-200 pb-2">Active Cross-Provider Session Summary</div>
+          <div class="flex justify-between">
+            <span class="text-[#595959]">Authenticated User:</span>
+            <span class="font-semibold text-[#2B2B2B]" id="summary-user">Victoria1984</span>
+          </div>
+          <div class="flex justify-between">
+            <span class="text-[#595959]">Verified Member:</span>
+            <span class="font-semibold text-[#2B2B2B]" id="summary-member">VICTORIA L GIGLIOTTI</span>
+          </div>
+          <div class="flex justify-between">
+            <span class="text-[#595959]">Identity Provider:</span>
+            <span class="font-mono text-[12px] text-[#0066CC]">id.brand.org (MFA Verified)</span>
+          </div>
+          <div class="flex justify-between">
+            <span class="text-[#595959]">Service Provider:</span>
+            <span class="font-mono text-[12px] text-[#2B6CB0]">portal.brand.org (PIN Verified)</span>
+          </div>
+        </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <button type="button" onclick="openDocFolder('flow')" class="px-4 py-2 rounded border border-gray-300 text-[13px] font-semibold text-[#2B2B2B] hover:bg-gray-50 cursor-pointer">
+            &#128193; Open Documentary Folder
+          </button>
+          <button type="button" onclick="resetFullDemo()" class="sp-btn">
+            <span>Sign Out / Back to BrandID</span>
+          </button>
+        </div>
+      </section>
+
+    </main>
+
+    <!-- Multi-Tier Service Provider Footer -->
+    <footer class="bg-[#4A4A4A] text-white mx-4 mb-6 sm:mx-auto sm:w-full sm:max-w-4xl sm:mb-8 text-center mt-auto">
+      <div class="px-5 py-7">
+        <!-- Find a Service Location -->
+        <div class="mb-6">
+          <label for="sp-zip-search" class="block text-[14px] font-semibold mb-2.5">
+            Find a Service Location
+          </label>
+          <form onsubmit="handleLocationSearch(event)" class="inline-flex items-stretch max-w-[300px] w-full mx-auto">
+            <input
+              type="text"
+              id="sp-zip-search"
+              placeholder="Zip Code or City"
+              class="flex-1 h-9 px-3 text-[13px] text-[#2B2B2B] bg-white rounded-l-[3px] focus:outline-none"
+            />
+            <button type="submit" class="h-9 px-4 bg-[#F3F4F6] hover:bg-white text-[#2B2B2B] text-[13px] font-medium rounded-r-[3px] border-l border-gray-300 cursor-pointer">
+              Find
+            </button>
+          </form>
+        </div>
+
+        <!-- Translate this Page -->
+        <div class="mb-6">
+          <label for="sp-translate-select" class="block text-[14px] font-semibold mb-2">
+            Translate this Page
+          </label>
+          <select
+            id="sp-translate-select"
+            onchange="if(this.value) openModal('translate')"
+            class="h-9 px-3 text-[13px] text-[#2B2B2B] bg-white rounded-[4px] border border-gray-300 min-w-[210px] focus:outline-none"
+          >
+            <option value="">Select Language</option>
+            <option value="es">Espa&ntilde;ol (Spanish)</option>
+            <option value="fr">Fran&ccedil;ais (French)</option>
+            <option value="de">Deutsch (German)</option>
+            <option value="zh">中文 (Chinese)</option>
+          </select>
+          <div class="text-[10px] text-white/75 mt-1">Multi-language accessibility enabled</div>
+        </div>
+
+        <!-- Follow Us Social Icons -->
+        <div class="mb-6">
+          <div class="text-[14px] font-semibold mb-3">Follow Us</div>
+          <div class="flex justify-center items-center gap-2.5">
+            <span class="w-8 h-8 rounded-full border border-white/60 inline-flex items-center justify-center text-xs font-bold">B</span>
+            <span class="w-8 h-8 rounded-full border border-white/60 inline-flex items-center justify-center text-xs font-bold">&#9654;</span>
+            <span class="w-8 h-8 rounded-full border border-white/60 inline-flex items-center justify-center text-xs font-bold">in</span>
+            <span class="w-8 h-8 rounded-full border border-white/60 inline-flex items-center justify-center text-xs font-bold">&#120143;</span>
+            <span class="w-8 h-8 rounded-full border border-white/60 inline-flex items-center justify-center text-xs font-bold">f</span>
+            <span class="w-8 h-8 rounded-full border border-white/60 inline-flex items-center justify-center text-xs font-bold">&#9673;</span>
+          </div>
+        </div>
+
+        <!-- Service Provider Policy Links -->
+        <div class="text-[11px] sm:text-[12px] text-white/90 space-y-1.5 mb-4">
+          <div class="flex flex-wrap justify-center gap-x-2 gap-y-1">
+            <button type="button" onclick="openModal('contact')" class="hover:underline cursor-pointer">Feedback</button>
+            <span>|</span>
+            <button type="button" onclick="openModal('accessibility')" class="hover:underline cursor-pointer">Equal Opportunity</button>
+            <span>|</span>
+            <button type="button" onclick="openModal('contact')" class="hover:underline cursor-pointer">Contact Us</button>
+            <span>|</span>
+            <button type="button" onclick="resetFullDemo()" class="hover:underline cursor-pointer"><span data-brand-prefix>Brand</span>.org Home</button>
+            <span>|</span>
+            <button type="button" onclick="openModal('terms')" class="hover:underline cursor-pointer">Terms of Use</button>
+            <span>|</span>
+            <button type="button" onclick="openModal('privacy')" class="hover:underline cursor-pointer">Privacy Policy</button>
+          </div>
+          <div>
+            <button type="button" onclick="openModal('accessibility')" class="hover:underline cursor-pointer">Accessibility Policy</button>
+          </div>
+          <div class="pt-1 opacity-85">&copy; <span data-brand-org-title>Brand Organization</span></div>
+        </div>
+
+        <div class="text-[11px] text-white/85 pt-2">
+          A connected service partner of the <strong class="tracking-wide">workspacehub</strong> network
+        </div>
+      </div>
+
+      <!-- Bottom Official Brand Sub-Footer -->
+      <div class="border-t border-white/25 px-5 py-6">
+        <div class="flex flex-col sm:flex-row items-center justify-center gap-2 sm:gap-3 mb-4">
+          <div class="flex items-center gap-2">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <polygon points="12 2 21 7 21 17 12 22 3 17 3 7 12 2"></polygon>
+            </svg>
+            <span class="text-[22px] font-extrabold tracking-wider uppercase" data-brand-org>BRAND</span>
+          </div>
+          <div class="text-center sm:text-left text-[11px] leading-tight">
+            <div class="font-semibold">An official workspace of <span data-brand-org-title>Brand Organization</span></div>
+            <div class="opacity-80">&copy; <span data-brand-org-title>Brand Organization</span></div>
+          </div>
+        </div>
+
+        <div class="flex flex-wrap justify-center gap-x-3 gap-y-1.5 text-[11px] sm:text-[12px]">
+          <button type="button" onclick="resetFullDemo()" class="hover:underline inline-flex items-center gap-1 cursor-pointer">
+            <span><span data-brand-prefix>Brand</span>.org Home</span><span>&#8599;</span>
+          </button>
+          <span class="opacity-50">|</span>
+          <button type="button" onclick="openModal('terms')" class="hover:underline inline-flex items-center gap-1 cursor-pointer">
+            <span>Terms of Use</span><span>&#8599;</span>
+          </button>
+          <span class="opacity-50">|</span>
+          <button type="button" onclick="openModal('privacy')" class="hover:underline inline-flex items-center gap-1 cursor-pointer">
+            <span>Privacy Policy</span><span>&#8599;</span>
+          </button>
+          <span class="opacity-50">|</span>
+          <button type="button" onclick="openModal('accessibility')" class="hover:underline inline-flex items-center gap-1 cursor-pointer">
+            <span>Accessibility</span><span>&#8599;</span>
+          </button>
+        </div>
+      </div>
+    </footer>
+  </div>
+
+  <!-- ==========================================================================
+       PART C: DOCUMENTARY FOLDER MODAL
+       ========================================================================== -->
+  <div id="doc-folder-modal" class="hidden fixed inset-0 z-50 bg-black/65 backdrop-blur-[2px] flex items-center justify-center p-2 sm:p-5" role="dialog" aria-modal="true" aria-labelledby="doc-folder-title">
+    <div class="bg-white w-full max-w-4xl h-[90vh] sm:h-[82vh] rounded-xl shadow-2xl border border-gray-300 flex flex-col overflow-hidden fade-in">
+
+      <!-- Folder Window Title Bar -->
+      <div class="bg-[#1F242D] text-white px-4 py-3 flex items-center justify-between shrink-0">
+        <div class="flex items-center gap-2.5">
+          <span class="text-amber-300 text-lg">&#128193;</span>
+          <div>
+            <h2 id="doc-folder-title" class="text-[14px] font-bold leading-tight">BrandID SSO Documentary Folder</h2>
+            <p class="text-[11px] text-slate-300">Architecture, Existing-User Flow, Responsive Matrix &amp; Backend Contract</p>
+          </div>
+        </div>
+        <button type="button" onclick="closeDocFolder()" aria-label="Close documentary folder" class="w-8 h-8 rounded hover:bg-white/15 flex items-center justify-center text-white cursor-pointer">
+          &#10005;
+        </button>
+      </div>
+
+      <!-- Folder Body: Left Navigation Rail + Right Document Pane -->
+      <div class="flex-1 flex flex-col md:flex-row min-h-0">
+
+        <!-- Left Navigation Rail -->
+        <aside class="w-full md:w-64 bg-[#F8FAFC] border-b md:border-b-0 md:border-r border-gray-200 p-3 shrink-0 overflow-x-auto md:overflow-y-auto">
+          <div class="text-[11px] font-bold uppercase tracking-wider text-gray-500 mb-2 px-2">Documentation Sections</div>
+          <nav class="flex md:flex-col gap-1" id="doc-file-list">
+            <button type="button" data-doc="overview" onclick="selectDocFile('overview')" class="doc-tab text-left px-3 py-2 rounded-md text-[12px] font-medium flex items-center gap-2 whitespace-nowrap cursor-pointer">
+              <span>&#128196;</span><span>Overview &amp; Architecture</span>
+            </button>
+            <button type="button" data-doc="flow" onclick="selectDocFile('flow')" class="doc-tab text-left px-3 py-2 rounded-md text-[12px] font-medium flex items-center gap-2 whitespace-nowrap cursor-pointer">
+              <span>&#128260;</span><span>Step-by-Step User Flow</span>
+            </button>
+            <button type="button" data-doc="responsive" onclick="selectDocFile('responsive')" class="doc-tab text-left px-3 py-2 rounded-md text-[12px] font-medium flex items-center gap-2 whitespace-nowrap cursor-pointer">
+              <span>&#128241;</span><span>Responsive Breakpoint Matrix</span>
+            </button>
+            <button type="button" data-doc="handoff" onclick="selectDocFile('handoff')" class="doc-tab text-left px-3 py-2 rounded-md text-[12px] font-medium flex items-center gap-2 whitespace-nowrap cursor-pointer">
+              <span>&#9881;&#65039;</span><span>Backend &amp; SSO Handoff Spec</span>
+            </button>
+          </nav>
+
+          <!-- Live Directory & Session State Card -->
+          <div class="hidden md:block mt-6 p-3 rounded-lg bg-white border border-gray-200 text-[11px] space-y-2">
+            <div class="font-bold text-gray-700">Live Directory &amp; Session</div>
+            <div class="space-y-1 text-gray-600 font-mono break-all">
+              <div>User: <span id="doc-live-user" class="text-blue-700">Victoria1984</span></div>
+              <div>Stage: <span id="doc-live-stage" class="text-emerald-700">idp-step1</span></div>
+              <div>Channel: <span id="doc-live-channel" class="text-indigo-700">email</span></div>
+              <div>OTP: <span id="doc-live-otp" class="text-amber-700">482910</span></div>
+            </div>
+            <div class="pt-1 border-t border-gray-100 text-[10px] text-gray-500">
+              Pre-seeded: <code>Victoria1984</code>, <code>ronaldhoward820@gmail.com</code>, or any custom username.
+            </div>
+          </div>
+        </aside>
+
+        <!-- Right Content Pane -->
+        <div id="doc-content-pane" class="flex-1 p-5 sm:p-7 overflow-y-auto text-[14px] text-[#2B2B2B] leading-relaxed space-y-4">
+          <!-- Dynamically populated -->
+        </div>
+      </div>
+
+      <!-- Folder Footer -->
+      <div class="bg-[#F8FAFC] border-t border-gray-200 px-4 py-2.5 flex items-center justify-between text-[12px] text-gray-600 shrink-0">
+        <span>BRAND | BrandID Federated SSO Specification</span>
+        <button type="button" onclick="closeDocFolder()" class="idp-pill-btn !py-1.5 !px-5 !text-[13px] !min-h-0">Return to Application</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==========================================================================
+       PART D: GENERAL INFO / HELP MODAL
+       ========================================================================== -->
+  <div id="info-modal" class="hidden fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4" role="dialog" aria-modal="true">
+    <div class="bg-white w-full max-w-[400px] rounded-xl shadow-xl border border-gray-200 overflow-hidden fade-in">
+      <div class="flex items-center justify-between px-5 py-3.5 border-b border-gray-200 bg-[#FAFAFA]">
+        <h3 id="info-modal-title" class="text-[16px] font-bold text-[#2B2B2B]">Information</h3>
+        <button type="button" onclick="closeModal()" class="text-gray-500 hover:text-gray-800 p-1 cursor-pointer">&#10005;</button>
+      </div>
+      <div id="info-modal-body" class="px-5 py-4 text-[13px] text-[#595959] leading-relaxed space-y-2.5"></div>
+      <div class="px-5 py-3 border-t border-gray-200 bg-[#FAFAFA] flex justify-end">
+        <button type="button" onclick="closeModal()" class="idp-pill-btn !py-1.5 !px-5 !text-[13px] !min-h-0">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==========================================================================
+       JAVASCRIPT: SIMULATED EXISTING-USER BACKEND, FLOW CONTROLLER & DOCS
+       ========================================================================== -->
+  <script>
+    /**
+     * 1. SIMULATED CLIENT-SIDE BACKEND (BrandIDBackend)
+     */
+    const BrandIDBackend = (() => {
+      const existingUsers = {
+        'victoria1984': {
+          username: 'Victoria1984',
+          email: 'victoria@workspace.org',
+          firstName: 'VICTORIA',
+          fullName: 'VICTORIA L GIGLIOTTI',
+          address1: '9035 S 1075 W APT 205',
+          address2: 'WEST JORDAN, UT 84088',
+          phone: '(302) 713-2567',
+          pin: '1234'
+        },
+        'victoria@workspace.org': {
+          username: 'Victoria1984',
+          email: 'victoria@workspace.org',
+          firstName: 'VICTORIA',
+          fullName: 'VICTORIA L GIGLIOTTI',
+          address1: '9035 S 1075 W APT 205',
+          address2: 'WEST JORDAN, UT 84088',
+          phone: '(302) 713-2567',
+          pin: '1234'
+        },
+        'ronaldhoward820@gmail.com': {
+          username: 'ronaldhoward820',
+          email: 'ronaldhoward820@gmail.com',
+          firstName: 'RONALD',
+          fullName: 'RONALD HOWARD',
+          address1: '420 NORTHWEST SUITE 205',
+          address2: 'SALT LAKE CITY, UT 84101',
+          phone: '(302) 713-2567',
+          pin: '1234'
+        }
+      };
+
+      const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
+      return {
+        getDefaultUser() {
+          return existingUsers['victoria1984'];
+        },
+
+        async lookupExistingUser(identifier) {
+          await delay(240);
+          const key = identifier.trim().toLowerCase();
+          if (existingUsers[key]) {
+            return { ok: true, user: existingUsers[key] };
+          }
+          const cleanBase = key.includes('@') ? key.split('@')[0] : key;
+          const resolvedEmail = key.includes('@') ? key : `${cleanBase}@workspace.org`;
+          const formattedName = cleanBase.replace(/[._-]+/g, ' ').toUpperCase();
+          const firstName = formattedName.split(' ')[0] || 'MEMBER';
+
+          const dynamicRecord = {
+            username: identifier.trim(),
+            email: resolvedEmail,
+            firstName: firstName,
+            fullName: formattedName,
+            address1: '420 NORTHWEST SUITE 205',
+            address2: 'SALT LAKE CITY, UT 84101',
+            phone: '(302) 713-2567',
+            pin: '1234'
+          };
+          existingUsers[key] = dynamicRecord;
+          return { ok: true, user: dynamicRecord };
+        },
+
+        async verifyPassword(username, password) {
+          await delay(220);
+          if (!password || password.trim().length === 0) {
+            return { ok: false, error: 'Password is required.' };
+          }
+          return { ok: true };
+        },
+
+        async sendMfaCode({ channel = 'email', destination }) {
+          await delay(220);
+          const code = '482910';
+          return { ok: true, channel, destination, code, expiresInMinutes: 15 };
+        },
+
+        async verifyMfaCode(enteredCode) {
+          await delay(260);
+          if (!enteredCode || enteredCode.trim().length < 6) {
+            return { ok: false, error: 'Please enter the 6-digit security code.' };
+          }
+          const assertionToken = 'eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.' + btoa(Date.now().toString()).slice(0, 18);
+          return { ok: true, assertionToken };
+        },
+
+        registerUser(fullName, username, email) {
+          const record = {
+            username: username.trim(),
+            email: email.trim().toLowerCase(),
+            firstName: fullName.trim().split(' ')[0].toUpperCase(),
+            fullName: fullName.trim().toUpperCase(),
+            address1: '420 NORTHWEST SUITE 205',
+            address2: 'SALT LAKE CITY, UT 84101',
+            phone: '(302) 713-2567',
+            pin: '1234'
+          };
+          existingUsers[record.username.toLowerCase()] = record;
+          existingUsers[record.email] = record;
+          return record;
+        }
+      };
+    })();
+
+    /**
+     * 2. APPLICATION STATE
+     */
+    const appState = {
+      brandName: 'Brand',
+      currentUser: null,
+      mfaChannel: 'email',
+      activeOtp: '482910',
+      stage: 'idp-step1'
+    };
+
+    function ensureDemoUser() {
+      if (!appState.currentUser) {
+        appState.currentUser = BrandIDBackend.getDefaultUser();
+      }
+      syncStep3DeliveryUI();
+    }
+
+    function maskEmail(email) {
+      const [local, domain] = email.split('@');
+      if (!domain) return 'vi*************@wo*******.***';
+      const [host, tld] = domain.split('.');
+      const maskedLocal = local.slice(0, 2) + '*'.repeat(Math.max(8, local.length));
+      const maskedHost = host.slice(0, 2) + '***';
+      const maskedTld = '*'.repeat((tld || 'com').length);
+      return `${maskedLocal}@${maskedHost}.${maskedTld}`;
+    }
+
+    function maskPhone(phone) {
+      const digits = (phone || '').replace(/\D/g, '');
+      const last4 = digits.slice(-4) || '2567';
+      return `(***) ***-${last4}`;
+    }
+
+    function syncStep3DeliveryUI() {
+      const user = appState.currentUser || BrandIDBackend.getDefaultUser();
+      const maskedEmail = maskEmail(user.email);
+      const maskedPhone = maskPhone(user.phone);
+
+      const optEmail = document.getElementById('opt-mfa-email');
+      const optPhone = document.getElementById('opt-mfa-phone');
+      if (optEmail) optEmail.textContent = `Email — ${maskedEmail}`;
+      if (optPhone) optPhone.textContent = `Phone (SMS) — ${maskedPhone}`;
+
+      const isPhone = appState.mfaChannel === 'phone';
+      document.getElementById('mfa-icon-email').classList.toggle('hidden', isPhone);
+      document.getElementById('mfa-icon-phone').classList.toggle('hidden', !isPhone);
+      document.getElementById('mfa-action-label').textContent = isPhone ? 'Send Code via SMS' : 'Send Code via Email';
+      document.getElementById('idp-masked-destination').textContent = isPhone ? maskedPhone : maskedEmail;
+    }
+
+    function onMfaChannelChange(channel) {
+      appState.mfaChannel = channel === 'phone' ? 'phone' : 'email';
+      const liveChannelEl = document.getElementById('doc-live-channel');
+      if (liveChannelEl) liveChannelEl.textContent = appState.mfaChannel;
+      syncStep3DeliveryUI();
+    }
+
+    function updateStageIndicator(domain, stageKey) {
+      appState.stage = stageKey;
+      const floatingLabel = document.getElementById('floating-domain-label');
+      if (floatingLabel) floatingLabel.textContent = domain;
+      const docStage = document.getElementById('doc-live-stage');
+      if (docStage) docStage.textContent = stageKey;
+      if (appState.currentUser) {
+        const docUser = document.getElementById('doc-live-user');
+        if (docUser) docUser.textContent = appState.currentUser.username;
+      }
+      const docOtp = document.getElementById('doc-live-otp');
+      if (docOtp) docOtp.textContent = appState.activeOtp || '482910';
+    }
+
+    /**
+     * 3. IDENTITY PROVIDER (IdP) NAVIGATION & STEP HANDLERS
+     */
+    function navigateIdp(viewKey) {
+      hideIdpToast();
+      clearErrors();
+      document.getElementById('sp-shell').classList.add('hidden');
+      document.getElementById('idp-shell').classList.remove('hidden');
+      document.body.classList.add('idp-mode');
+
+      const views = ['step1', 'step2', 'step3', 'step4', 'redirecting', 'register', 'forgot'];
+      views.forEach(v => {
+        const el = document.getElementById(`idp-${v}`);
+        if (el) el.classList.toggle('hidden', v !== viewKey);
+      });
+
+      updateStageIndicator('id.brand.org', `idp-${viewKey}`);
+    }
+
+    function fillExistingUser(identifier) {
+      const input = document.getElementById('idp-username');
+      input.value = identifier;
+      clearErrors();
+      input.focus();
+    }
+
+    async function submitIdpStep1(e) {
+      e.preventDefault();
+      const input = document.getElementById('idp-username');
+      const err = document.getElementById('err-username');
+      const btn = document.getElementById('btn-step1-submit');
+      const val = input.value.trim();
+
+      if (!val) {
+        input.classList.add('input-error');
+        err.classList.remove('hidden');
+        input.focus();
+        return;
+      }
+
+      btn.disabled = true;
+      btn.innerHTML = '<span class="spinner"></span><span>Checking...</span>';
+
+      const res = await BrandIDBackend.lookupExistingUser(val);
+      btn.disabled = false;
+      btn.innerHTML = '<span>Sign In</span>';
+
+      if (res.ok) {
+        appState.currentUser = res.user;
+        appState.mfaChannel = 'email';
+        const channelSelect = document.getElementById('idp-mfa-channel');
+        if (channelSelect) channelSelect.value = 'email';
+        syncStep3DeliveryUI();
+
+        document.getElementById('idp-password').value = '';
+        document.getElementById('idp-password').type = 'password';
+        document.getElementById('idp-show-pass').checked = false;
+        navigateIdp('step2');
+        setTimeout(() => document.getElementById('idp-password').focus(), 50);
+      }
+    }
+
+    async function submitIdpStep2(e) {
+      e.preventDefault();
+      ensureDemoUser();
+      const passInput = document.getElementById('idp-password');
+      const err = document.getElementById('err-password');
+      const btn = document.getElementById('btn-step2-submit');
+
+      if (!passInput.value.trim()) {
+        passInput.classList.add('input-error');
+        err.classList.remove('hidden');
+        passInput.focus();
+        return;
+      }
+
+      btn.disabled = true;
+      btn.innerHTML = '<span class="spinner"></span><span>Verifying...</span>';
+
+      const res = await BrandIDBackend.verifyPassword(appState.currentUser.username, passInput.value);
+      btn.disabled = false;
+      btn.innerHTML = '<span>Continue</span>';
+
+      if (res.ok) {
+        syncStep3DeliveryUI();
+        navigateIdp('step3');
+      }
+    }
+
+    async function triggerSendMfaCode() {
+      ensureDemoUser();
+      const btn = document.getElementById('btn-send-mfa');
+      const channel = appState.mfaChannel;
+      const destination = channel === 'phone' ? appState.currentUser.phone : appState.currentUser.email;
+
+      btn.disabled = true;
+      const res = await BrandIDBackend.sendMfaCode({ channel, destination });
+      btn.disabled = false;
+
+      if (res.ok) {
+        appState.activeOtp = res.code;
+        const copyEl = document.getElementById('step4-delivery-copy');
+        if (channel === 'phone') {
+          copyEl.innerHTML = `A code has been sent via SMS to <span id="idp-full-destination" class="text-[#2B2B2B] font-medium">${destination}</span>, codes typically arrive within 5 minutes, and are valid for 15 minutes.`;
+        } else {
+          copyEl.innerHTML = `A code has been sent to <span id="idp-full-destination" class="text-[#2B2B2B] font-medium">${destination}</span>, codes typically arrive within 5 minutes, and are valid for 15 minutes.`;
+        }
+
+        const codeInput = document.getElementById('idp-mfa-code');
+        codeInput.value = '';
+        onMfaCodeInput(codeInput);
+        updateInlineOtpHint(res.code);
+        navigateIdp('step4');
+        setTimeout(() => codeInput.focus(), 50);
+      }
+    }
+
+    function updateInlineOtpHint(code) {
+      const hintBtn = document.getElementById('quick-fill-otp-btn');
+      const valSpan = document.getElementById('inline-otp-value');
+      if (hintBtn && valSpan && code) {
+        valSpan.textContent = code;
+        hintBtn.classList.remove('hidden');
+      }
+    }
+
+    function autoFillActiveOtp() {
+      const codeInput = document.getElementById('idp-mfa-code');
+      codeInput.value = appState.activeOtp || '482910';
+      onMfaCodeInput(codeInput);
+      codeInput.focus();
+    }
+
+    function onMfaCodeInput(inputEl) {
+      const digitsOnly = inputEl.value.replace(/\D/g, '');
+      if (inputEl.value !== digitsOnly) {
+        inputEl.value = digitsOnly;
+      }
+      const btn = document.getElementById('btn-step4-submit');
+      btn.disabled = digitsOnly.length < 6;
+    }
+
+    async function resendMfaCode() {
+      ensureDemoUser();
+      const channel = appState.mfaChannel;
+      const destination = channel === 'phone' ? appState.currentUser.phone : appState.currentUser.email;
+      const newCode = Math.floor(100000 + Math.random() * 900000).toString();
+      appState.activeOtp = newCode;
+      document.getElementById('doc-live-otp').textContent = newCode;
+      updateInlineOtpHint(newCode);
+      const viaLabel = channel === 'phone' ? `via SMS to ${destination}` : `to ${destination}`;
+      showIdpToast(`A new 6-digit security code (<strong>${newCode}</strong>) has been sent ${viaLabel}.`, 'success');
+    }
+
+    async function submitIdpStep4(e) {
+      e.preventDefault();
+      const codeInput = document.getElementById('idp-mfa-code');
+      const btn = document.getElementById('btn-step4-submit');
+
+      btn.disabled = true;
+      btn.textContent = 'Verifying...';
+
+      const res = await BrandIDBackend.verifyMfaCode(codeInput.value);
+      btn.disabled = false;
+      btn.textContent = 'Submit';
+
+      if (!res.ok) {
+        showIdpToast(res.error, 'error');
+        return;
+      }
+
+      document.getElementById('sso-token-preview').textContent = res.assertionToken;
+      navigateIdp('redirecting');
+
+      setTimeout(() => {
+        transitionToServiceProvider();
+      }, 1050);
+    }
+
+    /**
+     * 4. CROSS-PROVIDER REDIRECT TO SERVICE PROVIDER PORTAL (portal.brand.org)
+     */
+    function transitionToServiceProvider() {
+      ensureDemoUser();
+      const user = appState.currentUser;
+
+      document.getElementById('sp-welcome-firstname').textContent = user.firstName;
+      document.getElementById('sp-record-name').textContent = user.fullName;
+      document.getElementById('sp-record-addr1').textContent = user.address1;
+      document.getElementById('sp-record-addr2').textContent = user.address2;
+      document.getElementById('sp-record-phone').textContent = user.phone;
+      document.getElementById('sp-pin-input').value = '';
+      document.getElementById('sp-pin-error').classList.add('hidden');
+
+      document.getElementById('idp-shell').classList.add('hidden');
+      document.getElementById('sp-shell').classList.remove('hidden');
+      document.body.classList.remove('idp-mode');
+
+      navigateSp('verify');
+      updateStageIndicator('portal.brand.org', 'sp-verify');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+
+    function navigateSp(spView) {
+      document.getElementById('sp-view-verify').classList.toggle('hidden', spView !== 'verify');
+      document.getElementById('sp-view-complete').classList.toggle('hidden', spView !== 'complete');
+    }
+
+    function submitSpVerify(e) {
+      e.preventDefault();
+      const pinInput = document.getElementById('sp-pin-input');
+      const err = document.getElementById('sp-pin-error');
+      const choice = document.querySelector('input[name="sp_confirm"]:checked')?.value;
+
+      if (choice === 'not_me') {
+        openModal('not-me');
+        return;
+      }
+
+      if (pinInput.value.trim().length < 4) {
+        err.classList.remove('hidden');
+        pinInput.focus();
+        return;
+      }
+
+      err.classList.add('hidden');
+      document.getElementById('summary-user').textContent = appState.currentUser.username;
+      document.getElementById('summary-member').textContent = appState.currentUser.fullName;
+      navigateSp('complete');
+      updateStageIndicator('portal.brand.org', 'sp-complete');
+    }
+
+    function submitIdpRegister(e) {
+      e.preventDefault();
+      const name = document.getElementById('reg-fullname').value.trim();
+      const user = document.getElementById('reg-username').value.trim();
+      const email = document.getElementById('reg-email').value.trim();
+      if (!name || !user || !email) {
+        showIdpToast('Please complete all required fields.', 'error');
+        return;
+      }
+      BrandIDBackend.registerUser(name, user, email);
+      document.getElementById('idp-username').value = user;
+      navigateIdp('step1');
+      showIdpToast(`Existing account record created for <strong>${user}</strong>. Click Sign In to begin.`, 'success');
+    }
+
+    function submitIdpForgot(e) {
+      e.preventDefault();
+      const email = document.getElementById('forgot-email').value.trim();
+      if (!email) {
+        showIdpToast('Please enter your email address.', 'error');
+        return;
+      }
+      navigateIdp('step1');
+      showIdpToast(`Password reset instructions dispatched to <strong>${email}</strong>.`, 'success');
+    }
+
+    function startOverIdp() {
+      appState.activeOtp = '482910';
+      navigateIdp('step1');
+    }
+
+    function resetFullDemo() {
+      appState.activeOtp = '482910';
+      toggleIdpMenu(false);
+      navigateIdp('step1');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+
+    /**
+     * 5. MENUS & LIVE THEME CUSTOMIZER
+     */
+    function toggleIdpMenu(forceState) {
+      const overlay = document.getElementById('idp-menu-overlay');
+      const iconHam = document.getElementById('icon-hamburger');
+      const iconClose = document.getElementById('icon-close');
+      const btn = document.getElementById('idp-menu-btn');
+
+      const shouldOpen = typeof forceState === 'boolean' ? forceState : overlay.classList.contains('hidden');
+      overlay.classList.toggle('hidden', !shouldOpen);
+      iconHam.classList.toggle('hidden', shouldOpen);
+      iconClose.classList.toggle('hidden', !shouldOpen);
+      btn.setAttribute('aria-expanded', shouldOpen.toString());
+    }
+
+    function toggleSpMenu() {
+      document.getElementById('sp-menu-drawer').classList.toggle('hidden');
+    }
+
+    function updateBrandName(val) {
+      const clean = val.trim() || 'Brand';
+      appState.brandName = clean;
+      document.querySelectorAll('[data-brand-org]').forEach(el => el.textContent = clean.toUpperCase());
+      document.querySelectorAll('[data-brand-prefix]').forEach(el => el.textContent = clean);
+      document.querySelectorAll('[data-brand-full]').forEach(el => el.textContent = `${clean}ID`);
+      document.querySelectorAll('[data-brand-org-title]').forEach(el => el.textContent = `${clean} Organization`);
+    }
+
+    function applyTheme(primary, hover, badgeBg) {
+      const root = document.documentElement;
+      root.style.setProperty('--color-primary', primary);
+      root.style.setProperty('--color-primary-hover', hover);
+      root.style.setProperty('--color-badge-bg', badgeBg);
+    }
+
+    function applyCustomHex(hex) {
+      applyTheme(hex, hex, '#EAEFF5');
+    }
+
+    function resetTheme() {
+      applyTheme('#0066CC', '#0052A3', '#EAEFF5');
+      document.getElementById('brand-name-input').value = 'Brand';
+      updateBrandName('Brand');
+    }
+
+    /**
+     * 6. DOCUMENTARY FOLDER CONTENT & VIEWER
+     */
+    const documentaryFiles = {
+      overview: `
+        <div class="border-b border-gray-200 pb-3 mb-4">
+          <span class="inline-block px-2 py-0.5 rounded bg-blue-50 text-blue-700 font-mono text-[11px] font-semibold mb-1">OVERVIEW &amp; ARCHITECTURE</span>
+          <h3 class="text-[20px] font-bold text-[#2B2B2B]">BrandID Federated Single Sign-On (SSO)</h3>
+        </div>
+        <p>This prototype implements a two-tier federated authentication architecture separating the <strong>Central Identity Provider (IdP)</strong> from the downstream <strong>Service Provider (SP)</strong>:</p>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-[13px]">
+          <div class="p-4 rounded-lg border border-blue-200 bg-blue-50/40">
+            <div class="font-bold text-[#0066CC] mb-1">1. Identity Provider (id.brand.org)</div>
+            <p class="text-[#595959]">Verifies existing users via identifier lookup, password verification, and selectable Email or Phone (SMS) One-Time Passcode (OTP) multi-factor authentication.</p>
+          </div>
+          <div class="p-4 rounded-lg border border-indigo-200 bg-indigo-50/40">
+            <div class="font-bold text-[#1E2D5A] mb-1">2. Service Provider (portal.brand.org)</div>
+            <p class="text-[#595959]">Receives the signed SSO assertion, presents its own Workforce Services navigation and branding, and performs step-up 4-digit member PIN verification.</p>
+          </div>
+        </div>
+      `,
+      flow: `
+        <div class="border-b border-gray-200 pb-3 mb-4">
+          <span class="inline-block px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 font-mono text-[11px] font-semibold mb-1">STEP-BY-STEP USER FLOW</span>
+          <h3 class="text-[20px] font-bold text-[#2B2B2B]">Existing-User Authentication Journey</h3>
+        </div>
+        <div class="space-y-2.5 text-[13px]">
+          <div class="p-3 rounded-lg border border-gray-200 bg-white">
+            <span class="font-bold text-[#0066CC]">Step 1 &bull; Sign In (Identifier):</span> Existing user enters their Username or Email (e.g., <code class="font-mono text-xs bg-gray-100 px-1 rounded">Victoria1984</code> or <code class="font-mono text-xs bg-gray-100 px-1 rounded">ronaldhoward820@gmail.com</code>) and clicks <strong>Sign In</strong>.
+          </div>
+          <div class="p-3 rounded-lg border border-gray-200 bg-white">
+            <span class="font-bold text-[#0066CC]">Step 2 &bull; Sign In (Password):</span> User enters their password with optional <em>Show password</em> visibility toggle and clicks <strong>Continue</strong>.
+          </div>
+          <div class="p-3 rounded-lg border border-gray-200 bg-white">
+            <span class="font-bold text-[#0066CC]">Step 3 &bull; Security Code Delivery Dropdown:</span> User selects either <strong>Email</strong> (<code class="font-mono text-xs bg-gray-100 px-1 rounded">vi*************@wo*******.***</code>) or <strong>Phone (SMS)</strong> (<code class="font-mono text-xs bg-gray-100 px-1 rounded">(***) ***-2567</code>) from the dropdown selector, dynamically updating the full-width pill action button.
+          </div>
+          <div class="p-3 rounded-lg border border-gray-200 bg-white">
+            <span class="font-bold text-[#0066CC]">Step 4 &bull; Security Code Verification:</span> User enters the 6-digit OTP sent to their chosen channel (or clicks <em>Go Back</em> to change channels) and clicks <strong>Submit</strong>.
+          </div>
+          <div class="p-3 rounded-lg border border-indigo-200 bg-indigo-50/50">
+            <span class="font-bold text-[#1E2D5A]">Step 5 &bull; Cross-Provider Redirect &amp; Profile PIN:</span> Browser redirects to <strong>Workforce Services</strong> (<code class="font-mono text-xs bg-white px-1 rounded">portal.brand.org</code>), confirms pre-loaded Name/Address/Phone, and validates the 4-digit PIN.
+          </div>
+        </div>
+      `,
+      responsive: `
+        <div class="border-b border-gray-200 pb-3 mb-4">
+          <span class="inline-block px-2 py-0.5 rounded bg-purple-50 text-purple-700 font-mono text-[11px] font-semibold mb-1">RESPONSIVE BREAKPOINT MATRIX</span>
+          <h3 class="text-[20px] font-bold text-[#2B2B2B]">Mobile-First &amp; Multi-Viewport Layout Rules</h3>
+        </div>
+        <div class="overflow-x-auto">
+          <table class="w-full text-left border-collapse border border-gray-200 text-[12px]">
+            <thead>
+              <tr class="bg-gray-100">
+                <th class="p-2.5 border border-gray-200">Surface</th>
+                <th class="p-2.5 border border-gray-200">Mobile (&lt; 640px)</th>
+                <th class="p-2.5 border border-gray-200">Tablet &amp; Desktop (&ge; 640px)</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-gray-200">
+              <tr>
+                <td class="p-2.5 font-semibold">BrandID Canvas</td>
+                <td class="p-2.5">Edge-to-edge <code class="font-mono">#FFFFFF</code> single-column mobile surface.</td>
+                <td class="p-2.5">Centered <code class="font-mono">460px</code> elevated card on <code class="font-mono">#F4F6F9</code> backdrop.</td>
+              </tr>
+              <tr>
+                <td class="p-2.5 font-semibold">BrandID Menu</td>
+                <td class="p-2.5">Hamburger <code class="font-mono">&#9776;</code> swaps to <code class="font-mono">&#10005;</code>; floating white dropdown card with Home tab &amp; active blue indicator.</td>
+                <td class="p-2.5">Centered dropdown overlay + bottom-right quick-access Documentary pill.</td>
+              </tr>
+              <tr>
+                <td class="p-2.5 font-semibold">BrandID Footer</td>
+                <td class="p-2.5">Contained dark slate block (<code class="font-mono">mx-5 mb-6</code>, <code class="font-mono">#4A4A4A</code>).</td>
+                <td class="p-2.5">Full-width horizontal dark slate footer.</td>
+              </tr>
+              <tr>
+                <td class="p-2.5 font-semibold">Workforce Services Portal</td>
+                <td class="p-2.5">Hexagonal emblem + red-bordered <code class="font-mono">&#9776;</code> button + <em>Welcome [FIRSTNAME]</em> strip.</td>
+                <td class="p-2.5">Expands to 3-column utility bar (<em>Member Search | Employers | Assistance</em>) + sub-nav links row.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      `,
+      handoff: `
+        <div class="border-b border-gray-200 pb-3 mb-4 flex items-center justify-between gap-2">
+          <div>
+            <span class="inline-block px-2 py-0.5 rounded bg-amber-50 text-amber-800 font-mono text-[11px] font-semibold mb-1">BACKEND &amp; SSO HANDOFF SPEC</span>
+            <h3 class="text-[20px] font-bold text-[#2B2B2B]">Simulated Backend Contract &amp; Assertion Token</h3>
+          </div>
+          <button type="button" onclick="copyBackendSpec(this)" class="px-3 py-1.5 rounded border border-gray-300 bg-gray-50 hover:bg-gray-100 text-[12px] font-semibold text-[#2B2B2B] cursor-pointer">
+            Copy JSON Spec
+          </button>
+        </div>
+        <p class="text-[13px]">Pre-seeded directory accounts (<code class="font-mono text-xs bg-gray-100 px-1 rounded">Victoria1984</code>, <code class="font-mono text-xs bg-gray-100 px-1 rounded">ronaldhoward820@gmail.com</code>) or any custom username/email resolve into a verified session with dual-channel OTP support:</p>
+        <pre id="backend-spec-code" class="bg-[#1E293B] text-slate-100 p-3.5 rounded-lg font-mono text-[11px] overflow-x-auto leading-relaxed">{
+  "idp": "https://id.brand.org",
+  "serviceProvider": "https://portal.brand.org/verify-member",
+  "lookupEndpoint": "POST /api/auth/lookup",
+  "mfaSendEndpoint": "POST /api/auth/mfa/send { channel: 'email' | 'phone' }",
+  "mfaVerifyEndpoint": "POST /api/auth/mfa/verify",
+  "sampleRecord": {
+    "username": "Victoria1984",
+    "email": "victoria@workspace.org",
+    "phone": "(302) 713-2567",
+    "firstName": "VICTORIA",
+    "fullName": "VICTORIA L GIGLIOTTI",
+    "address": "9035 S 1075 W APT 205, WEST JORDAN, UT 84088",
+    "stepUpPinRequired": true
+  }
+}</pre>
+      `
+    };
+
+    function openDocFolder(initialTab = 'overview') {
+      document.getElementById('doc-folder-modal').classList.remove('hidden');
+      selectDocFile(initialTab);
+    }
+
+    function closeDocFolder() {
+      document.getElementById('doc-folder-modal').classList.add('hidden');
+    }
+
+    function selectDocFile(tabKey) {
+      document.querySelectorAll('.doc-tab').forEach(btn => {
+        const active = btn.getAttribute('data-doc') === tabKey;
+        btn.classList.toggle('bg-white', active);
+        btn.classList.toggle('shadow-xs', active);
+        btn.classList.toggle('font-bold', active);
+        btn.classList.toggle('text-[#0066CC]', active);
+        btn.classList.toggle('text-gray-700', !active);
+      });
+      document.getElementById('doc-content-pane').innerHTML = documentaryFiles[tabKey] || '';
+    }
+
+    function copyBackendSpec(btn) {
+      const text = document.getElementById('backend-spec-code')?.textContent || '';
+      const textarea = document.createElement('textarea');
+      textarea.value = text;
+      document.body.appendChild(textarea);
+      textarea.select();
+      document.execCommand('copy');
+      document.body.removeChild(textarea);
+      const original = btn.textContent;
+      btn.textContent = 'Copied!';
+      setTimeout(() => { btn.textContent = original; }, 1600);
+    }
+
+    /**
+     * 7. HELPERS & INFO MODALS
+     */
+    const infoModals = {
+      about: {
+        title: 'About BrandID',
+        body: '<p><strong>BrandID</strong> provides unified Single Sign-On (SSO) and multi-factor authentication across all connected organizational portals.</p>'
+      },
+      help: {
+        title: 'Get Help',
+        body: '<p>Enter any existing username (such as <strong>Victoria1984</strong>) or any custom email address on Step 1. During Step 4, click the <em>Demo code</em> helper link above the field to auto-fill the 6-digit security code.</p>'
+      },
+      contact: {
+        title: 'Contact Support',
+        body: '<p>Workspace Identity Desk &bull; Available 24/7 for account verification and PIN recovery assistance.</p>'
+      },
+      'where-code': {
+        title: 'Where is my Code?',
+        body: '<p>Your 6-digit security code is sent via your selected delivery method (Email or Phone SMS). Codes are valid for 15 minutes.</p>'
+      },
+      'pin-help': {
+        title: 'Create / Forgot PIN',
+        body: '<p>Enter any 4-digit numeric PIN (for example, <strong>1234</strong>) to complete member verification on the Service Provider portal.</p>'
+      },
+      'not-me': {
+        title: 'Account Mismatch Reported',
+        body: '<p>You selected <em>"This is NOT you."</em> For security, please sign out and authenticate with your own BrandID credentials.</p>'
+      },
+      terms: { title: 'Terms of Use', body: '<p>Standard organizational terms of service and acceptable system use policies apply to all authenticated sessions.</p>' },
+      privacy: { title: 'Privacy Policy', body: '<p>Authentication signals and verification codes are encrypted in transit and used strictly for identity assurance.</p>' },
+      accessibility: { title: 'Accessibility Policy', body: '<p>Built to WCAG 2.1 AA contrast, keyboard navigation, and responsive mobile-first standards.</p>' },
+      translate: { title: 'Language Preferences', body: '<p>Multi-language localization is supported across both the Identity Provider and Service Provider portals.</p>' },
+      security: { title: 'Security Notice', body: '<p>Protected by multi-factor one-time passcodes, signed SSO assertions, and secondary member PIN verification.</p>' },
+      'sp-directory': { title: 'Member Search', body: '<p>Searchable directory of service centers, divisions, and administrative contacts.</p>' },
+      'sp-orgs': { title: 'Divisions & Employers', body: '<p>Connected relying-party services federated through BrandID Single Sign-On.</p>' },
+      'sp-assistance': { title: 'Member Assistance', body: '<p>Guidance for updating your verified address, phone number, or 4-digit security PIN.</p>' }
+    };
+
+    function openModal(key) {
+      const item = infoModals[key];
+      if (!item) return;
+      document.getElementById('info-modal-title').textContent = item.title;
+      document.getElementById('info-modal-body').innerHTML = item.body;
+      document.getElementById('info-modal').classList.remove('hidden');
+    }
+
+    function closeModal() {
+      document.getElementById('info-modal').classList.add('hidden');
+    }
+
+    function handleLocationSearch(e) {
+      e.preventDefault();
+      const val = document.getElementById('sp-zip-search').value.trim() || '84088';
+      document.getElementById('info-modal-title').textContent = 'Service Locations';
+      document.getElementById('info-modal-body').innerHTML = `<p>Showing nearest Workforce Services locations near <strong>${val}</strong>:</p><p class="font-semibold text-[#2B2B2B]">West Jordan Regional Center &bull; 9035 S 1075 W</p>`;
+      document.getElementById('info-modal').classList.remove('hidden');
+    }
+
+    function showIdpToast(htmlMessage, type = 'info') {
+      const box = document.getElementById('idp-toast');
+      const text = document.getElementById('idp-toast-text');
+      const icon = document.getElementById('idp-toast-icon');
+
+      box.className = 'mb-5 px-3.5 py-2.5 rounded-[4px] text-[13px] border flex items-start gap-2.5 fade-in';
+      if (type === 'error') {
+        box.classList.add('bg-red-50', 'border-red-200', 'text-red-800');
+        icon.textContent = '!';
+      } else if (type === 'success') {
+        box.classList.add('bg-emerald-50', 'border-emerald-200', 'text-emerald-900');
+        icon.textContent = '✓';
+      } else {
+        box.classList.add('bg-blue-50', 'border-blue-200', 'text-blue-950');
+        icon.textContent = 'i';
+      }
+      text.innerHTML = htmlMessage;
+      box.classList.remove('hidden');
+    }
+
+    function hideIdpToast() {
+      document.getElementById('idp-toast').classList.add('hidden');
+    }
+
+    function clearErrors() {
+      document.querySelectorAll('.input-error').forEach(el => el.classList.remove('input-error'));
+      document.getElementById('err-username')?.classList.add('hidden');
+      document.getElementById('err-password')?.classList.add('hidden');
+    }
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        closeModal();
+        closeDocFolder();
+        toggleIdpMenu(false);
+      }
+    });
+
+    // Ensure Step 1 is active and visible immediately on initial load
+    window.addEventListener('DOMContentLoaded', () => {
+      navigateIdp('step1');
+    });
+  </script>
+</body>
+</html>

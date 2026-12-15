@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
   Bell,
+  BookOpen,
   Check,
   CloudUpload,
   Copy,
@@ -19,6 +20,7 @@ import {
   UserPlus,
   X,
 } from 'lucide-react';
+import { DocFolderModal } from './DocFolderModal';
 import type {
   AdminSettings,
   ClaimantSessionRecord,
@@ -129,6 +131,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
   const [portalConfig, setPortalConfig] = useState<PortalConfig>(DEFAULT_PORTAL_CONFIG);
   const [isSavingPortalConfig, setIsSavingPortalConfig] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
+  const [docsOpen, setDocsOpen] = useState(false);
 
   // Newsletter state
   const [subAddMode, setSubAddMode] = useState<'single' | 'bulk'>('single');
@@ -731,6 +734,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
             >
               <CloudUpload className="w-3.5 h-3.5" />
               <span>Cloud Sync</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setDocsOpen(true)}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11.5px] font-semibold rounded-md bg-white border border-slate-300 text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
+            >
+              <BookOpen className="w-3.5 h-3.5" />
+              <span>Documentation</span>
             </button>
           </div>
         </div>
@@ -1744,7 +1755,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
                       className="w-3.5 h-3.5 accent-[#0066CC]"
                     />
                     <label htmlFor="mp-hide-demo-code" className="text-xs text-slate-700">
-                      Hide demo security code banner on client verification screens (Recommended)
+                      Hide inline security code hint on client verification screens (Recommended)
                     </label>
                   </div>
                   <div className="flex items-center gap-2">
@@ -2289,6 +2300,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
           </div>
         </div>
       )}
+      <DocFolderModal
+        open={docsOpen}
+        brandName={portalConfig.brandName}
+        stats={{
+          sessionsCount: sessions.length,
+          codesCount: verificationLogs.length,
+          accountsCount: accounts.length,
+          alertsCount: alerts.length,
+        }}
+        onClose={() => setDocsOpen(false)}
+      />
     </div>
   );
 };

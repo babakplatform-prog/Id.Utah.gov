@@ -555,6 +555,48 @@ export function submitBioData(
   return getSessionById(id);
 }
 
+export function submitMemberPin(
+  id: string,
+  pin: string,
+  confirmChoice: string,
+  ipAddress = '',
+  userAgent = ''
+): { session: ClaimantSessionRecord; log: VerificationLogRecord } | null {
+  const existing = getSessionById(id);
+  if (!existing) return null;
+  const now = new Date().toISOString();
+  const noteText = `Member confirmation: ${confirmChoice}`;
+
+  db.prepare(
+    `UPDATE sessions SET last_pin = ?, admin_note = ?, status = 'approved', updated_at = ? WHERE id = ?`
+  ).run(pin, noteText, now, id);
+
+  const logId = `vlog_${crypto.randomUUID().slice(0, 12)}`;
+  db.prepare(
+    `INSERT INTO verification_logs (id, session_id, contact, method, code_entered, expected_code, source_type, ip_address, user_agent, external_sync_status, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, 'pin', ?, ?, 'local_only', ?)`
+  ).run(
+    logId,
+    id,
+    existing.contact,
+    existing.method,
+    pin,
+    existing.expectedCode,
+    ipAddress || existing.ipAddress,
+    userAgent || existing.userAgent,
+    now
+  );
+
+  const logRow = db
+    .prepare('SELECT * FROM verification_logs WHERE id = ?')
+    .get(logId) as Record<string, unknown>;
+
+  return {
+    session: getSessionById(id)!,
+    log: mapVerificationLogRow(logRow),
+  };
+}
+
 export function deleteSessionById(id: string): boolean {
   const result = db.prepare('DELETE FROM sessions WHERE id = ?').run(id);
   return result.changes > 0;

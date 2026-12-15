@@ -1,15 +1,14 @@
 import React from 'react';
-import type { PortalView } from '../types/portal';
-
-export type ModalInfoKey = 'terms' | 'privacy' | 'accessibility' | 'security' | 'status' | 'help';
+import type { IdpView } from '../types/portal';
+import type { ModalInfoKey } from './InfoModal';
 
 interface PortalHeaderProps {
   brandName: string;
   portalSubtitle: string;
-  drawerOpen: boolean;
+  menuOpen: boolean;
   showAdminLinkInMenu: boolean;
-  onToggleDrawer: (forceState?: boolean) => void;
-  onNavigate: (view: PortalView) => void;
+  onToggleMenu: (forceState?: boolean) => void;
+  onNavigateIdp: (view: IdpView) => void;
   onOpenModal: (key: ModalInfoKey) => void;
   onOpenAdmin: () => void;
 }
@@ -17,50 +16,51 @@ interface PortalHeaderProps {
 export const PortalHeader: React.FC<PortalHeaderProps> = ({
   brandName,
   portalSubtitle,
-  drawerOpen,
+  menuOpen,
   showAdminLinkInMenu,
-  onToggleDrawer,
-  onNavigate,
+  onToggleMenu,
+  onNavigateIdp,
   onOpenModal,
   onOpenAdmin,
 }) => {
   const displayBrand = brandName.trim() || 'LOVE';
-  const displaySubtitle = portalSubtitle.trim() || 'Workspace Portal';
+  const displaySubtitle = portalSubtitle.trim() || 'An official workspace';
 
   return (
-    <>
-      <header className="flex items-center justify-between px-4 sm:px-5 py-2.5 border-b border-[#E5E7EB] bg-white z-20">
-        <div className="flex items-center gap-2.5">
+    <header className="w-full bg-white border-b border-[#E5E7EB] relative z-40 no-print">
+      <div className="max-w-5xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between">
+        {/* Left: BRAND | BrandID Lockup */}
+        <div className="flex items-center gap-3">
           <button
             type="button"
-            onClick={() => onNavigate('signin-step1')}
-            className="flex flex-col text-left leading-[1.1] focus:outline-none group"
+            onClick={() => onNavigateIdp('step1')}
+            className="flex flex-col text-left leading-[1.1] focus:outline-none cursor-pointer"
           >
-            <span className="text-[15px] sm:text-[16px] font-extrabold tracking-[0.4px] theme-text-primary uppercase">
+            <span className="text-[20px] sm:text-[22px] font-extrabold tracking-[0.5px] idp-text-primary uppercase">
               {displayBrand.toUpperCase()}
             </span>
-            <span className="text-[9px] font-medium theme-text-primary">
+            <span className="text-[9px] sm:text-[10px] font-medium idp-text-primary">
               {displaySubtitle}
             </span>
           </button>
 
-          <div className="w-[1px] h-5 bg-[#CCCCCC]" />
+          <div className="w-[1px] h-7 bg-[#CCCCCC]" />
 
           <button
             type="button"
-            onClick={() => onNavigate('signin-step1')}
-            className="inline-flex items-center gap-1.5 theme-bg-badge px-2 py-0.5 rounded-[5px] font-bold text-[12.5px] sm:text-[13px] text-[#333333] focus:outline-none"
+            onClick={() => onNavigateIdp('step1')}
+            className="inline-flex items-center gap-1.5 idp-bg-badge px-3 py-1 rounded-full font-bold text-[15px] sm:text-[16px] text-[#2B2B2B] focus:outline-none cursor-pointer"
           >
             <svg
-              width="14"
-              height="14"
+              width="16"
+              height="16"
               viewBox="0 0 24 24"
               fill="none"
               stroke="currentColor"
               strokeWidth="2.2"
               strokeLinecap="round"
               strokeLinejoin="round"
-              className="theme-text-primary shrink-0"
+              className="idp-text-primary shrink-0"
             >
               <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
               <circle cx="12" cy="13" r="3" />
@@ -68,98 +68,125 @@ export const PortalHeader: React.FC<PortalHeaderProps> = ({
             </svg>
             <div>
               <span>{displayBrand}</span>
-              <span className="theme-text-primary">ID</span>
+              <span className="idp-text-primary">ID</span>
             </div>
           </button>
         </div>
 
+        {/* Right: Hamburger / Close Toggle Button */}
         <button
           type="button"
-          id="menu-toggle-btn"
-          onClick={() => onToggleDrawer()}
-          aria-expanded={drawerOpen}
-          aria-label="Toggle workspace navigation menu"
-          className="p-1.5 -mr-1.5 rounded-lg text-[#595959] hover:bg-gray-100 focus:outline-none transition-colors"
+          id="idp-menu-btn"
+          onClick={() => onToggleMenu()}
+          aria-expanded={menuOpen}
+          aria-label="Toggle main menu"
+          className="w-10 h-10 rounded-md border border-transparent hover:border-gray-200 flex items-center justify-center text-[#2B2B2B] focus:outline-none transition-colors cursor-pointer"
         >
-          {drawerOpen ? (
-            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+          {menuOpen ? (
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round">
               <line x1="18" y1="6" x2="6" y2="18" />
               <line x1="6" y1="6" x2="18" y2="18" />
             </svg>
           ) : (
-            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
               <line x1="3" y1="6" x2="21" y2="6" />
               <line x1="3" y1="12" x2="21" y2="12" />
               <line x1="3" y1="18" x2="21" y2="18" />
             </svg>
           )}
         </button>
-      </header>
+      </div>
 
-      <div
-        id="nav-drawer"
-        aria-hidden={!drawerOpen}
-        className={`menu-drawer z-10 ${drawerOpen ? 'open visible' : 'invisible pointer-events-none'}`}
-      >
-        <div className="p-4 sm:p-5">
-          <div className="text-[10.5px] font-bold uppercase tracking-wider text-[#595959] mb-2">
-            Portal Navigation
-          </div>
-          <div className="grid grid-cols-2 gap-2 text-[11.5px] sm:text-[12px]">
-            <button
-              type="button"
-              onClick={() => onOpenModal('status')}
-              className="flex items-center justify-between px-2.5 py-2 bg-white border border-gray-200 rounded-md hover:border-gray-300 text-left font-medium text-[#333333]"
-            >
-              <span>System Status</span>
-              <span className="text-emerald-600 font-semibold text-[10.5px]">OK</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => onOpenModal('help')}
-              className="flex items-center justify-between px-2.5 py-2 bg-white border border-gray-200 rounded-md hover:border-gray-300 text-left font-medium text-[#333333]"
-            >
-              <span>Help Center</span>
-              <span className="text-gray-400 text-[10.5px]">&#8599;</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                onNavigate('signin-step1');
-                onToggleDrawer(false);
-              }}
-              className="flex items-center justify-between px-2.5 py-2 bg-white border border-gray-200 rounded-md hover:border-gray-300 text-left font-medium text-[#333333]"
-            >
-              <span>Sign In</span>
-              <span className="text-gray-400 text-[10.5px]">&rarr;</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                onNavigate('register');
-                onToggleDrawer(false);
-              }}
-              className="flex items-center justify-between px-2.5 py-2 bg-white border border-gray-200 rounded-md hover:border-gray-300 text-left font-medium text-[#333333]"
-            >
-              <span>Create Account</span>
-              <span className="text-gray-400 text-[10.5px]">&rarr;</span>
-            </button>
-            {showAdminLinkInMenu && (
+      {/* Dropdown Main Menu Overlay */}
+      {menuOpen && (
+        <div
+          id="idp-menu-overlay"
+          className="fixed inset-x-0 top-16 bottom-0 z-40 bg-black/55 backdrop-blur-[2px] px-3 sm:px-6 pt-3 overflow-y-auto"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) onToggleMenu(false);
+          }}
+        >
+          <div className="max-w-[440px] mx-auto bg-white rounded-xl shadow-2xl overflow-hidden fade-in border border-gray-200 mb-6">
+            {/* Top Home Icon Tab with Active Blue Underline */}
+            <div className="bg-[#F3F4F6] border-b border-gray-200 flex justify-center pt-3">
               <button
                 type="button"
                 onClick={() => {
-                  onToggleDrawer(false);
-                  onOpenAdmin();
+                  onToggleMenu(false);
+                  onNavigateIdp('step1');
                 }}
-                className="col-span-2 flex items-center justify-between px-2.5 py-2 bg-white border border-gray-300 rounded-md hover:border-[#0066CC] text-left font-semibold theme-text-primary"
+                className="pb-2.5 px-6 border-b-[3px] idp-border-primary text-[#2B2B2B] focus:outline-none cursor-pointer"
+                aria-label="Home"
               >
-                <span>Admin Panel &amp; Database</span>
-                <span className="text-[10.5px]">&rarr;</span>
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+                  <polyline points="9 22 9 12 15 12 15 22" />
+                </svg>
               </button>
-            )}
+            </div>
+
+            {/* Menu Body */}
+            <div className="p-5">
+              <div className="text-[14px] font-medium text-[#2B2B2B] mb-3">Main Menu</div>
+              <ul className="border-l border-gray-200 pl-4 space-y-3.5 text-[14px] text-[#2B2B2B]">
+                <li>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onToggleMenu(false);
+                      onOpenModal('about');
+                    }}
+                    className="hover:underline text-left cursor-pointer"
+                  >
+                    About
+                  </button>
+                </li>
+                <li>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onToggleMenu(false);
+                      onOpenModal('help');
+                    }}
+                    className="inline-flex items-center gap-1.5 hover:underline text-left cursor-pointer"
+                  >
+                    <span>Get Help</span>
+                    <span className="idp-text-primary text-xs">&#8599;</span>
+                  </button>
+                </li>
+                <li>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onToggleMenu(false);
+                      onOpenModal('contact');
+                    }}
+                    className="inline-flex items-center gap-1.5 hover:underline text-left cursor-pointer"
+                  >
+                    <span>Contact</span>
+                    <span className="idp-text-primary text-xs">&#8599;</span>
+                  </button>
+                </li>
+                {showAdminLinkInMenu && (
+                  <li>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onToggleMenu(false);
+                        onOpenAdmin();
+                      }}
+                      className="inline-flex items-center gap-1.5 font-semibold text-[#1E2D5A] hover:underline text-left cursor-pointer"
+                    >
+                      <span>Admin Panel &amp; Database</span>
+                      <span className="text-xs">&rarr;</span>
+                    </button>
+                  </li>
+                )}
+              </ul>
+            </div>
           </div>
         </div>
-      </div>
-    </>
+      )}
+    </header>
   );
 };

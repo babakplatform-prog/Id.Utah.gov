@@ -159,3 +159,38 @@ export interface PortalConfig {
   showAdminLinkInMenu: boolean;
 }
 
+export type MfaChannel = 'email' | 'phone';
+
+export type IdpView =
+  | 'step1'
+  | 'step2'
+  | 'step3'
+  | 'step4'
+  | 'redirecting'
+  | 'register'
+  | 'forgot';
+
+export type SpView = 'verify' | 'complete' | 'bio-data' | 'bio-submitted';
+
+export type DocTabKey = 'overview' | 'flow' | 'responsive' | 'handoff';
+
+export interface MemberProfile {
+  username: string;
+  email: string;
+  firstName: string;
+  lastName: string;
+  fullName: string;
+  address1: string;
+  address2: string;
+  city: string;
+  stateRegion: string;
+  postalCode: string;
+  phone: string;
+  dateOfBirth: string;
+  claimantRefId: string;
+  occupation: string;
+  emergencyContactName: string;
+  emergencyContactPhone: string;
+}
+
+

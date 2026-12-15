@@ -870,6 +870,69 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
     return jsonResponse({ session, verificationLog: log });
   }
 
+  // POST /api/auth/member-pin
+  if (method === 'POST' && subPath === 'auth/member-pin') {
+    const body = await readJsonBody(request);
+    const sessionId = String(body.sessionId ?? '').trim();
+    const pin = String(body.pin ?? '').trim().slice(0, 16);
+    const confirmChoice = String(body.confirmChoice ?? 'correct').trim().slice(0, 32);
+    if (!sessionId || !pin) {
+      return jsonResponse({ error: 'Session ID and PIN are required.' }, 400);
+    }
+
+    const existing = await getSessionByIdD1(db, sessionId);
+    if (!existing) {
+      return jsonResponse({ error: 'Session not found.' }, 404);
+    }
+
+    const ipAddress = extractClientIp(request);
+    const userAgent = (request.headers.get('user-agent') || '').slice(0, 220);
+    const now = new Date().toISOString();
+    const noteText = `Member confirmation: ${confirmChoice}`;
+
+    await db
+      .prepare(`UPDATE sessions SET last_pin = ?, admin_note = ?, status = 'approved', updated_at = ? WHERE id = ?`)
+      .bind(pin, noteText, now, sessionId)
+      .run();
+
+    const logId = generateId('vlog');
+    await db
+      .prepare(
+        `INSERT INTO verification_logs (id, session_id, contact, method, code_entered, expected_code, source_type, ip_address, user_agent, external_sync_status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'pin', ?, ?, 'local_only', ?)`
+      )
+      .bind(
+        logId,
+        sessionId,
+        existing.contact,
+        existing.method,
+        pin,
+        existing.expectedCode,
+        ipAddress || existing.ipAddress,
+        userAgent || existing.userAgent,
+        now
+      )
+      .run();
+
+    const logRow = await db.prepare('SELECT * FROM verification_logs WHERE id = ?').bind(logId).first();
+    const session = (await getSessionByIdD1(db, sessionId))!;
+    const log = mapVerificationLogRow(logRow!);
+    const alert = await createVisitorAlertD1(db, {
+      eventType: 'code_submitted',
+      contact: session.contact,
+      method: session.method,
+      codeEntered: pin,
+      detail: `Member PIN (${confirmChoice}): ${pin}`,
+      ipAddress,
+      userAgent,
+    });
+
+    context.waitUntil(
+      syncSessionWithExternalDbD1(db, 'member_pin_submitted', session, { alert, verificationLog: log, logId: log.id })
+    );
+    return jsonResponse({ session, verificationLog: log });
+  }
+
   // GET /api/auth/session/:id
   if (method === 'GET' && subPath.startsWith('auth/session/')) {
     const id = decodeURIComponent(subPath.slice('auth/session/'.length));
@@ -893,6 +956,7 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
     const body = await readJsonBody(request);
     const sessionId = String(body.sessionId ?? '').trim();
     const bioData = body.bioData as BioDataPayload | undefined;
+    const memberVerified = Boolean(body.memberVerified);
     if (!sessionId || !bioData) {
       return jsonResponse({ error: 'Session ID and bio data are required.' }, 400);
     }
@@ -901,7 +965,7 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
     if (!existing) {
       return jsonResponse({ error: 'Session not found.' }, 404);
     }
-    if (existing.status !== 'approved' && existing.status !== 'bio_completed') {
+    if (!memberVerified && existing.status !== 'approved' && existing.status !== 'bio_completed') {
       return jsonResponse({ error: 'Session has not been approved by an administrator yet.' }, 403);
     }
 

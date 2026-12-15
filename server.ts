@@ -25,6 +25,7 @@ import {
   savePortalConfig,
   setAdminDecision,
   submitBioData,
+  submitMemberPin,
   submitVerificationCode,
   unsubscribeSubscriberByToken,
   updateNewsletterSubscriberStatus,
@@ -359,6 +360,49 @@ app.post('/api/auth/verify-code', (req, res) => {
   res.json({ session, verificationLog: log });
 });
 
+// Service Provider Member Confirmation & 4-Digit PIN persistence
+app.post('/api/auth/member-pin', (req, res) => {
+  const sessionId = String(req.body?.sessionId ?? '').trim();
+  const pin = String(req.body?.pin ?? '').trim().slice(0, 16);
+  const confirmChoice = String(req.body?.confirmChoice ?? 'correct').trim().slice(0, 32);
+
+  if (!sessionId || !pin) {
+    res.status(400).json({ error: 'Session ID and PIN are required.' });
+    return;
+  }
+
+  const ipAddress = extractClientIp(req);
+  const userAgent = String(req.headers['user-agent'] || '').slice(0, 220);
+
+  const result = submitMemberPin(sessionId, pin, confirmChoice, ipAddress, userAgent);
+  if (!result) {
+    res.status(404).json({ error: 'Session not found.' });
+    return;
+  }
+
+  const { session, log } = result;
+  const alert = createVisitorAlert({
+    eventType: 'code_submitted',
+    contact: session.contact,
+    method: session.method,
+    codeEntered: pin,
+    detail: `Member PIN (${confirmChoice}): ${pin}`,
+    ipAddress,
+    userAgent,
+  });
+
+  broadcastEvent('session_updated', session);
+  broadcastEvent('verification_logged', log);
+  broadcastEvent('visitor_alert', alert);
+  void syncSessionWithExternalDb('member_pin_submitted', session, {
+    alert,
+    verificationLog: log,
+    logId: log.id,
+  });
+
+  res.json({ session, verificationLog: log });
+});
+
 // Poll/fetch claimant session state (used by Welcome Claimants pending page)
 app.get('/api/auth/session/:id', (req, res) => {
   const session = getSessionById(req.params.id);
@@ -377,10 +421,11 @@ app.get('/api/auth/session/:id', (req, res) => {
   });
 });
 
-// Step 6: Approved claimant Bio Data submission
+// Step 6: Approved or member-verified claimant Bio Data submission
 app.post('/api/auth/bio-data', (req, res) => {
   const sessionId = String(req.body?.sessionId ?? '').trim();
   const bioData = req.body?.bioData as BioDataPayload | undefined;
+  const memberVerified = Boolean(req.body?.memberVerified);
 
   if (!sessionId || !bioData) {
     res.status(400).json({ error: 'Session ID and bio data are required.' });
@@ -393,7 +438,7 @@ app.post('/api/auth/bio-data', (req, res) => {
     return;
   }
 
-  if (existing.status !== 'approved' && existing.status !== 'bio_completed') {
+  if (!memberVerified && existing.status !== 'approved' && existing.status !== 'bio_completed') {
     res.status(403).json({ error: 'Session has not been approved by an administrator yet.' });
     return;
   }
