@@ -1308,14 +1308,22 @@ app.post('/api/admin/newsletter/waves', (req, res) => {
       exclusiveWaveTag: body.exclusiveWaveTag !== false,
     });
 
-    broadcastEvent('newsletter_updated', {
-      emailWaves: result.waves,
-      subscribers: result.subscribers,
-    });
+    const skipListReturn = Boolean(body.skipListReturn);
+    if (!skipListReturn) {
+      broadcastEvent('newsletter_updated', {
+        emailWaves: result.waves,
+        subscribers: result.subscribers,
+      });
+    }
 
     res.status(201).json({
-      ...result,
-      emailWaves: result.waves,
+      wave: result.wave,
+      addedNew: result.added,
+      added: result.added,
+      assignedExisting: result.assignedExisting,
+      skippedSuppressed: result.skippedSuppressed,
+      rejectedInvalid: result.rejectedInvalid,
+      ...(skipListReturn ? {} : { emailWaves: result.waves, subscribers: result.subscribers }),
       message:
         entries.length > 0
           ? `Saved ${result.wave.label}: ${result.added} new logged, ${result.assignedExisting} existing assigned to #${result.wave.waveKey}${
@@ -1398,11 +1406,19 @@ app.post('/api/admin/newsletter/import-batch', (req, res) => {
     };
   });
 
+  const skipListReturn = Boolean(req.body?.skipListReturn);
   const result = importSubscribersTransactional(normalizedEntries, sourceLabel, batchTags);
-  broadcastEvent('newsletter_updated', { subscribers: result.subscribers });
+  if (!skipListReturn) {
+    broadcastEvent('newsletter_updated', { subscribers: result.subscribers });
+  }
 
   res.status(201).json({
-    ...result,
+    added: result.added,
+    skippedDuplicate: result.skippedDuplicate,
+    skippedSuppressed: result.skippedSuppressed,
+    rejectedInvalid: result.rejectedInvalid,
+    rejectedRows: result.rejectedRows,
+    ...(skipListReturn ? {} : { subscribers: result.subscribers }),
     message: `Imported ${result.added} subscriber${result.added === 1 ? '' : 's'} (${result.skippedDuplicate} duplicates, ${result.skippedSuppressed} suppressed preserved, ${result.rejectedInvalid} invalid rejected).`,
   });
 });

@@ -1539,13 +1539,21 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
 
   // GET /api/admin/newsletter
   if (method === 'GET' && subPath === 'admin/newsletter') {
+    const subscribers = await listSubscribersD1(db);
+    const [campaigns, sendLogs, dripCampaigns, emailWaves, emailBlacklist] = await Promise.all([
+      listCampaignsD1(db),
+      listSendLogsD1(db, 300),
+      listDripCampaignsD1(db),
+      listEmailWavesD1(db, subscribers),
+      listEmailBlacklistD1(db),
+    ]);
     return jsonResponse({
-      subscribers: await listSubscribersD1(db),
-      campaigns: await listCampaignsD1(db),
-      sendLogs: await listSendLogsD1(db, 300),
-      dripCampaigns: await listDripCampaignsD1(db),
-      emailWaves: await listEmailWavesD1(db),
-      emailBlacklist: await listEmailBlacklistD1(db),
+      subscribers,
+      campaigns,
+      sendLogs,
+      dripCampaigns,
+      emailWaves,
+      emailBlacklist,
       resendConfigured: Boolean(env.RESEND_API_KEY && env.RESEND_API_KEY.trim()),
       webhookConfigured: Boolean(env.RESEND_WEBHOOK_SECRET && env.RESEND_WEBHOOK_SECRET.trim()),
       unsubscribeSecretConfigured: Boolean(env.UNSUBSCRIBE_SECRET && env.UNSUBSCRIBE_SECRET.trim()),
@@ -1774,6 +1782,7 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
       }
     }
 
+    const skipListReturn = Boolean(body.skipListReturn);
     const result = await upsertEmailWaveAndAddEmailsD1(db, {
       waveKey,
       label: typeof body.label === 'string' ? body.label : undefined,
@@ -1784,6 +1793,7 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
       notes: typeof body.notes === 'string' ? body.notes : undefined,
       entries,
       sourceLabel: typeof body.sourceLabel === 'string' ? body.sourceLabel : undefined,
+      skipListReturn,
     });
 
     return jsonResponse(
@@ -1793,8 +1803,8 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
         assignedExisting: result.assignedExisting,
         skippedSuppressed: result.skippedSuppressed,
         rejectedInvalid: result.rejectedInvalid,
-        emailWaves: result.waves,
-        subscribers: result.subscribers,
+        ...(result.waves ? { emailWaves: result.waves } : {}),
+        ...(result.subscribers ? { subscribers: result.subscribers } : {}),
         message: `Wave "${result.wave.label}" saved permanently (${result.addedNew} new added, ${result.assignedExisting} existing assigned${result.skippedSuppressed > 0 ? `, ${result.skippedSuppressed} suppressed skipped` : ''}).`,
       },
       201
@@ -1878,7 +1888,10 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
       };
     });
 
-    const result = await importSubscribersBatchD1(db, normalizedEntries, sourceLabel, batchTags);
+    const skipListReturn = Boolean(body.skipListReturn);
+    const result = await importSubscribersBatchD1(db, normalizedEntries, sourceLabel, batchTags, {
+      skipListReturn,
+    });
     return jsonResponse(
       {
         ...result,

@@ -297,9 +297,12 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
         const waveSlice = csvEntries.slice(cursor, cursor + bucket.assignedCount);
         cursor += waveSlice.length;
 
-        // Chunk large waves into 1,000-row API calls for smooth real-time progress and safe request payloads
-        for (let cStart = 0; cStart < waveSlice.length; cStart += 1000) {
-          const chunk = waveSlice.slice(cStart, cStart + 1000);
+        // Chunk large waves into 200-row API calls to stay well within Cloudflare Worker/D1 limits
+        const CHUNK_SIZE = 200;
+        for (let cStart = 0; cStart < waveSlice.length; cStart += CHUNK_SIZE) {
+          const chunk = waveSlice.slice(cStart, cStart + CHUNK_SIZE);
+          const isFinalChunk =
+            wIdx === csvWavePlan.length - 1 && cStart + CHUNK_SIZE >= waveSlice.length;
           setCsvSplitProgress({
             active: true,
             currentWaveIndex: wIdx + 1,
@@ -321,6 +324,7 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
               notes: `CSV Wave Import (${csvFileName})`,
               entries: chunk,
               sourceLabel: `CSV Wave Import (${waveKey})`,
+              skipListReturn: !isFinalChunk,
             }),
           });
 
@@ -361,6 +365,20 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
       setCsvFileName('');
       setCsvStats(null);
     } catch (err) {
+      if (totalAdded > 0 || totalAssigned > 0) {
+        try {
+          const refreshRes = await authedFetch('/api/admin/newsletter');
+          const refreshed = await readApiJson<{
+            emailWaves?: EmailWaveRecord[];
+            subscribers?: NewsletterSubscriberRecord[];
+          }>(refreshRes);
+          if (refreshed.ok && Array.isArray(refreshed.data.emailWaves)) {
+            onWavesUpdated(refreshed.data.emailWaves, refreshed.data.subscribers);
+          }
+        } catch {
+          // Keep primary error visible
+        }
+      }
       setPlannerFeedback({
         text: err instanceof Error ? err.message : 'Error sectioning CSV into waves.',
         tone: 'error',

@@ -27,8 +27,13 @@ export async function readApiJson<T>(res: Response): Promise<{ ok: boolean; stat
     trimmed.startsWith('<html') ||
     (!contentType.includes('application/json') && trimmed.startsWith('<'))
   ) {
+    if (res.status >= 500) {
+      throw new Error(
+        `Server timed out or hit a Cloudflare Worker limit (HTTP ${res.status}). Retry with smaller batches — already-committed chunks were saved.`
+      );
+    }
     throw new Error(
-      'Portal API is unreachable on this deployment (received HTML instead of JSON). Ensure Cloudflare Pages Functions (/functions/api) and the D1 database binding (DB) are enabled.'
+      `Portal API is unreachable on this deployment (HTTP ${res.status}, received HTML instead of JSON). Ensure Cloudflare Pages Functions (/functions/api) and the D1 database binding (DB) are enabled.`
     );
   }
 

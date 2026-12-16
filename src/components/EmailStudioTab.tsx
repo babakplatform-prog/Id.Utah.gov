@@ -628,7 +628,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
     setIsImporting(true);
     setImportActionStatus(null);
     setImportProgressText('');
-    const CHUNK_SIZE = 1000;
+    const CHUNK_SIZE = 200;
     let totalAdded = 0;
     let serverDuplicates = 0;
     let serverSuppressed = 0;
@@ -636,10 +636,13 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
     let latestSubscribers = subscribers;
 
     try {
+      const totalChunks = Math.ceil(entries.length / CHUNK_SIZE);
       for (let i = 0; i < entries.length; i += CHUNK_SIZE) {
         const chunk = entries.slice(i, i + CHUNK_SIZE);
+        const chunkIdx = Math.floor(i / CHUNK_SIZE) + 1;
+        const isLastChunk = i + CHUNK_SIZE >= entries.length;
         setImportProgressText(
-          `Importing chunk ${Math.floor(i / CHUNK_SIZE) + 1} of ${Math.ceil(entries.length / CHUNK_SIZE)}...`
+          `Importing chunk ${chunkIdx} of ${totalChunks} (${Math.min(i + chunk.length, entries.length).toLocaleString()} / ${entries.length.toLocaleString()})...`
         );
         const res = await authedFetch('/api/admin/newsletter/import-batch', {
           method: 'POST',
@@ -648,6 +651,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
             entries: chunk,
             source: sourceLabel,
             batchTags: parsedBatchTags,
+            skipListReturn: !isLastChunk,
           }),
         });
         const { ok, data } = await readApiJson<{
@@ -695,6 +699,17 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
         setPasteText('');
       }
     } catch (err) {
+      if (totalAdded > 0) {
+        try {
+          const refreshRes = await authedFetch('/api/admin/newsletter');
+          const refreshed = await readApiJson<{ subscribers?: NewsletterSubscriberRecord[] }>(refreshRes);
+          if (refreshed.ok && Array.isArray(refreshed.data.subscribers)) {
+            setSubscribers(refreshed.data.subscribers);
+          }
+        } catch {
+          // Keep primary error visible
+        }
+      }
       reportImportFeedback(
         err instanceof Error ? err.message : 'Network error during transactional subscriber import.',
         'error'
@@ -1594,7 +1609,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                       Drag &amp; drop a CSV or spreadsheet to validate &amp; deduplicate
                     </p>
                     <p className="text-[11px] text-slate-500 mt-0.5">
-                      Supports <code>.csv</code>, <code>.tsv</code>, <code>.txt</code>, and <code>.xlsx</code> (10,000+ rows processed in 1,000-row batches)
+                      Supports <code>.csv</code>, <code>.tsv</code>, <code>.txt</code>, and <code>.xlsx</code> (10,000+ rows processed in 200-row batches)
                     </p>
                     <div className="mt-2.5 flex flex-wrap items-center justify-center gap-2">
                       <label className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11.5px] font-semibold rounded bg-[#0F2A44] text-white hover:bg-[#163b5f] cursor-pointer">
@@ -3017,7 +3032,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                 <ul className="space-y-1.5 text-slate-600 leading-relaxed">
                   <li>
                     <strong className="text-slate-800">Load &amp; Send by Waves:</strong> You can import 10,000+
-                    opt-in emails here (processed in 1,000-row batches), tag cohorts like{' '}
+                    opt-in emails here (processed in 200-row batches), tag cohorts like{' '}
                     <code>wave-1</code>, <code>wave-2</code>, and filter by tag in <strong>Target Audience</strong> to
                     pace manual waves cleanly.
                   </li>

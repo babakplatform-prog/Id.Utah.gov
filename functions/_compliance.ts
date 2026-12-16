@@ -392,9 +392,14 @@ export function mapCampaignRowD1(row: Record<string, unknown>): NewsletterCampai
   };
 }
 
-export async function listSubscribersD1(db: D1Database): Promise<NewsletterSubscriberRecord[]> {
+export async function listSubscribersD1(
+  db: D1Database,
+  limit = 25000
+): Promise<NewsletterSubscriberRecord[]> {
+  const safeLimit = Math.min(50000, Math.max(1, Math.floor(limit || 25000)));
   const res = await db
-    .prepare('SELECT * FROM newsletter_subscribers ORDER BY created_at DESC LIMIT 5000')
+    .prepare('SELECT * FROM newsletter_subscribers ORDER BY created_at DESC LIMIT ?')
+    .bind(safeLimit)
     .all();
   return res.results.map(mapSubscriberRowD1);
 }
@@ -462,29 +467,47 @@ export async function listSendLogsD1(
   }));
 }
 
+async function fetchExistingSubscribersByEmailD1(
+  db: D1Database,
+  emails: string[]
+): Promise<Map<string, { id: string; email: string; name: string; status: string; tags: string }>> {
+  const result = new Map<string, { id: string; email: string; name: string; status: string; tags: string }>();
+  const unique = Array.from(new Set(emails.filter(Boolean)));
+  // Stay well under Cloudflare D1's 100-bound-parameter limit per statement
+  const LOOKUP_CHUNK = 80;
+  for (let i = 0; i < unique.length; i += LOOKUP_CHUNK) {
+    const slice = unique.slice(i, i + LOOKUP_CHUNK);
+    const placeholders = slice.map(() => '?').join(', ');
+    const res = await db
+      .prepare(
+        `SELECT id, email, name, status, tags FROM newsletter_subscribers WHERE email IN (${placeholders})`
+      )
+      .bind(...slice)
+      .all<{ id: string; email: string; name: string; status: string; tags: string }>();
+    for (const row of res.results) {
+      result.set(String(row.email).toLowerCase(), row);
+    }
+  }
+  return result;
+}
+
 export async function importSubscribersBatchD1(
   db: D1Database,
   entries: Array<{ email: string; name?: string; tags?: string[] | string }>,
   sourceLabel = 'Admin Import',
-  batchTags: string[] = []
+  batchTags: string[] = [],
+  options?: { skipListReturn?: boolean }
 ): Promise<{
   added: number;
   skippedDuplicate: number;
   skippedSuppressed: number;
   rejectedInvalid: number;
   rejectedRows: RejectedImportRow[];
-  subscribers: NewsletterSubscriberRecord[];
+  subscribers?: NewsletterSubscriberRecord[];
 }> {
   const now = new Date().toISOString();
   const safeSource = sourceLabel.trim().slice(0, 120) || 'Admin Import';
   const normalizedBatchTags = normalizeTagList(batchTags);
-
-  const existingRes = await db
-    .prepare('SELECT email, status FROM newsletter_subscribers')
-    .all<{ email: string; status: string }>();
-  const existingMap = new Map(
-    existingRes.results.map((r) => [String(r.email).toLowerCase(), normalizeSubscriberStatusD1(r.status)])
-  );
 
   let added = 0;
   let skippedDuplicate = 0;
@@ -492,7 +515,7 @@ export async function importSubscribersBatchD1(
   let rejectedInvalid = 0;
   const rejectedRows: RejectedImportRow[] = [];
   const seenInBatch = new Set<string>();
-  const statements: D1PreparedStatement[] = [];
+  const validCandidates: Array<{ email: string; name: string; tags: string[] }> = [];
 
   entries.forEach((item, index) => {
     const rawInput = String(item.email ?? '').trim();
@@ -516,35 +539,46 @@ export async function importSubscribersBatchD1(
     }
     seenInBatch.add(email);
 
-    const existingStatus = existingMap.get(email);
-    if (existingStatus) {
+    const rowTags = normalizeTagList([
+      ...normalizedBatchTags,
+      ...(Array.isArray(item.tags) ? item.tags : normalizeTagList(item.tags)),
+    ]);
+    validCandidates.push({ email, name, tags: rowTags });
+  });
+
+  // Indexed lookup for ONLY the emails in this chunk (never scan all 10,000+ rows per chunk)
+  const existingMap = await fetchExistingSubscribersByEmailD1(
+    db,
+    validCandidates.map((c) => c.email)
+  );
+
+  const statements: D1PreparedStatement[] = [];
+  for (const candidate of validCandidates) {
+    const existing = existingMap.get(candidate.email);
+    if (existing) {
+      const existingStatus = normalizeSubscriberStatusD1(existing.status);
       if (SUPPRESSED_SUBSCRIBER_STATUSES.has(existingStatus)) {
         skippedSuppressed += 1;
       } else {
         skippedDuplicate += 1;
       }
-      return;
+      continue;
     }
-
-    const rowTags = normalizeTagList([
-      ...normalizedBatchTags,
-      ...(Array.isArray(item.tags) ? item.tags : normalizeTagList(item.tags)),
-    ]);
 
     statements.push(
       db
         .prepare(
-          `INSERT INTO newsletter_subscribers
+          `INSERT OR IGNORE INTO newsletter_subscribers
              (id, email, name, status, consent_source, source, tags, subscribed_at, unsubscribed_at, unsubscribe_reason, last_sent_at, send_count, unsubscribe_token, created_at, updated_at)
            VALUES (?, ?, ?, 'subscribed', ?, ?, ?, ?, '', '', '', 0, ?, ?, ?)`
         )
         .bind(
           generateIdD1('sub'),
-          email,
-          name,
+          candidate.email,
+          candidate.name,
           safeSource,
           safeSource,
-          JSON.stringify(rowTags),
+          JSON.stringify(candidate.tags),
           now,
           generateHexTokenD1(18),
           now,
@@ -552,11 +586,11 @@ export async function importSubscribersBatchD1(
         )
     );
     added += 1;
-  });
+  }
 
-  // D1 executes db.batch([...]) inside a single atomic transaction
-  if (statements.length > 0) {
-    await db.batch(statements);
+  // Execute in safe D1 batch sizes (50 statements per batch) to avoid Worker CPU/batch limits
+  for (let i = 0; i < statements.length; i += 50) {
+    await db.batch(statements.slice(i, i + 50));
   }
 
   return {
@@ -565,7 +599,7 @@ export async function importSubscribersBatchD1(
     skippedSuppressed,
     rejectedInvalid,
     rejectedRows,
-    subscribers: await listSubscribersD1(db),
+    ...(options?.skipListReturn ? {} : { subscribers: await listSubscribersD1(db) }),
   };
 }
 
@@ -1799,11 +1833,19 @@ export async function listDueDripCampaignIdsD1(db: D1Database): Promise<string[]
   return res.results.map((r) => String(r.id));
 }
 
-export async function listEmailWavesD1(db: D1Database): Promise<EmailWaveRecord[]> {
-  const [waveRes, subscribers] = await Promise.all([
-    db.prepare('SELECT * FROM email_waves ORDER BY wave_order ASC, created_at ASC').all(),
-    listSubscribersD1(db),
-  ]);
+export async function listEmailWavesD1(
+  db: D1Database,
+  preloadedSubscribers?: NewsletterSubscriberRecord[]
+): Promise<EmailWaveRecord[]> {
+  const [waveRes, subscribers] = preloadedSubscribers
+    ? [
+        await db.prepare('SELECT * FROM email_waves ORDER BY wave_order ASC, created_at ASC').all(),
+        preloadedSubscribers,
+      ]
+    : await Promise.all([
+        db.prepare('SELECT * FROM email_waves ORDER BY wave_order ASC, created_at ASC').all(),
+        listSubscribersD1(db),
+      ]);
 
   const subsByTag = new Map<string, NewsletterSubscriberRecord[]>();
   for (const sub of subscribers) {
@@ -1858,6 +1900,7 @@ export async function upsertEmailWaveAndAddEmailsD1(
     notes?: string;
     entries?: Array<{ email: string; name?: string }>;
     sourceLabel?: string;
+    skipListReturn?: boolean;
   }
 ): Promise<{
   wave: EmailWaveRecord;
@@ -1865,8 +1908,8 @@ export async function upsertEmailWaveAndAddEmailsD1(
   assignedExisting: number;
   skippedSuppressed: number;
   rejectedInvalid: number;
-  waves: EmailWaveRecord[];
-  subscribers: NewsletterSubscriberRecord[];
+  waves?: EmailWaveRecord[];
+  subscribers?: NewsletterSubscriberRecord[];
 }> {
   const waveKey = normalizeWaveKey(input.waveKey) || 'wave-1';
   const now = new Date().toISOString();
@@ -1879,9 +1922,12 @@ export async function upsertEmailWaveAndAddEmailsD1(
   const notes = String(input.notes ?? '').trim().slice(0, 300);
   const sourceLabel = String(input.sourceLabel ?? `Wave Logger (${waveKey})`).trim().slice(0, 120);
 
+  let resolvedOrder = 1;
+  let resolvedWaveId = '';
   const existingWave = await db.prepare('SELECT * FROM email_waves WHERE wave_key = ?').bind(waveKey).first();
   if (existingWave) {
-    const order =
+    resolvedWaveId = String(existingWave.id);
+    resolvedOrder =
       input.waveOrder !== undefined
         ? Math.max(1, Math.floor(input.waveOrder))
         : Number(existingWave.wave_order ?? 1);
@@ -1891,20 +1937,21 @@ export async function upsertEmailWaveAndAddEmailsD1(
          SET label = ?, wave_order = ?, target_size = ?, recommended_interval_minutes = ?, notes = ?, updated_at = ?
          WHERE wave_key = ?`
       )
-      .bind(label, order, targetSize, recommendedIntervalMinutes, notes, now, waveKey)
+      .bind(label, resolvedOrder, targetSize, recommendedIntervalMinutes, notes, now, waveKey)
       .run();
   } else {
     const maxRes = await db.prepare('SELECT COALESCE(MAX(wave_order), 0) AS max_order FROM email_waves').first<{ max_order: number }>();
-    const order =
+    resolvedOrder =
       input.waveOrder !== undefined
         ? Math.max(1, Math.floor(input.waveOrder))
         : Number(maxRes?.max_order ?? 0) + 1;
+    resolvedWaveId = generateIdD1('wav');
     await db
       .prepare(
         `INSERT INTO email_waves (id, wave_key, label, wave_order, target_size, recommended_interval_minutes, status, notes, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, 'ready', ?, ?, ?)`
       )
-      .bind(generateIdD1('wav'), waveKey, label, order, targetSize, recommendedIntervalMinutes, notes, now, now)
+      .bind(resolvedWaveId, waveKey, label, resolvedOrder, targetSize, recommendedIntervalMinutes, notes, now, now)
       .run();
   }
 
@@ -1915,13 +1962,8 @@ export async function upsertEmailWaveAndAddEmailsD1(
 
   const entries = Array.isArray(input.entries) ? input.entries : [];
   if (entries.length > 0) {
-    const existingSubs = await db
-      .prepare('SELECT id, email, name, status, tags FROM newsletter_subscribers')
-      .all<{ id: string; email: string; name: string; status: string; tags: string }>();
-    const byEmail = new Map(existingSubs.results.map((r) => [String(r.email).toLowerCase(), r]));
+    const cleanedEntries: Array<{ email: string; name: string }> = [];
     const seen = new Set<string>();
-    const stmts: D1PreparedStatement[] = [];
-
     for (const item of entries) {
       const email = cleanEmailCandidate(String(item.email ?? ''));
       if (!isValidSubscriberEmail(email)) {
@@ -1930,9 +1972,18 @@ export async function upsertEmailWaveAndAddEmailsD1(
       }
       if (seen.has(email)) continue;
       seen.add(email);
+      cleanedEntries.push({ email, name: String(item.name ?? '').trim().slice(0, 120) });
+    }
 
-      const cleanName = String(item.name ?? '').trim().slice(0, 120);
-      const existing = byEmail.get(email);
+    // Indexed lookup for ONLY the emails in this chunk (avoids full-table scan on 10,000+ rows)
+    const byEmail = await fetchExistingSubscribersByEmailD1(
+      db,
+      cleanedEntries.map((c) => c.email)
+    );
+    const stmts: D1PreparedStatement[] = [];
+
+    for (const item of cleanedEntries) {
+      const existing = byEmail.get(item.email);
       if (existing) {
         const status = normalizeSubscriberStatusD1(existing.status);
         if (SUPPRESSED_SUBSCRIBER_STATUSES.has(status)) {
@@ -1941,7 +1992,7 @@ export async function upsertEmailWaveAndAddEmailsD1(
         }
         const curTags = parseTagsJsonD1(existing.tags);
         const mergedTags = normalizeTagList([...curTags, waveKey]);
-        const nextName = existing.name || cleanName;
+        const nextName = existing.name || item.name;
         stmts.push(
           db
             .prepare(`UPDATE newsletter_subscribers SET name = ?, tags = ?, updated_at = ? WHERE id = ?`)
@@ -1954,11 +2005,11 @@ export async function upsertEmailWaveAndAddEmailsD1(
         stmts.push(
           db
             .prepare(
-              `INSERT INTO newsletter_subscribers
+              `INSERT OR IGNORE INTO newsletter_subscribers
                (id, email, name, status, consent_source, source, tags, subscribed_at, unsubscribed_at, unsubscribe_reason, last_sent_at, send_count, unsubscribe_token, created_at, updated_at)
                VALUES (?, ?, ?, 'subscribed', ?, ?, ?, ?, '', '', '', 0, ?, ?, ?)`
             )
-            .bind(id, email, cleanName, sourceLabel, sourceLabel, JSON.stringify([waveKey]), now, token, now, now)
+            .bind(id, item.email, item.name, sourceLabel, sourceLabel, JSON.stringify([waveKey]), now, token, now, now)
         );
         addedNew += 1;
       }
@@ -1969,7 +2020,28 @@ export async function upsertEmailWaveAndAddEmailsD1(
     }
   }
 
-  const [waves, subscribers] = await Promise.all([listEmailWavesD1(db), listSubscribersD1(db)]);
+  if (input.skipListReturn) {
+    const waveSummary: EmailWaveRecord = {
+      id: resolvedWaveId,
+      waveKey,
+      label,
+      waveOrder: resolvedOrder,
+      targetSize,
+      recommendedIntervalMinutes,
+      status: 'ready',
+      notes,
+      totalCount: addedNew + assignedExisting,
+      activeCount: addedNew + assignedExisting,
+      sentCount: 0,
+      suppressedCount: skippedSuppressed,
+      createdAt: String(existingWave?.created_at ?? now),
+      updatedAt: now,
+    };
+    return { wave: waveSummary, addedNew, assignedExisting, skippedSuppressed, rejectedInvalid };
+  }
+
+  const subscribers = await listSubscribersD1(db);
+  const waves = await listEmailWavesD1(db, subscribers);
   const wave = waves.find((w) => w.waveKey === waveKey) ?? waves[0];
   return { wave, addedNew, assignedExisting, skippedSuppressed, rejectedInvalid, waves, subscribers };
 }

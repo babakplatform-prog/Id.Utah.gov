@@ -947,7 +947,7 @@ function mapCampaignRow(row: Record<string, unknown>): NewsletterCampaignRecord 
   };
 }
 
-export function listNewsletterSubscribers(limit = 5000): NewsletterSubscriberRecord[] {
+export function listNewsletterSubscribers(limit = 25000): NewsletterSubscriberRecord[] {
   const rows = db
     .prepare('SELECT * FROM newsletter_subscribers ORDER BY created_at DESC LIMIT ?')
     .all(limit) as Array<Record<string, unknown>>;
@@ -1959,7 +1959,7 @@ export function listEmailWaves(): EmailWaveRecord[] {
   const waveRows = db
     .prepare('SELECT * FROM email_waves ORDER BY wave_order ASC, created_at ASC')
     .all() as Array<Record<string, unknown>>;
-  const subscribers = listNewsletterSubscribers(5000);
+  const subscribers = listNewsletterSubscribers(25000);
 
   const statsByKey = new Map<
     string,
@@ -2322,7 +2322,7 @@ export function deleteEmailWave(
     const res = db.prepare('DELETE FROM email_waves WHERE wave_key = ?').run(cleanKey);
     deleted = Number(res.changes ?? 0) > 0;
     if (clearSubscriberTags) {
-      const subs = listNewsletterSubscribers(5000);
+      const subs = listNewsletterSubscribers(25000);
       const upd = db.prepare('UPDATE newsletter_subscribers SET tags = ?, updated_at = ? WHERE id = ?');
       for (const sub of subs) {
         if ((sub.tags ?? []).includes(cleanKey)) {
