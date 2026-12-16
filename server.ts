@@ -120,14 +120,8 @@ const PORT =
     ? Number(process.env.PORT || 3000)
     : 3000;
 
-let ephemeralUnsubSecret = '';
 function getUnsubscribeSecret(): string {
-  const configured = (process.env.UNSUBSCRIBE_SECRET || '').trim();
-  if (configured) return configured;
-  if (!ephemeralUnsubSecret) {
-    ephemeralUnsubSecret = crypto.randomBytes(32).toString('hex');
-  }
-  return ephemeralUnsubSecret;
+  return (process.env.UNSUBSCRIBE_SECRET || '').trim();
 }
 
 let ephemeralAdminSessionSecret = '';
@@ -349,7 +343,8 @@ async function sendAdminAlertEmail(alert: {
   const resendApiKey = (process.env.RESEND_API_KEY || '').trim();
   const configuredFrom = (process.env.RESEND_DEFAULT_FROM || '').trim();
   const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-  const defaultFrom = emailRegex.test(configuredFrom) ? configuredFrom : REQUIRED_FROM_EMAIL;
+  const fromCheck = validateSendingSubdomainEmail(configuredFrom);
+  const defaultFrom = fromCheck.ok && fromCheck.email ? fromCheck.email : REQUIRED_FROM_EMAIL;
 
   if (!settings.emailAlertsEnabled) {
     return { dispatched: false, note: 'Email alerts are disabled in settings (logged locally only).' };
@@ -397,9 +392,9 @@ async function sendAdminAlertEmail(alert: {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        from: `Portal Alerts <${defaultFrom}>`,
+        from: `${REQUIRED_FROM_NAME} <${defaultFrom}>`,
         to: [settings.alertEmail],
-        reply_to: settings.alertEmail,
+        reply_to: REQUIRED_REPLY_TO_EMAIL,
         subject,
         html,
         text: lines.join('\n'),
@@ -1890,6 +1885,9 @@ async function dispatchResendBatch(options: {
   }>;
 }> {
   const secret = getUnsubscribeSecret();
+  if (!options.isTest && !secret) {
+    throw new Error('UNSUBSCRIBE_SECRET is not configured in server environment variables.');
+  }
   const payloads = await Promise.all(
     options.recipients.map(async (r) => {
       const signedToken = options.isTest
@@ -2040,8 +2038,10 @@ function parseCampaignPayload(body: Record<string, unknown>) {
   const campaignType: 'newsletter' | 'promotion' =
     body.campaignType === 'promotion' ? 'promotion' : 'newsletter';
   const fromName = String(body.fromName ?? REQUIRED_FROM_NAME).trim().slice(0, 120) || REQUIRED_FROM_NAME;
-  const fromEmail = String(body.fromEmail ?? REQUIRED_FROM_EMAIL).trim().toLowerCase().slice(0, 160);
-  const replyTo = String(body.replyTo ?? REQUIRED_REPLY_TO_EMAIL).trim().toLowerCase().slice(0, 160);
+  const fromEmail =
+    String(body.fromEmail ?? '').trim().toLowerCase().slice(0, 160) || REQUIRED_FROM_EMAIL;
+  const replyTo =
+    String(body.replyTo ?? '').trim().toLowerCase().slice(0, 160) || REQUIRED_REPLY_TO_EMAIL;
   const subject = String(body.subject ?? '').trim().slice(0, 200);
   const previewText = String(body.previewText ?? '').trim().slice(0, 200);
   const bodyText = String(body.bodyText ?? '').trim().slice(0, 20000);
@@ -2072,7 +2072,11 @@ function parseCampaignPayload(body: Record<string, unknown>) {
 app.post('/api/admin/newsletter/campaigns/prepare', (req, res) => {
   const resendApiKey = (process.env.RESEND_API_KEY || '').trim();
   if (!resendApiKey) {
-    res.status(400).json({ error: 'RESEND_API_KEY is not configured in server Secrets.' });
+    res.status(500).json({ error: 'RESEND_API_KEY is not configured in server Secrets.' });
+    return;
+  }
+  if (!getUnsubscribeSecret()) {
+    res.status(500).json({ error: 'UNSUBSCRIBE_SECRET is not configured in server Secrets.' });
     return;
   }
 
@@ -2149,7 +2153,11 @@ app.post('/api/admin/newsletter/campaigns/prepare', (req, res) => {
 app.post('/api/admin/newsletter/campaigns/send-batch', async (req, res) => {
   const resendApiKey = (process.env.RESEND_API_KEY || '').trim();
   if (!resendApiKey) {
-    res.status(400).json({ error: 'RESEND_API_KEY is not configured in server Secrets.' });
+    res.status(500).json({ error: 'RESEND_API_KEY is not configured in server Secrets.' });
+    return;
+  }
+  if (!getUnsubscribeSecret()) {
+    res.status(500).json({ error: 'UNSUBSCRIBE_SECRET is not configured in server Secrets.' });
     return;
   }
 
@@ -2261,7 +2269,7 @@ app.post('/api/admin/newsletter/campaigns/complete', (req, res) => {
 app.post('/api/admin/newsletter/send', async (req, res) => {
   const resendApiKey = (process.env.RESEND_API_KEY || '').trim();
   if (!resendApiKey) {
-    res.status(400).json({
+    res.status(500).json({
       error:
         'RESEND_API_KEY is not configured in server Secrets. Add your Resend API key in environment secrets to send campaigns.',
     });
@@ -2269,6 +2277,13 @@ app.post('/api/admin/newsletter/send', async (req, res) => {
   }
 
   const parsed = parseCampaignPayload((req.body ?? {}) as Record<string, unknown>);
+  if (parsed.mode !== 'test' && !getUnsubscribeSecret()) {
+    res.status(500).json({
+      error:
+        'UNSUBSCRIBE_SECRET is not configured in server Secrets. Live broadcasts require UNSUBSCRIBE_SECRET to sign one-click unsubscribe links.',
+    });
+    return;
+  }
   const domainCheck = validateSendingSubdomainEmail(parsed.fromEmail);
   if (!domainCheck.ok || !domainCheck.email) {
     res.status(400).json({ error: domainCheck.error });
@@ -2423,6 +2438,17 @@ async function processDripWave(dripId: string, allowPaused = false) {
       errors: ['RESEND_API_KEY is not configured in server Secrets.'],
     };
   }
+  if (!getUnsubscribeSecret()) {
+    return {
+      ok: false,
+      busy: false,
+      drip: getDripCampaignById(dripId),
+      sentCount: 0,
+      failedCount: 0,
+      skippedCount: 0,
+      errors: ['UNSUBSCRIBE_SECRET is not configured in server Secrets.'],
+    };
+  }
 
   activeDripIds.add(dripId);
   try {
@@ -2492,6 +2518,18 @@ async function processDripWave(dripId: string, allowPaused = false) {
     let waveErrors: string[] = [];
 
     if (toSend.length > 0) {
+      const dripFromCheck = validateSendingSubdomainEmail(drip.fromEmail);
+      if (!dripFromCheck.ok || !dripFromCheck.email) {
+        return {
+          ok: false,
+          busy: false,
+          drip,
+          sentCount: 0,
+          failedCount: 0,
+          skippedCount: 0,
+          errors: [dripFromCheck.error || 'Drip campaign From email must use the mail. subdomain.'],
+        };
+      }
       const dispatchRes = await dispatchResendBatch({
         resendApiKey,
         campaignId: drip.campaignId || drip.id,
@@ -2502,7 +2540,7 @@ async function processDripWave(dripId: string, allowPaused = false) {
           waveTag: r.waveKey,
         })),
         fromName: drip.fromName,
-        fromEmail: drip.fromEmail,
+        fromEmail: dripFromCheck.email,
         replyTo: drip.replyTo || REQUIRED_REPLY_TO_EMAIL,
         subject: drip.subject,
         previewText: drip.previewText,
@@ -2618,7 +2656,11 @@ app.post('/api/admin/newsletter/drip/tick', async (_req, res) => {
 app.post('/api/admin/newsletter/drip', (req, res) => {
   const resendApiKey = (process.env.RESEND_API_KEY || '').trim();
   if (!resendApiKey) {
-    res.status(400).json({ error: 'RESEND_API_KEY is not configured in server Secrets.' });
+    res.status(500).json({ error: 'RESEND_API_KEY is not configured in server Secrets.' });
+    return;
+  }
+  if (!getUnsubscribeSecret()) {
+    res.status(500).json({ error: 'UNSUBSCRIBE_SECRET is not configured in server Secrets.' });
     return;
   }
 
@@ -2827,6 +2869,23 @@ async function handleUnsubscribeHttp(req: Request, res: Response): Promise<void>
   }
 
   const secret = getUnsubscribeSecret();
+  if (!secret) {
+    if (isOneClickClientPost) {
+      res.status(503).json({ error: 'UNSUBSCRIBE_SECRET is not configured in server environment variables.' });
+      return;
+    }
+    res
+      .status(503)
+      .type('html')
+      .send(
+        renderUnsubscribeHtmlPage({
+          mode: 'invalid',
+          message: 'Unsubscribe verification is temporarily unavailable (UNSUBSCRIBE_SECRET not configured).',
+          replyToEmail: REQUIRED_REPLY_TO_EMAIL,
+        })
+      );
+    return;
+  }
   const verified = await verifyUnsubscribeToken(token, secret);
 
   let subscriber =
@@ -2987,6 +3046,12 @@ app.post('/api/newsletter/unsubscribe', (req, res) => {
 // Resend Webhook Verification & Event Handler (Svix HMAC-SHA256)
 async function handleResendWebhookHttp(req: Request, res: Response): Promise<void> {
   const webhookSecret = (process.env.RESEND_WEBHOOK_SECRET || '').trim();
+  if (!webhookSecret) {
+    res
+      .status(503)
+      .json({ error: 'RESEND_WEBHOOK_SECRET is not configured in server environment variables.' });
+    return;
+  }
   const rawBody = (req as Request & { rawBody?: string }).rawBody ?? JSON.stringify(req.body ?? {});
 
   const check = await verifyResendWebhookSignature(
@@ -3028,6 +3093,7 @@ async function handleResendWebhookHttp(req: Request, res: Response): Promise<voi
     resendMessageId: String(event.data?.email_id ?? ''),
     bounceType: String(event.data?.bounce?.type ?? ''),
     occurredAt: event.data?.created_at || event.created_at,
+    rawPayload: rawBody,
   });
 
   broadcastEvent('newsletter_updated', {

@@ -818,8 +818,19 @@ export function validateSendingSubdomainEmail(fromEmail: string): {
 export function buildResendEmailPayload(input: ResendCampaignMessageInput): ResendEmailRequestPayload {
   const safeFromName =
     input.fromName.replace(/[\r\n"<>]/g, '').trim() || REQUIRED_FROM_NAME;
-  const safeFromEmail = input.fromEmail.trim() || REQUIRED_FROM_EMAIL;
+  const safeFromEmail = input.fromEmail.trim().toLowerCase() || REQUIRED_FROM_EMAIL;
+  const subdomainCheck = validateSendingSubdomainEmail(safeFromEmail);
+  if (!subdomainCheck.ok || !subdomainCheck.email) {
+    throw new Error(
+      subdomainCheck.error ||
+        `Invalid From address "${safeFromEmail}". Emails must be sent from the mail. subdomain.`
+    );
+  }
   const safeReplyTo = (input.replyTo ?? REQUIRED_REPLY_TO_EMAIL).trim() || REQUIRED_REPLY_TO_EMAIL;
+  const safeUnsubscribeUrl = input.unsubscribeUrl.trim();
+  if (!safeUnsubscribeUrl) {
+    throw new Error('Unsubscribe URL is required for List-Unsubscribe compliance headers.');
+  }
   const safeAddress =
     input.physicalAddress.trim() ||
     'Department of Workforce Services, Claimant Communications Office, P.O. Box 1400';

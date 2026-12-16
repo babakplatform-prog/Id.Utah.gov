@@ -26,6 +26,7 @@ import {
   REQUIRED_FROM_EMAIL,
   REQUIRED_FROM_NAME,
   REQUIRED_REPLY_TO_EMAIL,
+  validateSendingSubdomainEmail,
   type WavePartitionStrategy,
 } from '../src/utils/portalLogic';
 import {
@@ -77,16 +78,16 @@ export interface PagesEnv {
   ADMIN_SESSION_SECRET?: string;
 }
 
-let isolateEphemeralUnsubSecret = '';
 export function getUnsubscribeSecretD1(env: PagesEnv): string {
-  const configured = (env.UNSUBSCRIBE_SECRET || '').trim();
-  if (configured) return configured;
-  if (!isolateEphemeralUnsubSecret) {
-    const bytes = new Uint8Array(32);
-    crypto.getRandomValues(bytes);
-    isolateEphemeralUnsubSecret = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return (env.UNSUBSCRIBE_SECRET || '').trim();
+}
+
+export function requireUnsubscribeSecretD1(env: PagesEnv): string {
+  const configured = getUnsubscribeSecretD1(env);
+  if (!configured) {
+    throw new Error('UNSUBSCRIBE_SECRET is not configured in Cloudflare Pages environment variables.');
   }
-  return isolateEphemeralUnsubSecret;
+  return configured;
 }
 
 export function generateIdD1(prefix: string): string {
@@ -139,22 +140,59 @@ async function ensureColumnD1(
 export async function ensureComplianceTablesD1(db: D1Database): Promise<void> {
   await db.batch([
     db.prepare(`
-      CREATE TABLE IF NOT EXISTS newsletter_subscribers (
+      CREATE TABLE IF NOT EXISTS subscribers (
         id TEXT PRIMARY KEY,
         email TEXT NOT NULL UNIQUE,
         name TEXT NOT NULL DEFAULT '',
-        status TEXT NOT NULL DEFAULT 'subscribed',
-        consent_source TEXT NOT NULL DEFAULT 'Admin Opt-In Import',
+        status TEXT NOT NULL DEFAULT 'pending'
+          CHECK (status IN ('pending', 'subscribed', 'unsubscribed', 'bounced', 'complained')),
         source TEXT NOT NULL DEFAULT 'Admin Opt-In Import',
         tags TEXT NOT NULL DEFAULT '[]',
+        verification_token TEXT NOT NULL DEFAULT '',
+        verified_at TEXT NOT NULL DEFAULT '',
         subscribed_at TEXT NOT NULL DEFAULT '',
         unsubscribed_at TEXT NOT NULL DEFAULT '',
         unsubscribe_reason TEXT NOT NULL DEFAULT '',
         last_sent_at TEXT NOT NULL DEFAULT '',
         send_count INTEGER NOT NULL DEFAULT 0,
+        bounce_count INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )
+    `),
+    db.prepare(`
+      CREATE TABLE IF NOT EXISTS newsletter_subscribers (
+        id TEXT PRIMARY KEY,
+        email TEXT NOT NULL UNIQUE,
+        name TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'subscribed'
+          CHECK (status IN ('pending', 'subscribed', 'unsubscribed', 'bounced', 'complained')),
+        consent_source TEXT NOT NULL DEFAULT 'Admin Opt-In Import',
+        source TEXT NOT NULL DEFAULT 'Admin Opt-In Import',
+        tags TEXT NOT NULL DEFAULT '[]',
+        verification_token TEXT NOT NULL DEFAULT '',
+        verified_at TEXT NOT NULL DEFAULT '',
+        subscribed_at TEXT NOT NULL DEFAULT '',
+        unsubscribed_at TEXT NOT NULL DEFAULT '',
+        unsubscribe_reason TEXT NOT NULL DEFAULT '',
+        last_sent_at TEXT NOT NULL DEFAULT '',
+        send_count INTEGER NOT NULL DEFAULT 0,
+        bounce_count INTEGER NOT NULL DEFAULT 0,
         unsubscribe_token TEXT NOT NULL UNIQUE,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
+      )
+    `),
+    db.prepare(`
+      CREATE TABLE IF NOT EXISTS email_events (
+        id TEXT PRIMARY KEY,
+        event_type TEXT NOT NULL,
+        resend_message_id TEXT NOT NULL DEFAULT '',
+        recipient_email TEXT NOT NULL DEFAULT '',
+        bounce_type TEXT NOT NULL DEFAULT '',
+        payload_json TEXT NOT NULL DEFAULT '{}',
+        occurred_at TEXT NOT NULL,
+        created_at TEXT NOT NULL
       )
     `),
     db.prepare(`
@@ -265,11 +303,14 @@ export async function ensureComplianceTablesD1(db: D1Database): Promise<void> {
 
   await ensureColumnD1(db, 'newsletter_subscribers', 'source', "TEXT NOT NULL DEFAULT 'Admin Opt-In Import'");
   await ensureColumnD1(db, 'newsletter_subscribers', 'tags', "TEXT NOT NULL DEFAULT '[]'");
+  await ensureColumnD1(db, 'newsletter_subscribers', 'verification_token', "TEXT NOT NULL DEFAULT ''");
+  await ensureColumnD1(db, 'newsletter_subscribers', 'verified_at', "TEXT NOT NULL DEFAULT ''");
   await ensureColumnD1(db, 'newsletter_subscribers', 'subscribed_at', "TEXT NOT NULL DEFAULT ''");
   await ensureColumnD1(db, 'newsletter_subscribers', 'unsubscribed_at', "TEXT NOT NULL DEFAULT ''");
   await ensureColumnD1(db, 'newsletter_subscribers', 'unsubscribe_reason', "TEXT NOT NULL DEFAULT ''");
   await ensureColumnD1(db, 'newsletter_subscribers', 'last_sent_at', "TEXT NOT NULL DEFAULT ''");
   await ensureColumnD1(db, 'newsletter_subscribers', 'send_count', 'INTEGER NOT NULL DEFAULT 0');
+  await ensureColumnD1(db, 'newsletter_subscribers', 'bounce_count', 'INTEGER NOT NULL DEFAULT 0');
   await ensureColumnD1(db, 'newsletter_campaigns', 'audience_tag', "TEXT NOT NULL DEFAULT ''");
   await ensureColumnD1(db, 'newsletter_send_logs', 'wave_tag', "TEXT NOT NULL DEFAULT ''");
   await ensureColumnD1(db, 'drip_queue_items', 'wave_key', "TEXT NOT NULL DEFAULT ''");
@@ -861,7 +902,25 @@ export async function handleUnsubscribeRequestD1(
     );
   }
 
-  const verified = await verifyUnsubscribeToken(token, getUnsubscribeSecretD1(env));
+  const unsubSecret = getUnsubscribeSecretD1(env);
+  if (!unsubSecret) {
+    if (isOneClickClientPost) {
+      return jsonResponseD1(
+        { error: 'UNSUBSCRIBE_SECRET is not configured in Cloudflare Pages environment variables.' },
+        503
+      );
+    }
+    return htmlResponseD1(
+      renderUnsubscribeHtmlPage({
+        mode: 'invalid',
+        message: 'Unsubscribe verification is temporarily unavailable (UNSUBSCRIBE_SECRET not configured).',
+        replyToEmail: REQUIRED_REPLY_TO_EMAIL,
+      }),
+      503
+    );
+  }
+
+  const verified = await verifyUnsubscribeToken(token, unsubSecret);
   let subscriberRow =
     verified.valid && verified.subscriberId && verified.email
       ? (await db
@@ -987,6 +1046,13 @@ export async function handleResendWebhookRequestD1(
 
   const rawBody = await request.text();
   const webhookSecret = (env.RESEND_WEBHOOK_SECRET || '').trim();
+  if (!webhookSecret) {
+    return jsonResponseD1(
+      { error: 'RESEND_WEBHOOK_SECRET is not configured in Cloudflare Pages environment variables.' },
+      503
+    );
+  }
+
   const check = await verifyResendWebhookSignature(
     {
       svixId: request.headers.get('svix-id') || '',
@@ -1028,12 +1094,29 @@ export async function handleResendWebhookRequestD1(
     .filter((e) => e.includes('@'));
 
   const now = event.data?.created_at || event.created_at || new Date().toISOString();
+  const receivedAt = new Date().toISOString();
   const messageId = String(event.data?.email_id ?? '');
   const bounceType = String(event.data?.bounce?.type ?? '');
 
   let updatedCount = 0;
-  let action = 'logged';
-  const statements: D1PreparedStatement[] = [];
+  let action = 'ignored_unknown_event';
+  const statements: D1PreparedStatement[] = [
+    db
+      .prepare(
+        `INSERT INTO email_events (id, event_type, resend_message_id, recipient_email, bounce_type, payload_json, occurred_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .bind(
+        generateIdD1('evt'),
+        eventType || 'unknown',
+        messageId,
+        cleanEmails.join(',').slice(0, 320),
+        bounceType.slice(0, 64),
+        rawBody.slice(0, 8000),
+        now,
+        receivedAt
+      ),
+  ];
 
   if (eventType === 'email.complained') {
     action = 'suppressed_complained';
@@ -1041,6 +1124,9 @@ export async function handleResendWebhookRequestD1(
       statements.push(
         db
           .prepare("UPDATE newsletter_subscribers SET status = 'complained', updated_at = ? WHERE email = ?")
+          .bind(now, email),
+        db
+          .prepare("UPDATE subscribers SET status = 'complained', updated_at = ? WHERE email = ?")
           .bind(now, email)
       );
       updatedCount += 1;
@@ -1054,16 +1140,36 @@ export async function handleResendWebhookRequestD1(
     }
   } else if (eventType === 'email.bounced') {
     const isTransient = /transient|soft/i.test(bounceType);
-    action = isTransient ? 'logged_transient_bounce' : 'suppressed_bounced';
-    if (!isTransient) {
-      for (const email of cleanEmails) {
+    action = isTransient ? 'incremented_transient_bounce' : 'suppressed_bounced';
+    for (const email of cleanEmails) {
+      if (isTransient) {
         statements.push(
           db
-            .prepare("UPDATE newsletter_subscribers SET status = 'bounced', updated_at = ? WHERE email = ?")
+            .prepare(
+              'UPDATE newsletter_subscribers SET bounce_count = bounce_count + 1, updated_at = ? WHERE email = ?'
+            )
+            .bind(now, email),
+          db
+            .prepare(
+              'UPDATE subscribers SET bounce_count = bounce_count + 1, updated_at = ? WHERE email = ?'
+            )
             .bind(now, email)
         );
-        updatedCount += 1;
+      } else {
+        statements.push(
+          db
+            .prepare(
+              "UPDATE newsletter_subscribers SET status = 'bounced', bounce_count = bounce_count + 1, updated_at = ? WHERE email = ?"
+            )
+            .bind(now, email),
+          db
+            .prepare(
+              "UPDATE subscribers SET status = 'bounced', bounce_count = bounce_count + 1, updated_at = ? WHERE email = ?"
+            )
+            .bind(now, email)
+        );
       }
+      updatedCount += 1;
     }
     if (messageId) {
       statements.push(
@@ -1074,11 +1180,29 @@ export async function handleResendWebhookRequestD1(
     }
   } else if (eventType === 'email.delivered') {
     action = 'recorded_delivered';
+    let alreadyCountedOnSend = false;
+    if (messageId) {
+      const existingLog = await db
+        .prepare("SELECT status FROM newsletter_send_logs WHERE resend_message_id = ? LIMIT 1")
+        .bind(messageId)
+        .first<{ status?: string }>();
+      alreadyCountedOnSend = Boolean(
+        existingLog && (existingLog.status === 'sent' || existingLog.status === 'delivered')
+      );
+    }
+    const sendCountIncrement = alreadyCountedOnSend ? 0 : 1;
     for (const email of cleanEmails) {
       statements.push(
         db
-          .prepare('UPDATE newsletter_subscribers SET last_sent_at = ?, updated_at = ? WHERE email = ?')
-          .bind(now, now, email)
+          .prepare(
+            'UPDATE newsletter_subscribers SET last_sent_at = ?, send_count = send_count + ?, updated_at = ? WHERE email = ?'
+          )
+          .bind(now, sendCountIncrement, now, email),
+        db
+          .prepare(
+            'UPDATE subscribers SET last_sent_at = ?, send_count = send_count + ?, updated_at = ? WHERE email = ?'
+          )
+          .bind(now, sendCountIncrement, now, email)
       );
       updatedCount += 1;
     }
@@ -1260,6 +1384,7 @@ export async function runDripWaveD1(
   errors: string[];
 }> {
   const resendApiKey = (env.RESEND_API_KEY || '').trim();
+  const unsubSecret = getUnsubscribeSecretD1(env);
   const existingRow = await db.prepare('SELECT * FROM drip_campaigns WHERE id = ?').bind(dripId).first();
   if (!existingRow) {
     return { ok: false, drip: null, sentCount: 0, failedCount: 0, skippedCount: 0, errors: ['Drip campaign not found.'] };
@@ -1273,6 +1398,27 @@ export async function runDripWaveD1(
       failedCount: 0,
       skippedCount: 0,
       errors: ['RESEND_API_KEY is not configured in Cloudflare Pages variables.'],
+    };
+  }
+  if (!unsubSecret) {
+    return {
+      ok: false,
+      drip,
+      sentCount: 0,
+      failedCount: 0,
+      skippedCount: 0,
+      errors: ['UNSUBSCRIBE_SECRET is not configured in Cloudflare Pages variables.'],
+    };
+  }
+  const dripFromCheck = validateSendingSubdomainEmail(drip.fromEmail);
+  if (!dripFromCheck.ok || !dripFromCheck.email) {
+    return {
+      ok: false,
+      drip,
+      sentCount: 0,
+      failedCount: 0,
+      skippedCount: 0,
+      errors: [dripFromCheck.error || 'Drip campaign From email must use the mail. subdomain.'],
     };
   }
   if (drip.status === 'completed' || drip.status === 'cancelled') {
@@ -1371,11 +1517,11 @@ export async function runDripWaveD1(
   if (toSend.length > 0) {
     const dispatchRes = await dispatchResendBatchD1({
       resendApiKey,
-      unsubSecret: getUnsubscribeSecretD1(env),
+      unsubSecret,
       campaignId: drip.campaignId || drip.id,
       recipients: toSend.map((r) => ({ id: r.id, email: r.email, name: r.name, waveTag: r.waveTag })),
       fromName: drip.fromName,
-      fromEmail: drip.fromEmail,
+      fromEmail: dripFromCheck.email,
       replyTo: drip.replyTo || REQUIRED_REPLY_TO_EMAIL,
       subject: drip.subject,
       previewText: drip.previewText,

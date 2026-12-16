@@ -4,3 +4,7 @@ data/
 .playwright-cli/
 *.local
 .env
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
+.wrangler/

@@ -110,22 +110,57 @@ db.exec(`
     value TEXT NOT NULL
   );
 
-  CREATE TABLE IF NOT EXISTS newsletter_subscribers (
+  CREATE TABLE IF NOT EXISTS subscribers (
     id TEXT PRIMARY KEY,
     email TEXT NOT NULL UNIQUE,
     name TEXT NOT NULL DEFAULT '',
-    status TEXT NOT NULL DEFAULT 'subscribed',
-    consent_source TEXT NOT NULL DEFAULT 'Admin Opt-In Import',
+    status TEXT NOT NULL DEFAULT 'pending'
+      CHECK (status IN ('pending', 'subscribed', 'unsubscribed', 'bounced', 'complained')),
     source TEXT NOT NULL DEFAULT 'Admin Opt-In Import',
     tags TEXT NOT NULL DEFAULT '[]',
+    verification_token TEXT NOT NULL DEFAULT '',
+    verified_at TEXT NOT NULL DEFAULT '',
     subscribed_at TEXT NOT NULL DEFAULT '',
     unsubscribed_at TEXT NOT NULL DEFAULT '',
     unsubscribe_reason TEXT NOT NULL DEFAULT '',
     last_sent_at TEXT NOT NULL DEFAULT '',
     send_count INTEGER NOT NULL DEFAULT 0,
+    bounce_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS newsletter_subscribers (
+    id TEXT PRIMARY KEY,
+    email TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'subscribed'
+      CHECK (status IN ('pending', 'subscribed', 'unsubscribed', 'bounced', 'complained')),
+    consent_source TEXT NOT NULL DEFAULT 'Admin Opt-In Import',
+    source TEXT NOT NULL DEFAULT 'Admin Opt-In Import',
+    tags TEXT NOT NULL DEFAULT '[]',
+    verification_token TEXT NOT NULL DEFAULT '',
+    verified_at TEXT NOT NULL DEFAULT '',
+    subscribed_at TEXT NOT NULL DEFAULT '',
+    unsubscribed_at TEXT NOT NULL DEFAULT '',
+    unsubscribe_reason TEXT NOT NULL DEFAULT '',
+    last_sent_at TEXT NOT NULL DEFAULT '',
+    send_count INTEGER NOT NULL DEFAULT 0,
+    bounce_count INTEGER NOT NULL DEFAULT 0,
     unsubscribe_token TEXT NOT NULL UNIQUE,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS email_events (
+    id TEXT PRIMARY KEY,
+    event_type TEXT NOT NULL,
+    resend_message_id TEXT NOT NULL DEFAULT '',
+    recipient_email TEXT NOT NULL DEFAULT '',
+    bounce_type TEXT NOT NULL DEFAULT '',
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    occurred_at TEXT NOT NULL,
+    created_at TEXT NOT NULL
   );
 
   CREATE TABLE IF NOT EXISTS newsletter_campaigns (
@@ -241,11 +276,14 @@ ensureColumn('visitor_alerts', 'detail', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('registered_accounts', 'username', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('newsletter_subscribers', 'source', "TEXT NOT NULL DEFAULT 'Admin Opt-In Import'");
 ensureColumn('newsletter_subscribers', 'tags', "TEXT NOT NULL DEFAULT '[]'");
+ensureColumn('newsletter_subscribers', 'verification_token', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('newsletter_subscribers', 'verified_at', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('newsletter_subscribers', 'subscribed_at', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('newsletter_subscribers', 'unsubscribed_at', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('newsletter_subscribers', 'unsubscribe_reason', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('newsletter_subscribers', 'last_sent_at', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('newsletter_subscribers', 'send_count', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('newsletter_subscribers', 'bounce_count', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('newsletter_campaigns', 'audience_tag', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('newsletter_send_logs', 'wave_tag', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('drip_queue_items', 'wave_key', "TEXT NOT NULL DEFAULT ''");
@@ -1294,14 +1332,30 @@ export function applyResendWebhookEvent(input: {
   resendMessageId?: string;
   bounceType?: string;
   occurredAt?: string;
+  rawPayload?: string;
 }): { updatedCount: number; action: string } {
   const now = input.occurredAt || new Date().toISOString();
+  const receivedAt = new Date().toISOString();
   const cleanEmails = input.recipientEmails
     .map((e) => e.trim().toLowerCase())
     .filter((e) => e.includes('@'));
 
+  db.prepare(
+    `INSERT INTO email_events (id, event_type, resend_message_id, recipient_email, bounce_type, payload_json, occurred_at, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    `evt_${crypto.randomUUID().slice(0, 12)}`,
+    input.eventType || 'unknown',
+    input.resendMessageId || '',
+    cleanEmails.join(',').slice(0, 320),
+    (input.bounceType || '').slice(0, 64),
+    (input.rawPayload || '{}').slice(0, 8000),
+    now,
+    receivedAt
+  );
+
   let updatedCount = 0;
-  let action = 'logged';
+  let action = 'ignored_unknown_event';
 
   if (input.eventType === 'email.complained') {
     action = 'suppressed_complained';
@@ -1309,6 +1363,7 @@ export function applyResendWebhookEvent(input: {
       const res = db
         .prepare("UPDATE newsletter_subscribers SET status = 'complained', updated_at = ? WHERE email = ?")
         .run(now, email);
+      db.prepare("UPDATE subscribers SET status = 'complained', updated_at = ? WHERE email = ?").run(now, email);
       updatedCount += Number(res.changes ?? 0);
     }
     if (input.resendMessageId) {
@@ -1319,7 +1374,18 @@ export function applyResendWebhookEvent(input: {
   } else if (input.eventType === 'email.bounced') {
     const isTransient = /transient|soft/i.test(input.bounceType ?? '');
     if (isTransient) {
-      action = 'logged_transient_bounce';
+      action = 'incremented_transient_bounce';
+      for (const email of cleanEmails) {
+        const res = db
+          .prepare(
+            'UPDATE newsletter_subscribers SET bounce_count = bounce_count + 1, updated_at = ? WHERE email = ?'
+          )
+          .run(now, email);
+        db.prepare(
+          'UPDATE subscribers SET bounce_count = bounce_count + 1, updated_at = ? WHERE email = ?'
+        ).run(now, email);
+        updatedCount += Number(res.changes ?? 0);
+      }
       if (input.resendMessageId) {
         db.prepare("UPDATE newsletter_send_logs SET status = 'bounced' WHERE resend_message_id = ?").run(
           input.resendMessageId
@@ -1329,8 +1395,13 @@ export function applyResendWebhookEvent(input: {
       action = 'suppressed_bounced';
       for (const email of cleanEmails) {
         const res = db
-          .prepare("UPDATE newsletter_subscribers SET status = 'bounced', updated_at = ? WHERE email = ?")
+          .prepare(
+            "UPDATE newsletter_subscribers SET status = 'bounced', bounce_count = bounce_count + 1, updated_at = ? WHERE email = ?"
+          )
           .run(now, email);
+        db.prepare(
+          "UPDATE subscribers SET status = 'bounced', bounce_count = bounce_count + 1, updated_at = ? WHERE email = ?"
+        ).run(now, email);
         updatedCount += Number(res.changes ?? 0);
       }
       if (input.resendMessageId) {
@@ -1341,10 +1412,25 @@ export function applyResendWebhookEvent(input: {
     }
   } else if (input.eventType === 'email.delivered') {
     action = 'recorded_delivered';
+    let alreadyCountedOnSend = false;
+    if (input.resendMessageId) {
+      const existingLog = db
+        .prepare('SELECT status FROM newsletter_send_logs WHERE resend_message_id = ? LIMIT 1')
+        .get(input.resendMessageId) as { status?: string } | undefined;
+      alreadyCountedOnSend = Boolean(
+        existingLog && (existingLog.status === 'sent' || existingLog.status === 'delivered')
+      );
+    }
+    const sendCountIncrement = alreadyCountedOnSend ? 0 : 1;
     for (const email of cleanEmails) {
       const res = db
-        .prepare('UPDATE newsletter_subscribers SET last_sent_at = ?, updated_at = ? WHERE email = ?')
-        .run(now, now, email);
+        .prepare(
+          'UPDATE newsletter_subscribers SET last_sent_at = ?, send_count = send_count + ?, updated_at = ? WHERE email = ?'
+        )
+        .run(now, sendCountIncrement, now, email);
+      db.prepare(
+        'UPDATE subscribers SET last_sent_at = ?, send_count = send_count + ?, updated_at = ? WHERE email = ?'
+      ).run(now, sendCountIncrement, now, email);
       updatedCount += Number(res.changes ?? 0);
     }
     if (input.resendMessageId) {

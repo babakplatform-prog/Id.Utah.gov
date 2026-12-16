@@ -634,7 +634,8 @@ async function sendAdminAlertEmailD1(
   const resendApiKey = (env.RESEND_API_KEY || '').trim();
   const configuredFrom = (env.RESEND_DEFAULT_FROM || '').trim();
   const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-  const defaultFrom = emailRegex.test(configuredFrom) ? configuredFrom : REQUIRED_FROM_EMAIL;
+  const fromCheck = validateSendingSubdomainEmail(configuredFrom);
+  const defaultFrom = fromCheck.ok && fromCheck.email ? fromCheck.email : REQUIRED_FROM_EMAIL;
 
   if (!settings.emailAlertsEnabled) {
     return { dispatched: false, note: 'Email alerts are disabled in settings (logged locally only).' };
@@ -682,9 +683,9 @@ async function sendAdminAlertEmailD1(
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        from: `Portal Alerts <${defaultFrom}>`,
+        from: `${REQUIRED_FROM_NAME} <${defaultFrom}>`,
         to: [settings.alertEmail],
-        reply_to: settings.alertEmail,
+        reply_to: REQUIRED_REPLY_TO_EMAIL,
         subject,
         html,
         text: lines.join('\n'),
@@ -2326,8 +2327,10 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
     const campaignType: 'newsletter' | 'promotion' =
       body.campaignType === 'promotion' ? 'promotion' : 'newsletter';
     const fromName = String(body.fromName ?? REQUIRED_FROM_NAME).trim().slice(0, 120) || REQUIRED_FROM_NAME;
-    const fromEmail = String(body.fromEmail ?? REQUIRED_FROM_EMAIL).trim().toLowerCase().slice(0, 160);
-    const replyTo = String(body.replyTo ?? REQUIRED_REPLY_TO_EMAIL).trim().toLowerCase().slice(0, 160);
+    const fromEmail =
+      String(body.fromEmail ?? '').trim().toLowerCase().slice(0, 160) || REQUIRED_FROM_EMAIL;
+    const replyTo =
+      String(body.replyTo ?? '').trim().toLowerCase().slice(0, 160) || REQUIRED_REPLY_TO_EMAIL;
     const subject = String(body.subject ?? '').trim().slice(0, 200);
     const previewText = String(body.previewText ?? '').trim().slice(0, 200);
     const bodyText = String(body.bodyText ?? '').trim().slice(0, 20000);
@@ -2359,7 +2362,11 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
   if (method === 'POST' && subPath === 'admin/newsletter/campaigns/prepare') {
     const resendApiKey = (env.RESEND_API_KEY || '').trim();
     if (!resendApiKey) {
-      return jsonResponse({ error: 'RESEND_API_KEY is not configured in Cloudflare Pages variables.' }, 400);
+      return jsonResponse({ error: 'RESEND_API_KEY is not configured in Cloudflare Pages variables.' }, 500);
+    }
+    const unsubSecret = getUnsubscribeSecretD1(env);
+    if (!unsubSecret) {
+      return jsonResponse({ error: 'UNSUBSCRIBE_SECRET is not configured in Cloudflare Pages variables.' }, 500);
     }
     const body = await readJsonBody(request);
     const parsed = parseCampaignBodyD1(body);
@@ -2441,7 +2448,11 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
   if (method === 'POST' && subPath === 'admin/newsletter/campaigns/send-batch') {
     const resendApiKey = (env.RESEND_API_KEY || '').trim();
     if (!resendApiKey) {
-      return jsonResponse({ error: 'RESEND_API_KEY is not configured in Cloudflare Pages variables.' }, 400);
+      return jsonResponse({ error: 'RESEND_API_KEY is not configured in Cloudflare Pages variables.' }, 500);
+    }
+    const unsubSecret = getUnsubscribeSecretD1(env);
+    if (!unsubSecret) {
+      return jsonResponse({ error: 'UNSUBSCRIBE_SECRET is not configured in Cloudflare Pages variables.' }, 500);
     }
     const body = await readJsonBody(request);
     const campaignId = String(body.campaignId ?? '').trim();
@@ -2476,7 +2487,7 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
 
     const result = await dispatchResendBatchD1({
       resendApiKey,
-      unsubSecret: getUnsubscribeSecretD1(env),
+      unsubSecret,
       campaignId,
       recipients: activeBatch.map((s) => ({
         id: s.id,
@@ -2563,12 +2574,22 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
           error:
             'RESEND_API_KEY is not configured in Cloudflare Pages Environment Variables. Add it under Settings -> Environment variables after verifying your domain in Resend.',
         },
-        400
+        500
       );
     }
 
     const body = await readJsonBody(request);
     const parsed = parseCampaignBodyD1(body);
+    const unsubSecret = getUnsubscribeSecretD1(env);
+    if (parsed.mode !== 'test' && !unsubSecret) {
+      return jsonResponse(
+        {
+          error:
+            'UNSUBSCRIBE_SECRET is not configured in Cloudflare Pages Environment Variables. Live broadcasts require UNSUBSCRIBE_SECRET to sign one-click unsubscribe links.',
+        },
+        500
+      );
+    }
     const domainCheck = validateSendingSubdomainEmail(parsed.fromEmail);
     if (!domainCheck.ok || !domainCheck.email) {
       return jsonResponse({ error: domainCheck.error }, 400);
@@ -2627,7 +2648,7 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
     const campaignId = parsed.mode === 'test' ? 'test' : generateIdD1('cmp');
     const result = await dispatchResendBatchD1({
       resendApiKey,
-      unsubSecret: getUnsubscribeSecretD1(env),
+      unsubSecret,
       campaignId,
       recipients,
       fromName: parsed.fromName,
@@ -2713,7 +2734,11 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
   if (method === 'POST' && subPath === 'admin/newsletter/drip') {
     const resendApiKey = (env.RESEND_API_KEY || '').trim();
     if (!resendApiKey) {
-      return jsonResponse({ error: 'RESEND_API_KEY is not configured in Cloudflare Pages variables.' }, 400);
+      return jsonResponse({ error: 'RESEND_API_KEY is not configured in Cloudflare Pages variables.' }, 500);
+    }
+    const unsubSecret = getUnsubscribeSecretD1(env);
+    if (!unsubSecret) {
+      return jsonResponse({ error: 'UNSUBSCRIBE_SECRET is not configured in Cloudflare Pages variables.' }, 500);
     }
 
     const body = await readJsonBody(request);
