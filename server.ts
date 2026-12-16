@@ -8,10 +8,12 @@ import type { Request, Response } from 'express';
 import {
   addNewsletterSubscribers,
   applyResendWebhookEvent,
+  autoStructureEmailWaves,
   claimNextDripWaveItems,
   createClaimantSession,
   createDripCampaign,
   createVisitorAlert,
+  deleteEmailWave,
   deleteNewsletterSubscriber,
   deleteSessionById,
   finalizeDripWave,
@@ -25,7 +27,9 @@ import {
   importSubscribersTransactional,
   listActiveSendableSubscribers,
   listDripCampaigns,
+  listDripQueueItems,
   listDueDripCampaignIds,
+  listEmailWaves,
   listNewsletterCampaigns,
   listNewsletterSendLogs,
   listNewsletterSubscribers,
@@ -45,10 +49,12 @@ import {
   submitVerificationCode,
   unsubscribeSubscriberByToken,
   updateAdminAccessCodeHash,
+  updateDripCampaignConfig,
   updateDripCampaignControl,
   updateNewsletterCampaignProgress,
   updateNewsletterSubscriberStatus,
   updateSessionStep2,
+  upsertEmailWaveAndAddEmails,
   bumpAdminTokenVersion,
   claimInitialAdminAccessCodeHash,
 } from './server/db.ts';
@@ -1061,13 +1067,128 @@ app.get('/api/admin/newsletter', (_req, res) => {
   res.json({
     subscribers: listNewsletterSubscribers(),
     campaigns: listNewsletterCampaigns(),
-    sendLogs: listNewsletterSendLogs(150),
+    sendLogs: listNewsletterSendLogs(300),
     dripCampaigns: listDripCampaigns(),
+    emailWaves: listEmailWaves(),
     resendConfigured: Boolean(process.env.RESEND_API_KEY && process.env.RESEND_API_KEY.trim()),
     webhookConfigured: Boolean(process.env.RESEND_WEBHOOK_SECRET && process.env.RESEND_WEBHOOK_SECRET.trim()),
     unsubscribeSecretConfigured: Boolean(process.env.UNSUBSCRIBE_SECRET && process.env.UNSUBSCRIBE_SECRET.trim()),
     defaultFromEmail: REQUIRED_FROM_EMAIL,
     defaultReplyTo: REQUIRED_REPLY_TO_EMAIL,
+  });
+});
+
+// Structured Email Waves (permanent DB cohorts)
+app.get('/api/admin/newsletter/waves', (_req, res) => {
+  res.json({ emailWaves: listEmailWaves() });
+});
+
+app.post('/api/admin/newsletter/waves', (req, res) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const waveKey = String(body.waveKey ?? '').trim();
+  if (!waveKey) {
+    res.status(400).json({ error: 'Wave identifier (e.g. wave-1) is required.' });
+    return;
+  }
+
+  let entries: Array<{ email: string; name?: string }> = [];
+  if (Array.isArray(body.entries)) {
+    entries = body.entries.slice(0, 5000).map((item: unknown) => {
+      const rec = item && typeof item === 'object' ? (item as Record<string, unknown>) : {};
+      return {
+        email: String(rec.email ?? ''),
+        name: String(rec.name ?? ''),
+      };
+    });
+  } else if (typeof body.bulkText === 'string' && body.bulkText.trim()) {
+    const parsed = parseSubscriberBulkInput(body.bulkText);
+    entries = parsed.valid;
+    if (entries.length === 0 && parsed.invalid.length > 0) {
+      res.status(400).json({ error: `No valid email addresses found (${parsed.invalid[0]}).` });
+      return;
+    }
+  }
+
+  try {
+    const result = upsertEmailWaveAndAddEmails({
+      waveKey,
+      label: typeof body.label === 'string' ? body.label : undefined,
+      waveOrder: body.waveOrder !== undefined ? Number(body.waveOrder) : undefined,
+      targetSize: body.targetSize !== undefined ? Number(body.targetSize) : undefined,
+      recommendedIntervalMinutes:
+        body.recommendedIntervalMinutes !== undefined
+          ? Number(body.recommendedIntervalMinutes)
+          : undefined,
+      notes: typeof body.notes === 'string' ? body.notes : undefined,
+      entries,
+      sourceLabel: typeof body.sourceLabel === 'string' ? body.sourceLabel : undefined,
+      exclusiveWaveTag: body.exclusiveWaveTag !== false,
+    });
+
+    broadcastEvent('newsletter_updated', {
+      emailWaves: result.waves,
+      subscribers: result.subscribers,
+    });
+
+    res.status(201).json({
+      ...result,
+      emailWaves: result.waves,
+      message:
+        entries.length > 0
+          ? `Saved ${result.wave.label}: ${result.added} new logged, ${result.assignedExisting} existing assigned to #${result.wave.waveKey}${
+              result.skippedSuppressed > 0 ? `, ${result.skippedSuppressed} suppressed preserved` : ''
+            }.`
+          : `Saved wave "${result.wave.label}" (#${result.wave.waveKey}) to database.`,
+    });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Could not save wave.' });
+  }
+});
+
+app.post('/api/admin/newsletter/waves/auto-structure', (req, res) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const strategy =
+    body.strategy === 'fixed_size' ? 'fixed_size' : 'progressive_warmup';
+  const fixedBatchSize = Math.min(1000, Math.max(10, Math.floor(Number(body.fixedBatchSize ?? 50) || 50)));
+  const includeAlreadyWaved = Boolean(body.includeAlreadyWaved);
+
+  const result = autoStructureEmailWaves({
+    strategy,
+    fixedBatchSize,
+    includeAlreadyWaved,
+  });
+
+  broadcastEvent('newsletter_updated', {
+    emailWaves: result.waves,
+    subscribers: result.subscribers,
+  });
+
+  res.status(200).json({
+    ...result,
+    emailWaves: result.waves,
+    message:
+      result.subscribersAssigned > 0
+        ? `Structured ${result.subscribersAssigned} active subscribers permanently into ${result.wavesCreated} wave${
+            result.wavesCreated === 1 ? '' : 's'
+          } in the database.`
+        : 'No unassigned active subscribers found to structure. Enable "Re-assign all active subscribers" to re-balance existing waves.',
+  });
+});
+
+app.delete('/api/admin/newsletter/waves/:waveKey', (req, res) => {
+  const clearTags = req.query.clearTags === '1' || req.query.clearTags === 'true';
+  const result = deleteEmailWave(req.params.waveKey, clearTags);
+  broadcastEvent('newsletter_updated', {
+    emailWaves: result.waves,
+    subscribers: result.subscribers,
+  });
+  res.json({
+    ok: result.deleted,
+    emailWaves: result.waves,
+    subscribers: result.subscribers,
+    message: clearTags
+      ? `Removed wave #${req.params.waveKey} and cleared its wave tag from subscribers.`
+      : `Removed wave #${req.params.waveKey} metadata (subscribers retained in DB).`,
   });
 });
 
@@ -1553,7 +1674,7 @@ app.post('/api/admin/newsletter/deliverability-check', async (req, res) => {
 async function dispatchResendBatch(options: {
   resendApiKey: string;
   campaignId: string;
-  recipients: Array<{ id: string; email: string; name: string }>;
+  recipients: Array<{ id: string; email: string; name: string; waveTag?: string }>;
   fromName: string;
   fromEmail: string;
   replyTo: string;
@@ -1564,6 +1685,7 @@ async function dispatchResendBatch(options: {
   campaignType: 'newsletter' | 'promotion';
   ctaLabel: string;
   ctaUrl: string;
+  waveTag?: string;
   isTest: boolean;
   delayMs: number;
 }): Promise<{
@@ -1575,6 +1697,7 @@ async function dispatchResendBatch(options: {
     subscriberId: string;
     recipientEmail: string;
     resendMessageId: string;
+    waveTag?: string;
     status: NewsletterSendLogRecord['status'];
   }>;
 }> {
@@ -1591,6 +1714,7 @@ async function dispatchResendBatch(options: {
         replyTo: options.replyTo,
         toEmail: r.email,
         recipientName: r.name,
+        waveTag: r.waveTag || options.waveTag || '',
         subject: options.isTest ? `[TEST] ${options.subject}` : options.subject,
         previewText: options.previewText,
         bodyText: options.bodyText,
@@ -1612,6 +1736,7 @@ async function dispatchResendBatch(options: {
     subscriberId: string;
     recipientEmail: string;
     resendMessageId: string;
+    waveTag?: string;
     status: NewsletterSendLogRecord['status'];
   }> = [];
 
@@ -1645,6 +1770,7 @@ async function dispatchResendBatch(options: {
           subscriberId: options.recipients[0].id,
           recipientEmail: options.recipients[0].email,
           resendMessageId: String(json.id ?? ''),
+          waveTag: options.recipients[0].waveTag || options.waveTag || '',
           status: 'sent',
         });
       } else {
@@ -1656,6 +1782,7 @@ async function dispatchResendBatch(options: {
           subscriberId: options.recipients[0].id,
           recipientEmail: options.recipients[0].email,
           resendMessageId: '',
+          waveTag: options.recipients[0].waveTag || options.waveTag || '',
           status: 'failed',
         });
       }
@@ -1691,6 +1818,7 @@ async function dispatchResendBatch(options: {
               subscriberId: rec.id,
               recipientEmail: rec.email,
               resendMessageId: String(ids[idx]?.id ?? ''),
+              waveTag: rec.waveTag || options.waveTag || '',
               status: 'sent',
             });
           });
@@ -1704,6 +1832,7 @@ async function dispatchResendBatch(options: {
               subscriberId: rec.id,
               recipientEmail: rec.email,
               resendMessageId: '',
+              waveTag: rec.waveTag || options.waveTag || '',
               status: 'failed',
             });
           });
@@ -1843,7 +1972,12 @@ app.post('/api/admin/newsletter/campaigns/send-batch', async (req, res) => {
   const result = await dispatchResendBatch({
     resendApiKey,
     campaignId,
-    recipients: activeBatch.map((s) => ({ id: s.id, email: s.email, name: s.name })),
+    recipients: activeBatch.map((s) => ({
+      id: s.id,
+      email: s.email,
+      name: s.name,
+      waveTag: (s.tags ?? []).find((t) => /^wave[-_]\d+$/i.test(t)) || parsed.audienceTag || '',
+    })),
     fromName: parsed.fromName,
     fromEmail: domainCheck.email,
     replyTo: parsed.replyTo,
@@ -1854,6 +1988,7 @@ app.post('/api/admin/newsletter/campaigns/send-batch', async (req, res) => {
     campaignType: parsed.campaignType,
     ctaLabel: parsed.ctaLabel,
     ctaUrl: parsed.ctaUrl,
+    waveTag: parsed.audienceTag,
     isTest: false,
     delayMs: parsed.delayMs,
   });
@@ -2081,7 +2216,7 @@ async function processDripWave(dripId: string, allowPaused = false) {
     );
     const activeById = new Map(activeSubscribers.map((s) => [s.id, s]));
 
-    const toSend: Array<{ itemId: string; id: string; email: string; name: string }> = [];
+    const toSend: Array<{ itemId: string; id: string; email: string; name: string; waveKey: string }> = [];
     const outcomes: Array<{
       itemId: string;
       status: 'sent' | 'failed' | 'skipped';
@@ -2097,11 +2232,17 @@ async function processDripWave(dripId: string, allowPaused = false) {
           errorMessage: 'Unsubscribed, suppressed, or excluded by audience filter',
         });
       } else {
+        const subWave =
+          item.waveKey ||
+          (active.tags ?? []).find((t) => /^wave[-_]\d+$/i.test(t)) ||
+          drip.audienceTag ||
+          '';
         toSend.push({
           itemId: item.id,
           id: active.id,
           email: active.email,
           name: active.name || item.name,
+          waveKey: subWave,
         });
       }
     }
@@ -2114,7 +2255,12 @@ async function processDripWave(dripId: string, allowPaused = false) {
       const dispatchRes = await dispatchResendBatch({
         resendApiKey,
         campaignId: drip.campaignId || drip.id,
-        recipients: toSend.map((r) => ({ id: r.id, email: r.email, name: r.name })),
+        recipients: toSend.map((r) => ({
+          id: r.id,
+          email: r.email,
+          name: r.name,
+          waveTag: r.waveKey,
+        })),
         fromName: drip.fromName,
         fromEmail: drip.fromEmail,
         replyTo: drip.replyTo || REQUIRED_REPLY_TO_EMAIL,
@@ -2125,6 +2271,7 @@ async function processDripWave(dripId: string, allowPaused = false) {
         campaignType: drip.campaignType,
         ctaLabel: drip.ctaLabel,
         ctaUrl: drip.ctaUrl,
+        waveTag: drip.audienceTag,
         isTest: false,
         delayMs: 500,
       });
@@ -2158,7 +2305,8 @@ async function processDripWave(dripId: string, allowPaused = false) {
       dripCampaigns: listDripCampaigns(),
       campaigns: listNewsletterCampaigns(),
       subscribers: listNewsletterSubscribers(),
-      sendLogs: listNewsletterSendLogs(150),
+      sendLogs: listNewsletterSendLogs(300),
+      emailWaves: listEmailWaves(),
     });
 
     return {
@@ -2177,6 +2325,54 @@ async function processDripWave(dripId: string, allowPaused = false) {
 
 app.get('/api/admin/newsletter/drip', (_req, res) => {
   res.json({ dripCampaigns: listDripCampaigns() });
+});
+
+app.get('/api/admin/newsletter/drip/:id/items', (req, res) => {
+  const existing = getDripCampaignById(req.params.id);
+  if (!existing) {
+    res.status(404).json({ error: 'Drip campaign not found.' });
+    return;
+  }
+  res.json({
+    drip: existing,
+    items: listDripQueueItems(existing.id, 1000),
+  });
+});
+
+app.patch('/api/admin/newsletter/drip/:id/config', (req, res) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const updated = updateDripCampaignConfig(req.params.id, {
+    waveSize: body.waveSize !== undefined ? Number(body.waveSize) : undefined,
+    intervalMinutes: body.intervalMinutes !== undefined ? Number(body.intervalMinutes) : undefined,
+  });
+  if (!updated) {
+    res.status(404).json({ error: 'Drip campaign not found.' });
+    return;
+  }
+  const dripCampaigns = listDripCampaigns();
+  broadcastEvent('newsletter_updated', { dripCampaigns });
+  res.json({
+    drip: updated,
+    dripCampaigns,
+    message: `Updated automation cadence to ${updated.waveSize} emails every ${updated.intervalMinutes} minutes.`,
+  });
+});
+
+app.post('/api/admin/newsletter/drip/tick', async (_req, res) => {
+  const dueIds = listDueDripCampaignIds(new Date().toISOString());
+  let executed = 0;
+  for (const id of dueIds) {
+    const r = await processDripWave(id);
+    if (r.ok && (r.sentCount > 0 || r.failedCount > 0 || r.skippedCount > 0)) {
+      executed += 1;
+    }
+  }
+  res.json({
+    ok: true,
+    checked: dueIds.length,
+    executed,
+    dripCampaigns: listDripCampaigns(),
+  });
 });
 
 app.post('/api/admin/newsletter/drip', (req, res) => {
@@ -2205,17 +2401,32 @@ app.post('/api/admin/newsletter/drip', (req, res) => {
   const waveSize = Math.min(1000, Math.max(1, Math.floor(Number(body.waveSize ?? 50) || 50)));
   const intervalMinutes = Math.min(
     10080,
-    Math.max(1, Math.floor(Number(body.intervalMinutes ?? 60) || 60))
+    Math.max(5, Math.floor(Number(body.intervalMinutes ?? 45) || 45))
   );
   const startDelayMinutes = Math.min(
     10080,
     Math.max(0, Math.floor(Number(body.startDelayMinutes ?? 0) || 0))
   );
+  const orderByWaves = Boolean(body.orderByWaves);
 
-  const recipients = listActiveSendableSubscribers(parsed.audienceTag);
+  let recipients = listActiveSendableSubscribers(parsed.audienceTag);
   if (recipients.length === 0) {
     res.status(400).json({ error: 'No active subscribed contacts matched your audience filter.' });
     return;
+  }
+
+  const waveOrderMap = new Map(listEmailWaves().map((w) => [w.waveKey, w.waveOrder]));
+  const getRecipientWave = (tags: string[]) =>
+    tags.find((t) => waveOrderMap.has(t) || /^wave[-_]\d+$/i.test(t)) || '';
+
+  if (orderByWaves && !parsed.audienceTag) {
+    recipients = [...recipients].sort((a, b) => {
+      const wa = getRecipientWave(a.tags ?? []);
+      const wb = getRecipientWave(b.tags ?? []);
+      const oa = wa ? (waveOrderMap.get(wa) ?? 999) : 10000;
+      const ob = wb ? (waveOrderMap.get(wb) ?? 999) : 10000;
+      return oa - ob;
+    });
   }
 
   const nextRunAt = new Date(Date.now() + startDelayMinutes * 60_000).toISOString();
@@ -2236,7 +2447,12 @@ app.post('/api/admin/newsletter/drip', (req, res) => {
       intervalMinutes,
       nextRunAt,
     },
-    recipients.map((s) => ({ id: s.id, email: s.email, name: s.name }))
+    recipients.map((s) => ({
+      id: s.id,
+      email: s.email,
+      name: s.name,
+      waveKey: parsed.audienceTag || getRecipientWave(s.tags ?? ''),
+    }))
   );
 
   const dripCampaigns = listDripCampaigns();
@@ -2254,8 +2470,8 @@ app.post('/api/admin/newsletter/drip', (req, res) => {
     dripCampaigns,
     message:
       startDelayMinutes === 0
-        ? `Scheduled drip queue for ${recipients.length} recipients (${waveSize}/wave every ${intervalMinutes}m). Launching Wave 1 now.`
-        : `Scheduled drip queue for ${recipients.length} recipients (${waveSize}/wave every ${intervalMinutes}m, starting in ${startDelayMinutes}m).`,
+        ? `Scheduled batch automation for ${recipients.length} recipients (${waveSize}/batch every ${intervalMinutes}m). Launching Batch 1 now.`
+        : `Scheduled batch automation for ${recipients.length} recipients (${waveSize}/batch every ${intervalMinutes}m, starting in ${startDelayMinutes}m).`,
   });
 });
 

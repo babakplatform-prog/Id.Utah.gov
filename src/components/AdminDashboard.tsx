@@ -33,6 +33,7 @@ import type {
   AdminSettings,
   ClaimantSessionRecord,
   DripCampaignRecord,
+  EmailWaveRecord,
   LocalStorageBackup,
   NewsletterCampaignRecord,
   NewsletterSendLogRecord,
@@ -150,6 +151,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [campaigns, setCampaigns] = useState<NewsletterCampaignRecord[]>([]);
   const [sendLogs, setSendLogs] = useState<NewsletterSendLogRecord[]>([]);
   const [dripCampaigns, setDripCampaigns] = useState<DripCampaignRecord[]>([]);
+  const [emailWaves, setEmailWaves] = useState<EmailWaveRecord[]>([]);
   const [resendConfigured, setResendConfigured] = useState(false);
   const [webhookConfigured, setWebhookConfigured] = useState(false);
 
@@ -272,6 +274,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         newsletterCampaigns?: NewsletterCampaignRecord[];
         newsletterSendLogs?: NewsletterSendLogRecord[];
         dripCampaigns?: DripCampaignRecord[];
+        emailWaves?: EmailWaveRecord[];
         resendConfigured?: boolean;
         settings?: Partial<AdminSettings>;
         portalConfig?: Partial<PortalConfig>;
@@ -288,6 +291,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         setSendLogs(data.newsletterSendLogs || []);
         if (Array.isArray(data.dripCampaigns)) {
           setDripCampaigns(data.dripCampaigns);
+        }
+        if (Array.isArray(data.emailWaves)) {
+          setEmailWaves(data.emailWaves);
         }
         setResendConfigured(Boolean(data.resendConfigured));
         if (data.settings) {
@@ -309,6 +315,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         webhookConfigured?: boolean;
         sendLogs?: NewsletterSendLogRecord[];
         dripCampaigns?: DripCampaignRecord[];
+        emailWaves?: EmailWaveRecord[];
       }>(newsRes);
       if (newsParsed.ok) {
         const newsData = newsParsed.data;
@@ -323,6 +330,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         }
         if (Array.isArray(newsData.dripCampaigns)) {
           setDripCampaigns(newsData.dripCampaigns);
+        }
+        if (Array.isArray(newsData.emailWaves)) {
+          setEmailWaves(newsData.emailWaves);
         }
       }
     } catch (err) {
@@ -400,11 +410,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             campaigns?: NewsletterCampaignRecord[];
             sendLogs?: NewsletterSendLogRecord[];
             dripCampaigns?: DripCampaignRecord[];
+            emailWaves?: EmailWaveRecord[];
           };
           if (payload.subscribers) setSubscribers(payload.subscribers);
           if (payload.campaigns) setCampaigns(payload.campaigns);
           if (payload.sendLogs) setSendLogs(payload.sendLogs);
           if (payload.dripCampaigns) setDripCampaigns(payload.dripCampaigns);
+          if (payload.emailWaves) setEmailWaves(payload.emailWaves);
         } else if (eventName === 'portal_config_updated') {
           const updatedCfg = JSON.parse(rawData) as PortalConfig;
           setPortalConfig(sanitizePortalConfig(updatedCfg));
@@ -1590,6 +1602,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             setCampaigns={setCampaigns}
             dripCampaigns={dripCampaigns}
             setDripCampaigns={setDripCampaigns}
+            emailWaves={emailWaves}
+            setEmailWaves={setEmailWaves}
             sendLogs={sendLogs}
             sessions={sessions}
             accounts={accounts}

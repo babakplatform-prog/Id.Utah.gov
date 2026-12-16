@@ -17,17 +17,23 @@ import {
   RefreshCw,
   Search,
   Send,
+  Settings2,
   ShieldCheck,
   Smartphone,
+  Sparkles,
   Trash2,
   Upload,
   UserPlus,
   XCircle,
 } from 'lucide-react';
+import { EmailPreviewModal } from './EmailPreviewModal';
+import { EmailWavePlanner } from './EmailWavePlanner';
 import type {
   ClaimantSessionRecord,
   DeliverabilityReport,
   DripCampaignRecord,
+  DripQueueItemRecord,
+  EmailWaveRecord,
   NewsletterCampaignRecord,
   NewsletterSendLogRecord,
   NewsletterSubscriberRecord,
@@ -36,11 +42,14 @@ import type {
   SubscriberStatus,
 } from '../types/portal';
 import {
+  BATCH_AUTOMATION_PRESETS,
   buildResendEmailPayload,
+  buildSendLogsCsv,
   buildSubscribersCsv,
   CANONICAL_SITE_URL,
   CLAIM_NOTIFICATION_PRESET,
   computeDripScheduleSummary,
+  EMAIL_TEMPLATE_VARIABLES,
   inspectEmailSpamRisk,
   REQUIRED_FROM_EMAIL,
   REQUIRED_FROM_NAME,
@@ -73,6 +82,8 @@ interface EmailStudioTabProps {
   setCampaigns: React.Dispatch<React.SetStateAction<NewsletterCampaignRecord[]>>;
   dripCampaigns: DripCampaignRecord[];
   setDripCampaigns: React.Dispatch<React.SetStateAction<DripCampaignRecord[]>>;
+  emailWaves: EmailWaveRecord[];
+  setEmailWaves: React.Dispatch<React.SetStateAction<EmailWaveRecord[]>>;
   sendLogs: NewsletterSendLogRecord[];
   sessions: ClaimantSessionRecord[];
   accounts: RegisteredAccountRecord[];
@@ -121,6 +132,8 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
   setCampaigns,
   dripCampaigns,
   setDripCampaigns,
+  emailWaves,
+  setEmailWaves,
   sendLogs,
   sessions,
   accounts,
@@ -251,11 +264,23 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
   );
   const [audienceTag, setAudienceTag] = useState('');
   const [batchDelayMs, setBatchDelayMs] = useState(600);
-  const [deliveryMode, setDeliveryMode] = useState<'instant' | 'drip'>('instant');
+  const [deliveryMode, setDeliveryMode] = useState<'instant' | 'drip'>('drip');
   const [dripWaveSize, setDripWaveSize] = useState(50);
-  const [dripIntervalMinutes, setDripIntervalMinutes] = useState(60);
+  const [dripIntervalMinutes, setDripIntervalMinutes] = useState(45);
   const [dripStartDelayMinutes, setDripStartDelayMinutes] = useState(0);
+  const [dripOrderByWaves, setDripOrderByWaves] = useState(true);
+  const [selectedPresetId, setSelectedPresetId] = useState<string>('balanced');
   const [dripActionBusyId, setDripActionBusyId] = useState<string | null>(null);
+  const [previewModalOpen, setPreviewModalOpen] = useState(false);
+  const [editingDripId, setEditingDripId] = useState<string | null>(null);
+  const [editDripWaveSize, setEditDripWaveSize] = useState(50);
+  const [editDripIntervalMinutes, setEditDripIntervalMinutes] = useState(45);
+  const [isSavingDripConfig, setIsSavingDripConfig] = useState(false);
+  const [inspectedDripId, setInspectedDripId] = useState<string | null>(null);
+  const [inspectedDripItems, setInspectedDripItems] = useState<DripQueueItemRecord[]>([]);
+  const [loadingDripItems, setLoadingDripItems] = useState(false);
+  const [isTickingDrips, setIsTickingDrips] = useState(false);
+  const composerSectionRef = useRef<HTMLElement | null>(null);
   const [testEmailInput, setTestEmailInput] = useState(
     adminAlertEmail && adminAlertEmail.includes('@') && adminAlertEmail !== 'alerts@loveportal.org'
       ? adminAlertEmail
@@ -385,6 +410,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
       campaignType: campType,
       ctaLabel: campCtaLabel,
       ctaUrl: campCtaUrl,
+      waveTag: audienceTag || 'wave-1',
     });
   }, [
     campFromName,
@@ -397,6 +423,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
     campType,
     campCtaLabel,
     campCtaUrl,
+    audienceTag,
   ]);
 
   const liveSpamInspection = useMemo(
@@ -1109,6 +1136,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
           waveSize: dripWaveSize,
           intervalMinutes: dripIntervalMinutes,
           startDelayMinutes: dripStartDelayMinutes,
+          orderByWaves: dripOrderByWaves,
         }),
       });
       const { ok, data } = await readApiJson<{
@@ -1126,12 +1154,12 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
       setLargeSendConfirmText('');
       await onRefreshDashboard();
       reportComposerFeedback(
-        data.message || 'Drip campaign scheduled.',
+        data.message || 'Batch automation scheduled.',
         'success'
       );
     } catch (err) {
       reportComposerFeedback(
-        err instanceof Error ? err.message : 'Network error scheduling drip campaign.',
+        err instanceof Error ? err.message : 'Network error scheduling batch automation.',
         'error'
       );
     } finally {
@@ -1163,6 +1191,9 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
         setDripCampaigns(data.dripCampaigns);
       }
       await onRefreshDashboard();
+      if (inspectedDripId === dripId) {
+        void handleInspectDripItems(dripId, true);
+      }
       reportComposerFeedback(data.message || 'Drip queue updated.', 'info');
     } catch (err) {
       reportComposerFeedback(
@@ -1171,6 +1202,122 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
       );
     } finally {
       setDripActionBusyId(null);
+    }
+  };
+
+  const handleInspectDripItems = async (dripId: string, forceOpen = false) => {
+    if (!forceOpen && inspectedDripId === dripId) {
+      setInspectedDripId(null);
+      setInspectedDripItems([]);
+      return;
+    }
+    setInspectedDripId(dripId);
+    setLoadingDripItems(true);
+    try {
+      const res = await authedFetch(`/api/admin/newsletter/drip/${encodeURIComponent(dripId)}/items`);
+      const { ok, data } = await readApiJson<{ items?: DripQueueItemRecord[]; error?: string }>(res);
+      if (!ok) {
+        showStatusMessage(data.error || 'Could not load queue items.', 'error');
+        setInspectedDripItems([]);
+        return;
+      }
+      setInspectedDripItems(Array.isArray(data.items) ? data.items : []);
+    } catch (err) {
+      showStatusMessage(err instanceof Error ? err.message : 'Network error loading queue items.', 'error');
+    } finally {
+      setLoadingDripItems(false);
+    }
+  };
+
+  const handleSaveDripConfig = async (dripId: string) => {
+    setIsSavingDripConfig(true);
+    try {
+      const res = await authedFetch(`/api/admin/newsletter/drip/${encodeURIComponent(dripId)}/config`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          waveSize: editDripWaveSize,
+          intervalMinutes: editDripIntervalMinutes,
+        }),
+      });
+      const { ok, data } = await readApiJson<{
+        error?: string;
+        message?: string;
+        dripCampaigns?: DripCampaignRecord[];
+      }>(res);
+      if (!ok) {
+        showStatusMessage(data.error || 'Could not update batch cadence.', 'error');
+        return;
+      }
+      if (Array.isArray(data.dripCampaigns)) {
+        setDripCampaigns(data.dripCampaigns);
+      }
+      setEditingDripId(null);
+      showStatusMessage(data.message || 'Automation cadence updated.', 'success');
+    } catch (err) {
+      showStatusMessage(err instanceof Error ? err.message : 'Network error updating cadence.', 'error');
+    } finally {
+      setIsSavingDripConfig(false);
+    }
+  };
+
+  const handleTickDueDrips = async () => {
+    setIsTickingDrips(true);
+    try {
+      const res = await authedFetch('/api/admin/newsletter/drip/tick', { method: 'POST' });
+      const { ok, data } = await readApiJson<{
+        error?: string;
+        message?: string;
+        dripCampaigns?: DripCampaignRecord[];
+      }>(res);
+      if (!ok) {
+        showStatusMessage(data.error || 'Could not check due batches.', 'error');
+        return;
+      }
+      if (Array.isArray(data.dripCampaigns)) {
+        setDripCampaigns(data.dripCampaigns);
+      }
+      await onRefreshDashboard();
+      showStatusMessage(data.message || 'Checked due batch queues.', 'info');
+    } catch (err) {
+      showStatusMessage(err instanceof Error ? err.message : 'Network error ticking scheduler.', 'error');
+    } finally {
+      setIsTickingDrips(false);
+    }
+  };
+
+  const handleApplyAutomationPreset = (presetId: string) => {
+    const preset = BATCH_AUTOMATION_PRESETS.find((p) => p.id === presetId);
+    if (!preset) return;
+    setSelectedPresetId(preset.id);
+    setDeliveryMode('drip');
+    setDripWaveSize(preset.waveSize);
+    setDripIntervalMinutes(preset.intervalMinutes);
+  };
+
+  const handleTargetWaveInComposer = (wave: EmailWaveRecord, automate: boolean) => {
+    setAudienceTag(wave.waveKey);
+    if (automate) {
+      setDeliveryMode('drip');
+      setDripWaveSize(wave.targetSize);
+      setDripIntervalMinutes(wave.recommendedIntervalMinutes);
+      setSelectedPresetId('custom');
+    }
+    showStatusMessage(
+      automate
+        ? `Loaded wave #${wave.waveKey} into Batch Automation (${wave.targetSize}/batch every ${wave.recommendedIntervalMinutes}m).`
+        : `Composer audience targeted to #${wave.waveKey} (${wave.activeCount} active).`,
+      'info'
+    );
+    composerSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
+
+  const handleInsertVariableToken = (tokenStr: string, target: 'subject' | 'body') => {
+    const snippet = tokenStr.startsWith('{{') ? tokenStr : `{{${tokenStr}}}`;
+    if (target === 'subject') {
+      setCampSubject((prev) => (prev.endsWith(' ') || !prev ? `${prev}${snippet}` : `${prev} ${snippet}`));
+    } else {
+      setCampBodyText((prev) => (prev.endsWith(' ') || prev.endsWith('\n') || !prev ? `${prev}${snippet}` : `${prev} ${snippet}`));
     }
   };
 
@@ -1866,7 +2013,10 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
 
         {/* RIGHT COLUMN: COMPLIANT CAMPAIGN COMPOSER, DESKTOP/MOBILE LIVE PREVIEW & PRE-FLIGHT */}
         <div className="lg:col-span-7 space-y-5">
-          <section className="bg-white border border-slate-200 rounded-lg p-4 sm:p-5 space-y-4">
+          <section
+            ref={composerSectionRef}
+            className="bg-white border border-slate-200 rounded-lg p-4 sm:p-5 space-y-4"
+          >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h2 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
@@ -1880,8 +2030,16 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
               <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
+                  onClick={() => setPreviewModalOpen(true)}
+                  className="inline-flex items-center gap-1 text-[11px] font-semibold px-2.5 py-1 rounded bg-[#0F2A44] text-white hover:bg-[#173B5E] cursor-pointer"
+                >
+                  <Eye className="w-3.5 h-3.5 text-[#E8C97A]" />
+                  <span>Preview &amp; Inspect Variables</span>
+                </button>
+                <button
+                  type="button"
                   onClick={handleLoadClaimTemplate}
-                  className="inline-flex items-center gap-1 text-[11px] font-semibold px-2.5 py-0.5 rounded border border-blue-200 bg-blue-50 text-[#0F2A44] hover:bg-blue-100"
+                  className="inline-flex items-center gap-1 text-[11px] font-semibold px-2.5 py-0.5 rounded border border-blue-200 bg-blue-50 text-[#0F2A44] hover:bg-blue-100 cursor-pointer"
                 >
                   <span>Load Benefit Notice Template</span>
                 </button>
@@ -1889,7 +2047,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                   <button
                     type="button"
                     onClick={onCopySenderLink}
-                    className="inline-flex items-center gap-1 text-[11px] font-semibold px-2.5 py-0.5 rounded border border-slate-300 bg-white text-[#0F2A44] hover:bg-slate-50"
+                    className="inline-flex items-center gap-1 text-[11px] font-semibold px-2.5 py-0.5 rounded border border-slate-300 bg-white text-[#0F2A44] hover:bg-slate-50 cursor-pointer"
                   >
                     <Copy className="w-3 h-3" />
                     <span>Share Sender Link</span>
@@ -2023,76 +2181,137 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
               </div>
             </div>
 
-            {/* Delivery Mode: Immediate Broadcast vs Drip Queue Schedule */}
+            {/* Delivery Mode: Immediate Broadcast vs Batch Automation Schedule */}
             <div className="rounded-md border border-slate-200 bg-slate-50 p-3 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="text-[11.5px] font-bold text-slate-900 flex items-center gap-1.5">
                   <Clock className="w-3.5 h-3.5 text-[#0F2A44]" />
-                  <span>Delivery Schedule</span>
+                  <span>Batch Sending Automation &amp; Interval Setup</span>
                 </div>
                 <div className="inline-grid grid-cols-2 gap-1 p-0.5 bg-slate-200/80 rounded text-[11px] font-semibold">
                   <button
                     type="button"
+                    onClick={() => setDeliveryMode('drip')}
+                    className={`px-2.5 py-1 rounded cursor-pointer ${
+                      deliveryMode === 'drip' ? 'bg-white text-[#0F2A44]' : 'text-slate-600'
+                    }`}
+                  >
+                    Automated Batches
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => setDeliveryMode('instant')}
-                    className={`px-2.5 py-1 rounded ${
+                    className={`px-2.5 py-1 rounded cursor-pointer ${
                       deliveryMode === 'instant' ? 'bg-white text-[#0F2A44]' : 'text-slate-600'
                     }`}
                   >
                     Send All Now
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => setDeliveryMode('drip')}
-                    className={`px-2.5 py-1 rounded ${
-                      deliveryMode === 'drip' ? 'bg-white text-[#0F2A44]' : 'text-slate-600'
-                    }`}
-                  >
-                    Drip Queue Schedule
-                  </button>
                 </div>
               </div>
 
               {deliveryMode === 'drip' && (
-                <div className="space-y-2.5 pt-1 border-t border-slate-200">
+                <div className="space-y-3 pt-1 border-t border-slate-200">
+                  {/* Recommended Automation Interval Presets */}
+                  <div className="space-y-1.5">
+                    <div className="text-[10.5px] font-semibold text-slate-600 flex items-center justify-between">
+                      <span>Recommended Deliverability Cadence Presets (click to apply)</span>
+                      <span className="text-emerald-700 font-bold">Best default: 50 emails / 45 min</span>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      {BATCH_AUTOMATION_PRESETS.map((preset) => {
+                        const active =
+                          selectedPresetId === preset.id ||
+                          (dripWaveSize === preset.waveSize &&
+                            dripIntervalMinutes === preset.intervalMinutes);
+                        return (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            onClick={() => handleApplyAutomationPreset(preset.id)}
+                            className={`text-left p-2.5 rounded-lg border transition-colors cursor-pointer ${
+                              active
+                                ? 'bg-white border-[#0F2A44] ring-1 ring-[#0F2A44]/20 shadow-2xs'
+                                : 'bg-white/70 border-slate-200 hover:bg-white'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-1.5">
+                              <span className="text-[11.5px] font-bold text-slate-900">
+                                {preset.label}
+                              </span>
+                              <span
+                                className={`text-[9.5px] font-bold uppercase px-1.5 py-0.5 rounded border ${
+                                  preset.id === 'balanced'
+                                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                    : 'bg-slate-100 text-slate-600 border-slate-200'
+                                }`}
+                              >
+                                {preset.badge}
+                              </span>
+                            </div>
+                            <div className="text-[11px] font-semibold text-[#0066CC] mt-0.5">
+                              {preset.waveSize} emails every{' '}
+                              {preset.intervalMinutes >= 1440
+                                ? `${preset.intervalMinutes / 1440}d`
+                                : preset.intervalMinutes >= 60 && preset.intervalMinutes % 60 === 0
+                                ? `${preset.intervalMinutes / 60}h`
+                                : `${preset.intervalMinutes}m`}
+                            </div>
+                            <div className="text-[10.5px] text-slate-500 mt-0.5 leading-snug">
+                              {preset.rationale}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                     <div>
                       <label htmlFor="drip-wave-size" className="block text-[11px] font-semibold text-slate-700 mb-1">
-                        Emails per Wave
+                        Emails per Batch
                       </label>
                       <select
                         id="drip-wave-size"
                         value={dripWaveSize}
-                        onChange={(e) => setDripWaveSize(Number(e.target.value))}
+                        onChange={(e) => {
+                          setSelectedPresetId('custom');
+                          setDripWaveSize(Number(e.target.value));
+                        }}
                         className="w-full h-8 px-2 text-xs bg-white border border-slate-300 rounded"
                       >
-                        <option value={25}>25 / wave (Warmup)</option>
-                        <option value={50}>50 / wave (Recommended)</option>
-                        <option value={100}>100 / wave</option>
-                        <option value={250}>250 / wave</option>
-                        <option value={500}>500 / wave</option>
+                        <option value={25}>25 / batch (Warm-Up)</option>
+                        <option value={50}>50 / batch (Recommended)</option>
+                        <option value={100}>100 / batch (Established)</option>
+                        <option value={250}>250 / batch</option>
+                        <option value={500}>500 / batch</option>
                       </select>
                     </div>
                     <div>
                       <label htmlFor="drip-interval" className="block text-[11px] font-semibold text-slate-700 mb-1">
-                        Wait Between Waves
+                        Wait Interval Between Batches
                       </label>
                       <select
                         id="drip-interval"
                         value={dripIntervalMinutes}
-                        onChange={(e) => setDripIntervalMinutes(Number(e.target.value))}
+                        onChange={(e) => {
+                          setSelectedPresetId('custom');
+                          setDripIntervalMinutes(Number(e.target.value));
+                        }}
                         className="w-full h-8 px-2 text-xs bg-white border border-slate-300 rounded"
                       >
                         <option value={15}>Every 15 minutes</option>
-                        <option value={30}>Every 30 minutes</option>
-                        <option value={60}>Every 1 hour</option>
+                        <option value={30}>Every 30 minutes (Established)</option>
+                        <option value={45}>Every 45 minutes (Optimal Default)</option>
+                        <option value={60}>Every 60 minutes (Domain Warm-Up)</option>
                         <option value={180}>Every 3 hours</option>
                         <option value={360}>Every 6 hours</option>
-                        <option value={1440}>Every 24 hours (Daily)</option>
+                        <option value={1440}>Every 24 hours (Daily Cohort)</option>
                       </select>
                     </div>
                     <div>
                       <label htmlFor="drip-start-delay" className="block text-[11px] font-semibold text-slate-700 mb-1">
-                        First Wave Starts
+                        First Batch Starts
                       </label>
                       <select
                         id="drip-start-delay"
@@ -2100,17 +2319,34 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                         onChange={(e) => setDripStartDelayMinutes(Number(e.target.value))}
                         className="w-full h-8 px-2 text-xs bg-white border border-slate-300 rounded"
                       >
-                        <option value={0}>Immediately (Wave 1 now)</option>
+                        <option value={0}>Immediately (Batch 1 now)</option>
                         <option value={15}>In 15 minutes</option>
+                        <option value={45}>In 45 minutes</option>
                         <option value={60}>In 1 hour</option>
                       </select>
                     </div>
                   </div>
+
+                  {!audienceTag && emailWaves.length > 0 && (
+                    <label className="flex items-center gap-2 text-[11.5px] text-slate-700 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={dripOrderByWaves}
+                        onChange={(e) => setDripOrderByWaves(e.target.checked)}
+                        className="rounded border-slate-300"
+                      />
+                      <span>
+                        Dispatch structured waves in order (<strong>Wave 1 &rarr; Wave {emailWaves.length}</strong>)
+                      </span>
+                    </label>
+                  )}
+
                   <div className="text-[11px] text-slate-700 bg-white border border-slate-200 rounded px-2.5 py-2 flex flex-wrap items-center justify-between gap-2">
                     <span>
-                      Plan: <strong>{dripScheduleSummary.waveCount}</strong> wave
-                      {dripScheduleSummary.waveCount === 1 ? '' : 's'} of{' '}
-                      <strong>{dripScheduleSummary.effectiveWaveSize}</strong> (~
+                      Automation Plan: <strong>{dripScheduleSummary.waveCount}</strong> batch
+                      {dripScheduleSummary.waveCount === 1 ? '' : 'es'} of{' '}
+                      <strong>{dripScheduleSummary.effectiveWaveSize}</strong> every{' '}
+                      <strong>{dripIntervalMinutes}m</strong> (~
                       {dripScheduleSummary.dailyRateEstimate.toLocaleString()}/day pacing)
                     </span>
                     <span className="text-slate-500">
@@ -2151,11 +2387,30 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
               </div>
             </div>
 
-            {/* Body & CTA */}
-            <div>
-              <label htmlFor="cmp-body" className="block text-[11px] font-semibold text-slate-700 mb-1">
-                Email Body Blocks (blank line creates new paragraph) <span className="text-red-600">*</span>
-              </label>
+            {/* Body & CTA + Merge Variable Chips */}
+            <div className="space-y-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label htmlFor="cmp-body" className="block text-[11px] font-semibold text-slate-700">
+                  Email Body Blocks (blank line creates new paragraph) <span className="text-red-600">*</span>
+                </label>
+                <div className="flex flex-wrap items-center gap-1">
+                  <span className="text-[10px] font-semibold text-slate-500 mr-0.5 inline-flex items-center gap-1">
+                    <Sparkles className="w-3 h-3 text-[#C8A24A]" />
+                    Insert variable:
+                  </span>
+                  {EMAIL_TEMPLATE_VARIABLES.filter((v) => v.key !== 'unsubscribe_url' && v.key !== 'portal_url').map((v) => (
+                    <button
+                      key={v.key}
+                      type="button"
+                      title={`${v.description} (fallback: ${v.fallback})`}
+                      onClick={() => handleInsertVariableToken(v.token, 'body')}
+                      className="px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold bg-slate-100 hover:bg-blue-50 text-slate-700 hover:text-[#0066CC] border border-slate-200 cursor-pointer"
+                    >
+                      {v.token}
+                    </button>
+                  ))}
+                </div>
+              </div>
               <textarea
                 id="cmp-body"
                 rows={5}
@@ -2295,41 +2550,51 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                 </button>
               </div>
 
-              {deliveryMode === 'drip' ? (
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  disabled={
-                    isSending ||
-                    targetAudienceCount === 0 ||
-                    !subdomainCheck.ok ||
-                    (targetAudienceCount > 500 &&
-                      largeSendConfirmText.trim().toUpperCase() !== `SEND ${targetAudienceCount}`)
-                  }
-                  onClick={handleScheduleDrip}
-                  className="h-9 px-4 text-xs font-semibold rounded bg-[#0F2A44] text-white hover:bg-[#163b5f] disabled:opacity-50 whitespace-nowrap"
+                  onClick={() => setPreviewModalOpen(true)}
+                  className="h-9 px-3.5 text-xs font-semibold rounded border border-[#0F2A44] bg-white text-[#0F2A44] hover:bg-slate-50 inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
                 >
-                  {isSending && sendingMode === 'drip'
-                    ? 'Queuing Drip...'
-                    : `Schedule Drip Queue (${targetAudienceCount} Active)`}
+                  <Eye className="w-3.5 h-3.5" />
+                  <span>Preview Modal</span>
                 </button>
-              ) : (
-                <button
-                  type="button"
-                  disabled={
-                    isSending ||
-                    targetAudienceCount === 0 ||
-                    !subdomainCheck.ok ||
-                    (targetAudienceCount > 500 &&
-                      largeSendConfirmText.trim().toUpperCase() !== `SEND ${targetAudienceCount}`)
-                  }
-                  onClick={handleBulkBroadcast}
-                  className="h-9 px-4 text-xs font-semibold rounded bg-[#0F2A44] text-white hover:bg-[#163b5f] disabled:opacity-50 whitespace-nowrap"
-                >
-                  {isSending && sendingMode === 'broadcast'
-                    ? 'Sending Batches...'
-                    : `Send Campaign (${targetAudienceCount} Active)`}
-                </button>
-              )}
+                {deliveryMode === 'drip' ? (
+                  <button
+                    type="button"
+                    disabled={
+                      isSending ||
+                      targetAudienceCount === 0 ||
+                      !subdomainCheck.ok ||
+                      (targetAudienceCount > 500 &&
+                        largeSendConfirmText.trim().toUpperCase() !== `SEND ${targetAudienceCount}`)
+                    }
+                    onClick={handleScheduleDrip}
+                    className="h-9 px-4 text-xs font-semibold rounded bg-[#0F2A44] text-white hover:bg-[#163b5f] disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                  >
+                    {isSending && sendingMode === 'drip'
+                      ? 'Scheduling Batches...'
+                      : `Start Batch Automation (${targetAudienceCount} Active)`}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={
+                      isSending ||
+                      targetAudienceCount === 0 ||
+                      !subdomainCheck.ok ||
+                      (targetAudienceCount > 500 &&
+                        largeSendConfirmText.trim().toUpperCase() !== `SEND ${targetAudienceCount}`)
+                    }
+                    onClick={handleBulkBroadcast}
+                    className="h-9 px-4 text-xs font-semibold rounded bg-[#0F2A44] text-white hover:bg-[#163b5f] disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                  >
+                    {isSending && sendingMode === 'broadcast'
+                      ? 'Sending Batches...'
+                      : `Send Campaign (${targetAudienceCount} Active)`}
+                  </button>
+                )}
+              </div>
             </div>
 
             {(!resendConfigured || targetAudienceCount === 0) && (
@@ -2354,6 +2619,13 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
               <div className="flex items-center gap-1.5 text-xs font-bold text-slate-900">
                 <Eye className="w-4 h-4 text-[#0F2A44]" />
                 <span>Responsive Template Live Preview</span>
+                <button
+                  type="button"
+                  onClick={() => setPreviewModalOpen(true)}
+                  className="ml-2 text-[11px] font-semibold text-[#0066CC] hover:underline cursor-pointer"
+                >
+                  Open Full Modal &amp; Variable Inspector &rarr;
+                </button>
               </div>
               <div className="flex items-center gap-1.5 text-[11px] font-semibold">
                 <button
@@ -2633,21 +2905,46 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
         </div>
       </div>
 
-      {/* SCHEDULED DRIP CAMPAIGN QUEUES */}
+      {/* STRUCTURED EMAIL WAVES & PERMANENT DATABASE LOGGER */}
+      <EmailWavePlanner
+        emailWaves={emailWaves}
+        subscribers={subscribers}
+        authedFetch={authedFetch}
+        onWavesUpdated={(nextWaves, nextSubs) => {
+          setEmailWaves(nextWaves);
+          if (Array.isArray(nextSubs)) {
+            setSubscribers(nextSubs);
+          }
+        }}
+        onTargetWaveInComposer={handleTargetWaveInComposer}
+        showStatusMessage={showStatusMessage}
+      />
+
+      {/* SCHEDULED BATCH AUTOMATION / DRIP QUEUES */}
       <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
         <div className="px-4 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-1.5 text-xs font-bold text-slate-900">
             <Clock className="w-4 h-4 text-[#0F2A44]" />
-            <span>Scheduled Drip Queues ({dripCampaigns.length})</span>
+            <span>Automated Batch Queues ({dripCampaigns.length})</span>
           </div>
-          <span className="text-[11px] text-slate-500">
-            Background scheduler checks due waves every 15s (live suppression re-checked before each wave)
-          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-[11px] text-slate-500">
+              Scheduler checks due batches every 15s (live suppression re-checked before each batch)
+            </span>
+            <button
+              type="button"
+              disabled={isTickingDrips}
+              onClick={handleTickDueDrips}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-300 bg-white hover:bg-slate-50 text-[11px] font-semibold text-slate-700 disabled:opacity-50 cursor-pointer"
+            >
+              <RefreshCw className={`w-3 h-3 ${isTickingDrips ? 'animate-spin' : ''}`} />
+              <span>Check Due Batches Now</span>
+            </button>
+          </div>
         </div>
         {dripCampaigns.length === 0 ? (
           <div className="p-5 text-center text-xs text-slate-500">
-            No drip queues scheduled yet. Switch <strong>Delivery Schedule</strong> above to{' '}
-            <strong>Drip Queue Schedule</strong> to pace large subscriber lists automatically.
+            No batch automations scheduled yet. Use <strong>Automated Batches</strong> in the composer above (recommended: <strong>50 emails every 45 minutes</strong>) or click <strong>Automate Wave</strong> on any structured wave above.
           </div>
         ) : (
           <div className="divide-y divide-slate-200">
@@ -2659,8 +2956,10 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
               );
               const isTerminal = drip.status === 'completed' || drip.status === 'cancelled';
               const busy = dripActionBusyId === drip.id;
+              const isEditing = editingDripId === drip.id;
+              const isInspecting = inspectedDripId === drip.id;
               return (
-                <div key={drip.id} className="p-4 space-y-2 text-xs">
+                <div key={drip.id} className="p-4 space-y-2.5 text-xs">
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <div className="space-y-0.5 min-w-0">
                       <div className="flex flex-wrap items-center gap-2">
@@ -2679,7 +2978,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                           {drip.status}
                         </span>
                         {drip.audienceTag && (
-                          <span className="px-1.5 py-0.5 text-[10px] rounded bg-slate-100 text-slate-600">
+                          <span className="px-1.5 py-0.5 text-[10px] font-mono rounded bg-slate-100 text-slate-700 border border-slate-200">
                             #{drip.audienceTag}
                           </span>
                         )}
@@ -2689,57 +2988,130 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                           Cadence: <strong>{drip.waveSize}</strong> emails /{' '}
                           <strong>{drip.intervalMinutes}m</strong>
                         </span>
-                        <span>Waves completed: {drip.wavesCompleted}</span>
+                        <span>Batches completed: {drip.wavesCompleted}</span>
                         {drip.nextRunAt && drip.status === 'scheduled' && (
-                          <span>Next wave: {new Date(drip.nextRunAt).toLocaleString()}</span>
+                          <span>Next batch: {new Date(drip.nextRunAt).toLocaleString()}</span>
                         )}
                       </div>
                     </div>
 
-                    {!isTerminal && (
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <button
-                          type="button"
-                          disabled={busy || drip.queuedCount === 0}
-                          onClick={() => handleDripControlAction(drip.id, 'run-now')}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded border border-blue-200 bg-blue-50 text-[#0F2A44] hover:bg-blue-100 disabled:opacity-50"
-                        >
-                          <Send className="w-3 h-3" />
-                          <span>Run Next Wave</span>
-                        </button>
-                        {drip.status === 'paused' ? (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => handleInspectDripItems(drip.id)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+                      >
+                        <Eye className="w-3 h-3" />
+                        <span>{isInspecting ? 'Hide Emails' : 'Inspect Emails'}</span>
+                      </button>
+                      {!isTerminal && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (isEditing) {
+                                setEditingDripId(null);
+                              } else {
+                                setEditingDripId(drip.id);
+                                setEditDripWaveSize(drip.waveSize);
+                                setEditDripIntervalMinutes(drip.intervalMinutes);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+                          >
+                            <Settings2 className="w-3 h-3" />
+                            <span>Edit Cadence</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy || drip.queuedCount === 0}
+                            onClick={() => handleDripControlAction(drip.id, 'run-now')}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded border border-blue-200 bg-blue-50 text-[#0F2A44] hover:bg-blue-100 disabled:opacity-50 cursor-pointer"
+                          >
+                            <Send className="w-3 h-3" />
+                            <span>Run Next Batch</span>
+                          </button>
+                          {drip.status === 'paused' ? (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => handleDripControlAction(drip.id, 'resume')}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 disabled:opacity-50 cursor-pointer"
+                            >
+                              <Play className="w-3 h-3" />
+                              <span>Resume</span>
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => handleDripControlAction(drip.id, 'pause')}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded border border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100 disabled:opacity-50 cursor-pointer"
+                            >
+                              <Pause className="w-3 h-3" />
+                              <span>Pause</span>
+                            </button>
+                          )}
                           <button
                             type="button"
                             disabled={busy}
-                            onClick={() => handleDripControlAction(drip.id, 'resume')}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 disabled:opacity-50"
+                            onClick={() => handleDripControlAction(drip.id, 'cancel')}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded border border-red-200 bg-red-50 text-red-700 hover:bg-red-100 disabled:opacity-50 cursor-pointer"
                           >
-                            <Play className="w-3 h-3" />
-                            <span>Resume</span>
+                            <XCircle className="w-3 h-3" />
+                            <span>Cancel</span>
                           </button>
-                        ) : (
-                          <button
-                            type="button"
-                            disabled={busy}
-                            onClick={() => handleDripControlAction(drip.id, 'pause')}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded border border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100 disabled:opacity-50"
-                          >
-                            <Pause className="w-3 h-3" />
-                            <span>Pause</span>
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => handleDripControlAction(drip.id, 'cancel')}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded border border-red-200 bg-red-50 text-red-700 hover:bg-red-100 disabled:opacity-50"
-                        >
-                          <XCircle className="w-3 h-3" />
-                          <span>Cancel</span>
-                        </button>
-                      </div>
-                    )}
+                        </>
+                      )}
+                    </div>
                   </div>
+
+                  {/* Inline Cadence Editor */}
+                  {isEditing && !isTerminal && (
+                    <div className="p-2.5 rounded-md bg-slate-50 border border-slate-200 flex flex-wrap items-end gap-2.5">
+                      <div>
+                        <label className="block text-[10.5px] font-semibold text-slate-600 mb-0.5">
+                          Emails / Batch
+                        </label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={1000}
+                          value={editDripWaveSize}
+                          onChange={(e) => setEditDripWaveSize(Number(e.target.value) || 50)}
+                          className="w-24 h-7.5 px-2 text-xs bg-white border border-slate-300 rounded"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10.5px] font-semibold text-slate-600 mb-0.5">
+                          Interval (minutes)
+                        </label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={10080}
+                          value={editDripIntervalMinutes}
+                          onChange={(e) => setEditDripIntervalMinutes(Number(e.target.value) || 45)}
+                          className="w-28 h-7.5 px-2 text-xs bg-white border border-slate-300 rounded"
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        disabled={isSavingDripConfig}
+                        onClick={() => handleSaveDripConfig(drip.id)}
+                        className="h-7.5 px-3 rounded bg-[#0F2A44] text-white text-[11px] font-semibold disabled:opacity-50 cursor-pointer"
+                      >
+                        {isSavingDripConfig ? 'Saving...' : 'Save Cadence'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setEditingDripId(null)}
+                        className="h-7.5 px-2.5 rounded border border-slate-300 bg-white text-slate-600 text-[11px] font-semibold cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  )}
 
                   <div className="space-y-1">
                     <div className="flex flex-wrap justify-between text-[11px] tabular-nums text-slate-600">
@@ -2763,7 +3135,78 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
 
                   {drip.lastError && (
                     <div className="text-[11px] text-red-700 bg-red-50 border border-red-200 rounded px-2.5 py-1">
-                      Last wave notice: {drip.lastError}
+                      Last batch notice: {drip.lastError}
+                    </div>
+                  )}
+
+                  {/* Per-Email Queue Inspector Drawer */}
+                  {isInspecting && (
+                    <div className="border border-slate-200 rounded-md bg-slate-50/70 p-2.5 space-y-2">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="font-bold text-slate-800">
+                          Permanent DB Queue Items ({inspectedDripItems.length})
+                        </span>
+                        {loadingDripItems && <span className="text-slate-500">Loading...</span>}
+                      </div>
+                      {!loadingDripItems && inspectedDripItems.length === 0 ? (
+                        <div className="text-[11px] text-slate-500">No queue items found.</div>
+                      ) : (
+                        <div className="overflow-x-auto max-h-52 overflow-y-auto bg-white border border-slate-200 rounded">
+                          <table className="w-full text-left border-collapse text-[11px]">
+                            <thead>
+                              <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                                <th className="py-1.5 px-2.5">Recipient</th>
+                                <th className="py-1.5 px-2.5">Wave</th>
+                                <th className="py-1.5 px-2.5">Status</th>
+                                <th className="py-1.5 px-2.5">Sent / Updated</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100">
+                              {inspectedDripItems.map((item) => (
+                                <tr key={item.id}>
+                                  <td className="py-1.5 px-2.5 font-mono text-slate-800">
+                                    {item.email}
+                                    {item.name ? (
+                                      <span className="font-sans text-slate-500 ml-1.5">
+                                        ({item.name})
+                                      </span>
+                                    ) : null}
+                                  </td>
+                                  <td className="py-1.5 px-2.5">
+                                    {item.waveKey ? (
+                                      <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 font-mono text-[10px]">
+                                        #{item.waveKey}
+                                      </span>
+                                    ) : (
+                                      <span className="text-slate-400">—</span>
+                                    )}
+                                  </td>
+                                  <td className="py-1.5 px-2.5 capitalize font-semibold">
+                                    <span
+                                      className={
+                                        item.status === 'sent'
+                                          ? 'text-emerald-700'
+                                          : item.status === 'failed'
+                                          ? 'text-red-700'
+                                          : item.status === 'skipped'
+                                          ? 'text-amber-700'
+                                          : 'text-slate-700'
+                                      }
+                                    >
+                                      {item.status}
+                                    </span>
+                                  </td>
+                                  <td className="py-1.5 px-2.5 text-slate-500 whitespace-nowrap">
+                                    {item.sentAt
+                                      ? new Date(item.sentAt).toLocaleString()
+                                      : item.errorMessage || 'Queued'}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
@@ -2798,7 +3241,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                       <td className="py-2 px-3 font-medium text-slate-900">
                         {c.subject}
                         {c.audienceTag ? (
-                          <span className="ml-1.5 text-[10px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">
+                          <span className="ml-1.5 text-[10px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 font-mono">
                             #{c.audienceTag}
                           </span>
                         ) : null}
@@ -2819,13 +3262,30 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
         </section>
 
         <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-          <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between text-xs">
+          <div className="px-4 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
             <span className="font-bold text-slate-900">Recent Delivery &amp; Webhook Logs ({sendLogs.length})</span>
-            <span className="text-[11px] text-slate-500 font-mono">/api/webhooks/resend</span>
+            <div className="flex items-center gap-2">
+              {sendLogs.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    triggerCsvDownload(
+                      `email-delivery-logs-${new Date().toISOString().slice(0, 10)}.csv`,
+                      buildSendLogsCsv(sendLogs)
+                    )
+                  }
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-slate-300 bg-white hover:bg-slate-50 text-[11px] font-semibold text-slate-700 cursor-pointer"
+                >
+                  <Download className="w-3 h-3" />
+                  <span>Export CSV</span>
+                </button>
+              )}
+              <span className="text-[11px] text-slate-500 font-mono">/api/webhooks/resend</span>
+            </div>
           </div>
           {sendLogs.length === 0 ? (
             <div className="p-6 text-center text-xs text-slate-500">
-              No send logs recorded yet. Metadata only (recipient email, status, Resend ID) is logged.
+              No send logs recorded yet. Metadata only (recipient email, wave, status, Resend ID) is logged.
             </div>
           ) : (
             <div className="overflow-x-auto max-h-72 overflow-y-auto">
@@ -2833,6 +3293,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                 <thead>
                   <tr className="bg-slate-50 border-b border-slate-200 text-[11px] text-slate-600">
                     <th className="py-2 px-3">Recipient</th>
+                    <th className="py-2 px-3">Wave</th>
                     <th className="py-2 px-3">Status</th>
                     <th className="py-2 px-3">Message ID</th>
                     <th className="py-2 px-3">Sent At</th>
@@ -2842,6 +3303,15 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                   {sendLogs.map((l) => (
                     <tr key={l.id}>
                       <td className="py-2 px-3 font-mono text-[11px] text-slate-800">{l.recipientEmail}</td>
+                      <td className="py-2 px-3">
+                        {l.waveTag ? (
+                          <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 font-mono text-[10px]">
+                            #{l.waveTag}
+                          </span>
+                        ) : (
+                          <span className="text-slate-400">—</span>
+                        )}
+                      </td>
                       <td className="py-2 px-3 capitalize font-medium">{l.status}</td>
                       <td className="py-2 px-3 font-mono text-[10.5px] text-slate-500 truncate max-w-[120px]">
                         {l.resendMessageId || '—'}
@@ -2857,6 +3327,39 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
           )}
         </section>
       </div>
+
+      {/* PRE-DISPATCH EMAIL PREVIEW & VARIABLE SUBSTITUTION MODAL */}
+      <EmailPreviewModal
+        open={previewModalOpen}
+        onClose={() => setPreviewModalOpen(false)}
+        fromName={campFromName}
+        fromEmail={campFromEmail}
+        replyTo={campReplyTo}
+        subject={campSubject}
+        previewText={campPreviewText}
+        bodyText={campBodyText}
+        physicalAddress={campPhysicalAddress}
+        campaignType={campType}
+        ctaLabel={campCtaLabel}
+        ctaUrl={campCtaUrl}
+        audienceTag={audienceTag}
+        subscribers={subscribers}
+        resendConfigured={resendConfigured}
+        canDispatch={
+          !isSending &&
+          targetAudienceCount > 0 &&
+          subdomainCheck.ok &&
+          (targetAudienceCount <= 500 ||
+            largeSendConfirmText.trim().toUpperCase() === `SEND ${targetAudienceCount}`)
+        }
+        dispatchLabel={
+          deliveryMode === 'drip'
+            ? `Start Batch Automation (${targetAudienceCount} Active)`
+            : `Send Campaign (${targetAudienceCount} Active)`
+        }
+        onSendTest={handleSendTest}
+        onConfirmDispatch={deliveryMode === 'drip' ? handleScheduleDrip : handleBulkBroadcast}
+      />
     </div>
   );
 };

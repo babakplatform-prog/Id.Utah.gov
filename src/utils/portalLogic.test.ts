@@ -1,18 +1,23 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  BATCH_AUTOMATION_PRESETS,
   buildClaimantsCsv,
   buildResendEmailPayload,
+  buildSendLogsCsv,
   buildSubscribersCsv,
   buildVerificationLogsCsv,
   CLAIM_NOTIFICATION_PRESET,
   computeDripScheduleSummary,
+  computeWavePartitionPlan,
   DEFAULT_PORTAL_CONFIG,
   evaluateDeliverabilityRecords,
   extractSubscriberEntriesFromText,
   inferContactMethod,
   inspectEmailSpamRisk,
+  inspectEmailTemplateVariables,
   maskContact,
+  normalizeWaveKey,
   parseSubscriberBulkInput,
   parseTestSeedEmails,
   sanitizePortalConfig,
@@ -710,6 +715,117 @@ test('createBlankBioData preserves real signed-in email/phone without fabricated
   assert.equal(fromUsername.lastName, '');
   assert.equal(fromUsername.email, '');
   assert.equal(fromUsername.phone, '');
+});
+
+test('buildResendEmailPayload substitutes template variables, escapes HTML in substituted values, and avoids duplicate greeting', () => {
+  const payload = buildResendEmailPayload({
+    fromName: 'Department of Workforce Services',
+    fromEmail: 'news@mail.departmentofworkforceservices.com.ng',
+    replyTo: 'hello@departmentofworkforceservices.com.ng',
+    toEmail: 'jordan@example.com',
+    recipientName: 'Jordan <script>alert(1)</script> Rivera',
+    subject: 'Hello {{first_name}} — {{wave}} Update',
+    previewText: 'Sent to {{email}} on {{date}}',
+    bodyText: 'Hi {{first_name}},\n\nWelcome to {{organization}} cohort {{wave}}.',
+    physicalAddress: '140 E 300 S, Salt Lake City, UT 84111',
+    unsubscribeUrl: 'https://departmentofworkforceservices.com.ng/unsubscribe?token=abc',
+    campaignType: 'newsletter',
+    ctaLabel: 'Open Portal for {{first_name}}',
+    ctaUrl: 'https://departmentofworkforceservices.com.ng',
+    waveTag: 'wave-2',
+    currentDateLabel: 'December 16, 2026',
+  });
+
+  assert.equal(payload.subject, 'Hello Jordan — wave-2 Update');
+  assert.ok(!payload.html.includes('<script>'));
+  assert.ok(payload.html.includes('Hi Jordan,'));
+  assert.ok(payload.html.includes('Welcome to Department of Workforce Services cohort wave-2.'));
+  assert.ok(!payload.html.includes('Hello Jordan &lt;script&gt;'));
+  assert.ok(payload.text.includes('Hi Jordan,'));
+  assert.ok(payload.text.includes('Open Portal for Jordan: https://departmentofworkforceservices.com.ng'));
+});
+
+test('inspectEmailTemplateVariables detects resolved values, fallbacks, and unknown tokens', () => {
+  const entries = inspectEmailTemplateVariables(
+    {
+      subject: 'Notice for {{first_name}}',
+      preheader: 'Cohort {{wave}}',
+      body: 'Hello {{name}}, your email is {{email}}. Typo: {{bad_token}}',
+      ctaLabel: 'Continue',
+    },
+    {
+      recipientName: '',
+      toEmail: 'member@example.com',
+      organization: 'Department of Workforce Services',
+      portalUrl: 'https://departmentofworkforceservices.com.ng',
+      unsubscribeUrl: 'https://departmentofworkforceservices.com.ng/unsubscribe?token=x',
+      waveTag: '',
+    }
+  );
+
+  const unknownTokens = entries.filter((e) => !e.known).map((e) => e.key);
+  assert.deepEqual(unknownTokens, ['bad_token']);
+  const firstNameEntry = entries.find((e) => e.key === 'first_name');
+  assert.ok(firstNameEntry);
+  assert.equal(firstNameEntry.usedFallback, true);
+  assert.equal(firstNameEntry.resolvedValue, 'Subscriber');
+  assert.deepEqual(firstNameEntry.locations, ['subject']);
+
+  const emailEntry = entries.find((e) => e.key === 'email');
+  assert.ok(emailEntry);
+  assert.equal(emailEntry.usedFallback, false);
+  assert.equal(emailEntry.resolvedValue, 'member@example.com');
+});
+
+test('computeWavePartitionPlan partitions subscribers with progressive_warmup and fixed_size strategies', () => {
+  const progressive = computeWavePartitionPlan(400, 'progressive_warmup');
+  assert.equal(progressive.length, 4);
+  assert.deepEqual(
+    progressive.map((w) => [w.waveKey, w.assignedCount]),
+    [
+      ['wave-1', 50],
+      ['wave-2', 100],
+      ['wave-3', 200],
+      ['wave-4', 50],
+    ]
+  );
+
+  const fixed = computeWavePartitionPlan(120, 'fixed_size', 50);
+  assert.equal(fixed.length, 3);
+  assert.deepEqual(
+    fixed.map((w) => [w.waveKey, w.assignedCount]),
+    [
+      ['wave-1', 50],
+      ['wave-2', 50],
+      ['wave-3', 20],
+    ]
+  );
+
+  assert.equal(normalizeWaveKey('Wave 03 — Priority!'), 'wave-03-priority');
+  assert.ok(
+    BATCH_AUTOMATION_PRESETS.some(
+      (p) => p.id === 'balanced' && p.waveSize === 50 && p.intervalMinutes === 45
+    )
+  );
+});
+
+test('buildSendLogsCsv exports delivery logs including Wave Tag column', () => {
+  const csv = buildSendLogsCsv([
+    {
+      id: 'slog_1',
+      campaignId: 'cmp_1',
+      subscriberId: 'sub_1',
+      recipientEmail: 'alice@example.com',
+      resendMessageId: 're_123',
+      status: 'delivered',
+      waveTag: 'wave-1',
+      sentAt: '2026-12-16T10:00:00Z',
+    },
+  ]);
+  assert.ok(csv.includes('Wave Tag'));
+  assert.ok(csv.includes('wave-1'));
+  assert.ok(csv.includes('alice@example.com'));
+  assert.equal(csv.split('\r\n').length, 2);
 });
 
 

@@ -8,6 +8,9 @@ import type {
   ClaimantSessionRecord,
   DripCampaignRecord,
   DripCampaignStatus,
+  DripQueueItemRecord,
+  EmailWaveRecord,
+  EmailWaveStatus,
   NewsletterCampaignRecord,
   NewsletterSendLogRecord,
   NewsletterSubscriberRecord,
@@ -21,8 +24,11 @@ import type {
   VisitorAlertRecord,
 } from '../src/types/portal.ts';
 import {
+  computeWavePartitionPlan,
   DEFAULT_PORTAL_CONFIG,
+  normalizeWaveKey,
   sanitizePortalConfig,
+  type WavePartitionStrategy,
 } from '../src/utils/portalLogic.ts';
 import {
   cleanEmailCandidate,
@@ -185,6 +191,7 @@ db.exec(`
     subscriber_id TEXT NOT NULL,
     email TEXT NOT NULL,
     name TEXT NOT NULL DEFAULT '',
+    wave_key TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'queued',
     error_message TEXT NOT NULL DEFAULT '',
     sent_at TEXT NOT NULL DEFAULT '',
@@ -192,6 +199,19 @@ db.exec(`
   );
 
   CREATE INDEX IF NOT EXISTS idx_drip_queue_drip_status ON drip_queue_items (drip_id, status);
+
+  CREATE TABLE IF NOT EXISTS email_waves (
+    id TEXT PRIMARY KEY,
+    wave_key TEXT NOT NULL UNIQUE,
+    label TEXT NOT NULL,
+    wave_order INTEGER NOT NULL DEFAULT 1,
+    target_size INTEGER NOT NULL DEFAULT 50,
+    recommended_interval_minutes INTEGER NOT NULL DEFAULT 45,
+    status TEXT NOT NULL DEFAULT 'ready',
+    notes TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
 `);
 
 function ensureColumn(table: string, column: string, definition: string): void {
@@ -216,6 +236,8 @@ ensureColumn('newsletter_subscribers', 'unsubscribe_reason', "TEXT NOT NULL DEFA
 ensureColumn('newsletter_subscribers', 'last_sent_at', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('newsletter_subscribers', 'send_count', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('newsletter_campaigns', 'audience_tag', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('newsletter_send_logs', 'wave_tag', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('drip_queue_items', 'wave_key', "TEXT NOT NULL DEFAULT ''");
 
 function initDefaultSettings(): void {
   const defaults: Record<string, string> = {
@@ -915,7 +937,7 @@ export function listNewsletterCampaigns(): NewsletterCampaignRecord[] {
   return rows.map(mapCampaignRow);
 }
 
-export function listNewsletterSendLogs(limit = 200): NewsletterSendLogRecord[] {
+export function listNewsletterSendLogs(limit = 300): NewsletterSendLogRecord[] {
   const rows = db
     .prepare('SELECT * FROM newsletter_send_logs ORDER BY sent_at DESC LIMIT ?')
     .all(limit) as Array<Record<string, unknown>>;
@@ -925,6 +947,7 @@ export function listNewsletterSendLogs(limit = 200): NewsletterSendLogRecord[] {
     subscriberId: String(r.subscriber_id ?? ''),
     recipientEmail: String(r.recipient_email),
     resendMessageId: String(r.resend_message_id ?? ''),
+    waveTag: String(r.wave_tag ?? ''),
     status: String(r.status ?? 'sent') as NewsletterSendLogRecord['status'],
     sentAt: String(r.sent_at),
   }));
@@ -1202,14 +1225,15 @@ export function recordSendLogsAndStats(
     subscriberId: string;
     recipientEmail: string;
     resendMessageId: string;
+    waveTag?: string;
     status: NewsletterSendLogRecord['status'];
   }>
 ): void {
   if (logs.length === 0) return;
   const now = new Date().toISOString();
   const insertLog = db.prepare(
-    `INSERT INTO newsletter_send_logs (id, campaign_id, subscriber_id, recipient_email, resend_message_id, status, sent_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO newsletter_send_logs (id, campaign_id, subscriber_id, recipient_email, resend_message_id, wave_tag, status, sent_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
   );
   const bumpStats = db.prepare(
     `UPDATE newsletter_subscribers
@@ -1227,6 +1251,7 @@ export function recordSendLogsAndStats(
         item.subscriberId,
         item.recipientEmail.trim().toLowerCase(),
         item.resendMessageId,
+        String(item.waveTag ?? '').trim().slice(0, 64),
         item.status,
         now
       );
@@ -1381,7 +1406,7 @@ export function createDripCampaign(
     intervalMinutes: number;
     nextRunAt: string;
   },
-  recipients: Array<{ id: string; email: string; name: string }>
+  recipients: Array<{ id: string; email: string; name: string; waveKey?: string }>
 ): DripCampaignRecord {
   const now = new Date().toISOString();
   const dripId = `drip_${crypto.randomUUID().slice(0, 12)}`;
@@ -1437,8 +1462,8 @@ export function createDripCampaign(
     );
 
     const insertItem = db.prepare(
-      `INSERT INTO drip_queue_items (id, drip_id, subscriber_id, email, name, status, error_message, sent_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, 'queued', '', '', ?)`
+      `INSERT INTO drip_queue_items (id, drip_id, subscriber_id, email, name, wave_key, status, error_message, sent_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'queued', '', '', ?)`
     );
     for (const r of recipients) {
       insertItem.run(
@@ -1447,6 +1472,7 @@ export function createDripCampaign(
         r.id,
         r.email.trim().toLowerCase(),
         r.name.trim(),
+        String(r.waveKey ?? input.audienceTag ?? '').trim().slice(0, 48),
         now
       );
     }
@@ -1503,6 +1529,7 @@ export interface ClaimedDripItem {
   subscriberId: string;
   email: string;
   name: string;
+  waveKey: string;
 }
 
 export function claimNextDripWaveItems(
@@ -1531,7 +1558,7 @@ export function claimNextDripWaveItems(
     const safeLimit = Math.min(1000, Math.max(1, Math.floor(limit || drip.waveSize)));
     const itemRows = db
       .prepare(
-        `SELECT id, subscriber_id, email, name
+        `SELECT id, subscriber_id, email, name, wave_key
          FROM drip_queue_items
          WHERE drip_id = ? AND status = 'queued'
          ORDER BY rowid ASC
@@ -1564,6 +1591,7 @@ export function claimNextDripWaveItems(
         subscriberId: String(r.subscriber_id),
         email: String(r.email),
         name: String(r.name ?? ''),
+        waveKey: String(r.wave_key ?? ''),
       });
     }
 
@@ -1756,6 +1784,459 @@ export function updateDripCampaignControl(
   }
 }
 
+export function listDripQueueItems(dripId: string, limit = 500): DripQueueItemRecord[] {
+  const rows = db
+    .prepare(
+      `SELECT id, drip_id, subscriber_id, email, name, wave_key, status, error_message, sent_at, updated_at
+       FROM drip_queue_items
+       WHERE drip_id = ?
+       ORDER BY rowid ASC
+       LIMIT ?`
+    )
+    .all(dripId, Math.min(2000, Math.max(1, limit))) as Array<Record<string, unknown>>;
+  return rows.map((r) => ({
+    id: String(r.id),
+    dripId: String(r.drip_id),
+    subscriberId: String(r.subscriber_id),
+    email: String(r.email),
+    name: String(r.name ?? ''),
+    waveKey: String(r.wave_key ?? ''),
+    status: String(r.status ?? 'queued') as DripQueueItemRecord['status'],
+    errorMessage: String(r.error_message ?? ''),
+    sentAt: String(r.sent_at ?? ''),
+    updatedAt: String(r.updated_at ?? ''),
+  }));
+}
+
+export function updateDripCampaignConfig(
+  dripId: string,
+  config: { waveSize?: number; intervalMinutes?: number }
+): DripCampaignRecord | null {
+  const existing = getDripCampaignById(dripId);
+  if (!existing) return null;
+  if (existing.status === 'completed' || existing.status === 'cancelled') return existing;
+
+  const nextWaveSize =
+    config.waveSize !== undefined
+      ? Math.min(1000, Math.max(1, Math.floor(Number(config.waveSize) || existing.waveSize)))
+      : existing.waveSize;
+  const nextInterval =
+    config.intervalMinutes !== undefined
+      ? Math.min(10080, Math.max(5, Math.floor(Number(config.intervalMinutes) || existing.intervalMinutes)))
+      : existing.intervalMinutes;
+  const now = new Date().toISOString();
+
+  db.prepare(
+    `UPDATE drip_campaigns
+     SET wave_size = ?, interval_minutes = ?, updated_at = ?
+     WHERE id = ?`
+  ).run(nextWaveSize, nextInterval, now, dripId);
+
+  return getDripCampaignById(dripId);
+}
+
+// ============================================================================
+// STRUCTURED EMAIL WAVES (PERMANENT DB COHORTS)
+// ============================================================================
+
+function normalizeWaveStatus(raw: unknown): EmailWaveStatus {
+  const s = String(raw ?? 'ready');
+  if (s === 'scheduled' || s === 'sending' || s === 'completed' || s === 'paused') {
+    return s;
+  }
+  return 'ready';
+}
+
+export function listEmailWaves(): EmailWaveRecord[] {
+  const waveRows = db
+    .prepare('SELECT * FROM email_waves ORDER BY wave_order ASC, created_at ASC')
+    .all() as Array<Record<string, unknown>>;
+  const subscribers = listNewsletterSubscribers(5000);
+
+  const statsByKey = new Map<
+    string,
+    { total: number; active: number; sent: number; suppressed: number }
+  >();
+  const ensureBucket = (key: string) => {
+    let b = statsByKey.get(key);
+    if (!b) {
+      b = { total: 0, active: 0, sent: 0, suppressed: 0 };
+      statsByKey.set(key, b);
+    }
+    return b;
+  };
+
+  for (const sub of subscribers) {
+    for (const tag of sub.tags ?? []) {
+      const b = ensureBucket(tag);
+      b.total += 1;
+      if (sub.status === 'subscribed') b.active += 1;
+      else if (SUPPRESSED_SUBSCRIBER_STATUSES.has(sub.status)) b.suppressed += 1;
+      if (sub.sendCount > 0) b.sent += 1;
+    }
+  }
+
+  const mapped: EmailWaveRecord[] = waveRows.map((row) => {
+    const waveKey = String(row.wave_key);
+    const st = statsByKey.get(waveKey) ?? { total: 0, active: 0, sent: 0, suppressed: 0 };
+    return {
+      id: String(row.id),
+      waveKey,
+      label: String(row.label),
+      waveOrder: Number(row.wave_order ?? 1),
+      targetSize: Number(row.target_size ?? 50),
+      recommendedIntervalMinutes: Number(row.recommended_interval_minutes ?? 45),
+      status: normalizeWaveStatus(row.status),
+      notes: String(row.notes ?? ''),
+      totalCount: st.total,
+      activeCount: st.active,
+      sentCount: st.sent,
+      suppressedCount: st.suppressed,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  });
+
+  // Also surface any existing wave-* subscriber tags that aren't in email_waves yet
+  const knownKeys = new Set(mapped.map((w) => w.waveKey));
+  const now = new Date().toISOString();
+  for (const [tag, st] of statsByKey.entries()) {
+    if (!knownKeys.has(tag) && /^wave[-_]\d+$/i.test(tag)) {
+      const numMatch = tag.match(/\d+/);
+      const order = numMatch ? Number(numMatch[0]) : 99;
+      mapped.push({
+        id: `wave_auto_${tag}`,
+        waveKey: tag,
+        label: `Wave ${order}`,
+        waveOrder: order,
+        targetSize: Math.max(50, st.total),
+        recommendedIntervalMinutes: 45,
+        status: 'ready',
+        notes: 'Discovered from subscriber tags',
+        totalCount: st.total,
+        activeCount: st.active,
+        sentCount: st.sent,
+        suppressedCount: st.suppressed,
+        createdAt: now,
+        updatedAt: now,
+      });
+    }
+  }
+
+  return mapped.sort((a, b) => a.waveOrder - b.waveOrder || a.waveKey.localeCompare(b.waveKey));
+}
+
+export function upsertEmailWaveAndAddEmails(input: {
+  waveKey: string;
+  label?: string;
+  waveOrder?: number;
+  targetSize?: number;
+  recommendedIntervalMinutes?: number;
+  notes?: string;
+  entries?: Array<{ email: string; name?: string }>;
+  sourceLabel?: string;
+  exclusiveWaveTag?: boolean;
+}): {
+  wave: EmailWaveRecord;
+  waves: EmailWaveRecord[];
+  added: number;
+  assignedExisting: number;
+  skippedDuplicate: number;
+  skippedSuppressed: number;
+  rejectedInvalid: number;
+  rejectedRows: RejectedImportRow[];
+  subscribers: NewsletterSubscriberRecord[];
+} {
+  const waveKey = normalizeWaveKey(input.waveKey);
+  if (!waveKey) {
+    throw new Error('Wave key is required (e.g. wave-1).');
+  }
+  const now = new Date().toISOString();
+  const safeLabel = (input.label ?? '').trim().slice(0, 80) || waveKey.toUpperCase();
+  const safeTarget = Math.min(5000, Math.max(10, Math.floor(Number(input.targetSize ?? 50) || 50)));
+  const safeInterval = Math.min(
+    10080,
+    Math.max(5, Math.floor(Number(input.recommendedIntervalMinutes ?? 45) || 45))
+  );
+  const safeNotes = (input.notes ?? '').trim().slice(0, 240);
+  const safeSource = (input.sourceLabel ?? `Wave Import (${waveKey})`).trim().slice(0, 120);
+  const exclusiveWave = input.exclusiveWaveTag !== false;
+
+  let added = 0;
+  let assignedExisting = 0;
+  let skippedDuplicate = 0;
+  let skippedSuppressed = 0;
+  let rejectedInvalid = 0;
+  const rejectedRows: RejectedImportRow[] = [];
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const existingWave = db
+      .prepare('SELECT * FROM email_waves WHERE wave_key = ?')
+      .get(waveKey) as Record<string, unknown> | undefined;
+
+    if (existingWave) {
+      db.prepare(
+        `UPDATE email_waves
+         SET label = ?, target_size = ?, recommended_interval_minutes = ?, notes = ?, updated_at = ?
+         WHERE wave_key = ?`
+      ).run(
+        input.label?.trim() ? safeLabel : String(existingWave.label),
+        input.targetSize !== undefined ? safeTarget : Number(existingWave.target_size ?? 50),
+        input.recommendedIntervalMinutes !== undefined
+          ? safeInterval
+          : Number(existingWave.recommended_interval_minutes ?? 45),
+        input.notes !== undefined ? safeNotes : String(existingWave.notes ?? ''),
+        now,
+        waveKey
+      );
+    } else {
+      const maxOrderRow = db
+        .prepare('SELECT COALESCE(MAX(wave_order), 0) as max_ord FROM email_waves')
+        .get() as { max_ord?: number };
+      const orderNum =
+        input.waveOrder !== undefined
+          ? Math.max(1, Math.floor(Number(input.waveOrder) || 1))
+          : Number(maxOrderRow?.max_ord ?? 0) + 1;
+      db.prepare(
+        `INSERT INTO email_waves (id, wave_key, label, wave_order, target_size, recommended_interval_minutes, status, notes, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'ready', ?, ?, ?)`
+      ).run(
+        `wav_${crypto.randomUUID().slice(0, 12)}`,
+        waveKey,
+        safeLabel,
+        orderNum,
+        safeTarget,
+        safeInterval,
+        safeNotes,
+        now,
+        now
+      );
+    }
+
+    const entries = Array.isArray(input.entries) ? input.entries : [];
+    if (entries.length > 0) {
+      const checkStmt = db.prepare('SELECT id, name, status, tags FROM newsletter_subscribers WHERE email = ?');
+      const insertStmt = db.prepare(
+        `INSERT INTO newsletter_subscribers
+           (id, email, name, status, consent_source, source, tags, subscribed_at, unsubscribed_at, unsubscribe_reason, last_sent_at, send_count, unsubscribe_token, created_at, updated_at)
+         VALUES (?, ?, ?, 'subscribed', ?, ?, ?, ?, '', '', '', 0, ?, ?, ?)`
+      );
+      const updateTagsStmt = db.prepare(
+        `UPDATE newsletter_subscribers
+         SET tags = ?, name = CASE WHEN name = '' AND ? != '' THEN ? ELSE name END, updated_at = ?
+         WHERE id = ?`
+      );
+      const seenInBatch = new Set<string>();
+
+      entries.forEach((item, idx) => {
+        const rawInput = String(item.email ?? '').trim();
+        const email = cleanEmailCandidate(rawInput).slice(0, 160);
+        const name = String(item.name ?? '').trim().slice(0, 120);
+
+        if (!isValidSubscriberEmail(email)) {
+          rejectedInvalid += 1;
+          rejectedRows.push({
+            rowNumber: idx + 1,
+            email,
+            rawInput,
+            reason: 'Invalid email address syntax',
+          });
+          return;
+        }
+        if (seenInBatch.has(email)) {
+          skippedDuplicate += 1;
+          return;
+        }
+        seenInBatch.add(email);
+
+        const existing = checkStmt.get(email) as
+          | { id: string; name: string; status: string; tags: string }
+          | undefined;
+
+        if (existing) {
+          const existingStatus = normalizeSubscriberStatus(existing.status);
+          if (SUPPRESSED_SUBSCRIBER_STATUSES.has(existingStatus)) {
+            skippedSuppressed += 1;
+            return;
+          }
+          const currentTags = parseTagsJson(existing.tags);
+          if (currentTags.includes(waveKey)) {
+            skippedDuplicate += 1;
+            return;
+          }
+          const baseTags = exclusiveWave
+            ? currentTags.filter((t) => !/^wave[-_]\d+$/i.test(t))
+            : currentTags;
+          const nextTags = normalizeTagList([...baseTags, waveKey]);
+          updateTagsStmt.run(JSON.stringify(nextTags), name, name, now, existing.id);
+          assignedExisting += 1;
+          return;
+        }
+
+        const id = `sub_${crypto.randomUUID().slice(0, 12)}`;
+        const token = crypto.randomBytes(18).toString('hex');
+        insertStmt.run(
+          id,
+          email,
+          name,
+          safeSource,
+          safeSource,
+          JSON.stringify([waveKey]),
+          now,
+          token,
+          now,
+          now
+        );
+        added += 1;
+      });
+    }
+
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+
+  const waves = listEmailWaves();
+  const wave = waves.find((w) => w.waveKey === waveKey)!;
+  return {
+    wave,
+    waves,
+    added,
+    assignedExisting,
+    skippedDuplicate,
+    skippedSuppressed,
+    rejectedInvalid,
+    rejectedRows,
+    subscribers: listNewsletterSubscribers(),
+  };
+}
+
+export function autoStructureEmailWaves(input: {
+  strategy: WavePartitionStrategy;
+  fixedBatchSize?: number;
+  includeAlreadyWaved?: boolean;
+}): {
+  wavesCreated: number;
+  subscribersAssigned: number;
+  waves: EmailWaveRecord[];
+  subscribers: NewsletterSubscriberRecord[];
+} {
+  const now = new Date().toISOString();
+  const activeSubs = listActiveSendableSubscribers();
+  const eligible = input.includeAlreadyWaved
+    ? activeSubs
+    : activeSubs.filter((s) => !(s.tags ?? []).some((t) => /^wave[-_]\d+$/i.test(t)));
+
+  if (eligible.length === 0) {
+    return {
+      wavesCreated: 0,
+      subscribersAssigned: 0,
+      waves: listEmailWaves(),
+      subscribers: listNewsletterSubscribers(),
+    };
+  }
+
+  const plan = computeWavePartitionPlan(
+    eligible.length,
+    input.strategy,
+    input.fixedBatchSize ?? 50
+  );
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const upsertWaveStmt = db.prepare(
+      `INSERT INTO email_waves (id, wave_key, label, wave_order, target_size, recommended_interval_minutes, status, notes, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'ready', ?, ?, ?)
+       ON CONFLICT(wave_key) DO UPDATE SET
+         label = excluded.label,
+         wave_order = excluded.wave_order,
+         target_size = excluded.target_size,
+         recommended_interval_minutes = excluded.recommended_interval_minutes,
+         updated_at = excluded.updated_at`
+    );
+    const updateSubTagsStmt = db.prepare(
+      `UPDATE newsletter_subscribers SET tags = ?, updated_at = ? WHERE id = ?`
+    );
+
+    let cursor = 0;
+    for (const bucket of plan) {
+      upsertWaveStmt.run(
+        `wav_${crypto.randomUUID().slice(0, 12)}`,
+        bucket.waveKey,
+        bucket.label,
+        bucket.waveOrder,
+        bucket.targetSize,
+        bucket.recommendedIntervalMinutes,
+        input.strategy === 'progressive_warmup'
+          ? 'Auto-structured progressive domain warm-up cohort'
+          : `Auto-structured fixed ${bucket.targetSize}-email batch`,
+        now,
+        now
+      );
+
+      const slice = eligible.slice(cursor, cursor + bucket.assignedCount);
+      cursor += slice.length;
+      for (const sub of slice) {
+        const cleanedTags = (sub.tags ?? []).filter((t) => !/^wave[-_]\d+$/i.test(t));
+        const nextTags = normalizeTagList([...cleanedTags, bucket.waveKey]);
+        updateSubTagsStmt.run(JSON.stringify(nextTags), now, sub.id);
+      }
+    }
+
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+
+  return {
+    wavesCreated: plan.length,
+    subscribersAssigned: eligible.length,
+    waves: listEmailWaves(),
+    subscribers: listNewsletterSubscribers(),
+  };
+}
+
+export function deleteEmailWave(
+  waveKey: string,
+  clearSubscriberTags = false
+): { deleted: boolean; waves: EmailWaveRecord[]; subscribers: NewsletterSubscriberRecord[] } {
+  const cleanKey = normalizeWaveKey(waveKey);
+  if (!cleanKey) {
+    return { deleted: false, waves: listEmailWaves(), subscribers: listNewsletterSubscribers() };
+  }
+  const now = new Date().toISOString();
+  let deleted = false;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const res = db.prepare('DELETE FROM email_waves WHERE wave_key = ?').run(cleanKey);
+    deleted = Number(res.changes ?? 0) > 0;
+    if (clearSubscriberTags) {
+      const subs = listNewsletterSubscribers(5000);
+      const upd = db.prepare('UPDATE newsletter_subscribers SET tags = ?, updated_at = ? WHERE id = ?');
+      for (const sub of subs) {
+        if ((sub.tags ?? []).includes(cleanKey)) {
+          const next = sub.tags.filter((t) => t !== cleanKey);
+          upd.run(JSON.stringify(next), now, sub.id);
+          deleted = true;
+        }
+      }
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+
+  return {
+    deleted,
+    waves: listEmailWaves(),
+    subscribers: listNewsletterSubscribers(),
+  };
+}
+
 export function getAdminDashboardData(): {
   sessions: ClaimantSessionRecord[];
   verificationLogs: VerificationLogRecord[];
@@ -1765,6 +2246,7 @@ export function getAdminDashboardData(): {
   newsletterCampaigns: NewsletterCampaignRecord[];
   newsletterSendLogs: NewsletterSendLogRecord[];
   dripCampaigns: DripCampaignRecord[];
+  emailWaves: EmailWaveRecord[];
   resendConfigured: boolean;
   defaultFromEmail: string;
   settings: AdminSettings;
@@ -1804,8 +2286,9 @@ export function getAdminDashboardData(): {
     })),
     newsletterSubscribers: listNewsletterSubscribers(),
     newsletterCampaigns: listNewsletterCampaigns(),
-    newsletterSendLogs: listNewsletterSendLogs(150),
+    newsletterSendLogs: listNewsletterSendLogs(300),
     dripCampaigns: listDripCampaigns(),
+    emailWaves: listEmailWaves(),
     resendConfigured: Boolean(process.env.RESEND_API_KEY && process.env.RESEND_API_KEY.trim()),
     defaultFromEmail:
       (process.env.RESEND_DEFAULT_FROM || '').trim() ||

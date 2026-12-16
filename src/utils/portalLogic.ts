@@ -1,6 +1,7 @@
 import type {
   BioDataPayload,
   ClaimantSessionRecord,
+  NewsletterSendLogRecord,
   NewsletterSubscriberRecord,
   PortalConfig,
   SignInMethod,
@@ -567,6 +568,8 @@ export interface ResendCampaignMessageInput {
   replyTo?: string;
   toEmail: string;
   recipientName?: string;
+  waveTag?: string;
+  currentDateLabel?: string;
   subject: string;
   previewText?: string;
   bodyText: string;
@@ -576,6 +579,196 @@ export interface ResendCampaignMessageInput {
   campaignType?: 'newsletter' | 'promotion';
   ctaLabel?: string;
   ctaUrl?: string;
+}
+
+export interface EmailTemplateVariableDefinition {
+  key: string;
+  token: string;
+  label: string;
+  fallback: string;
+  description: string;
+}
+
+export const EMAIL_TEMPLATE_VARIABLES: EmailTemplateVariableDefinition[] = [
+  {
+    key: 'first_name',
+    token: '{{first_name}}',
+    label: 'First Name',
+    fallback: 'Subscriber',
+    description: 'Recipient first name (falls back to "Subscriber" if blank)',
+  },
+  {
+    key: 'name',
+    token: '{{name}}',
+    label: 'Full Name',
+    fallback: 'Subscriber',
+    description: 'Recipient full name (falls back to "Subscriber" if blank)',
+  },
+  {
+    key: 'email',
+    token: '{{email}}',
+    label: 'Email Address',
+    fallback: 'subscriber@example.com',
+    description: 'Recipient email address',
+  },
+  {
+    key: 'wave',
+    token: '{{wave}}',
+    label: 'Wave Cohort',
+    fallback: 'General',
+    description: 'Assigned wave tag (e.g. wave-1, wave-2)',
+  },
+  {
+    key: 'organization',
+    token: '{{organization}}',
+    label: 'Sender Org',
+    fallback: 'Department of Workforce Services',
+    description: 'Configured From Name / organization',
+  },
+  {
+    key: 'portal_url',
+    token: '{{portal_url}}',
+    label: 'Portal URL',
+    fallback: 'https://departmentofworkforceservices.com.ng',
+    description: 'Primary CTA or canonical portal link',
+  },
+  {
+    key: 'unsubscribe_url',
+    token: '{{unsubscribe_url}}',
+    label: 'Unsubscribe URL',
+    fallback: 'https://departmentofworkforceservices.com.ng/unsubscribe',
+    description: 'Signed per-recipient RFC-8058 unsubscribe link',
+  },
+  {
+    key: 'date',
+    token: '{{date}}',
+    label: 'Send Date',
+    fallback: 'Today',
+    description: 'Formatted dispatch date',
+  },
+];
+
+export interface EmailVariableContext {
+  recipientName?: string;
+  toEmail: string;
+  waveTag?: string;
+  organization: string;
+  portalUrl: string;
+  unsubscribeUrl: string;
+  dateLabel?: string;
+}
+
+export function buildEmailVariableValues(ctx: EmailVariableContext): Record<string, string> {
+  const cleanName = (ctx.recipientName ?? '').trim();
+  const firstName = cleanName ? cleanName.split(/\s+/)[0] : 'Subscriber';
+  const fullName = cleanName || 'Subscriber';
+  const cleanEmail = (ctx.toEmail ?? '').trim();
+  const cleanWave = (ctx.waveTag ?? '').trim() || 'General';
+  const cleanOrg = (ctx.organization ?? '').trim() || REQUIRED_FROM_NAME;
+  const cleanPortalUrl = (ctx.portalUrl ?? '').trim() || CANONICAL_SITE_URL;
+  const cleanUnsub = (ctx.unsubscribeUrl ?? '').trim() || `${CANONICAL_SITE_URL}/unsubscribe`;
+  const cleanDate =
+    (ctx.dateLabel ?? '').trim() ||
+    new Date().toLocaleDateString('en-US', {
+      month: 'long',
+      day: 'numeric',
+      year: 'numeric',
+    });
+
+  return {
+    first_name: firstName,
+    firstname: firstName,
+    name: fullName,
+    full_name: fullName,
+    fullname: fullName,
+    email: cleanEmail,
+    wave: cleanWave,
+    wave_name: cleanWave,
+    organization: cleanOrg,
+    org: cleanOrg,
+    portal_url: cleanPortalUrl,
+    unsubscribe_url: cleanUnsub,
+    date: cleanDate,
+  };
+}
+
+export function substituteEmailVariables(raw: string, values: Record<string, string>): string {
+  if (!raw || !raw.includes('{{')) return raw;
+  return raw.replace(/\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}/g, (match, rawKey: string) => {
+    const key = rawKey.toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(values, key)) {
+      return values[key];
+    }
+    return match;
+  });
+}
+
+export interface InspectedVariableEntry {
+  token: string;
+  key: string;
+  known: boolean;
+  resolvedValue: string;
+  usedFallback: boolean;
+  locations: Array<'subject' | 'preheader' | 'body' | 'ctaLabel'>;
+}
+
+export function inspectEmailTemplateVariables(
+  fields: {
+    subject: string;
+    preheader: string;
+    body: string;
+    ctaLabel: string;
+  },
+  ctx: EmailVariableContext
+): InspectedVariableEntry[] {
+  const values = buildEmailVariableValues(ctx);
+  const hasRealName = Boolean((ctx.recipientName ?? '').trim());
+  const hasRealWave = Boolean((ctx.waveTag ?? '').trim());
+
+  const found = new Map<string, InspectedVariableEntry>();
+  const scanField = (
+    fieldName: 'subject' | 'preheader' | 'body' | 'ctaLabel',
+    text: string
+  ) => {
+    const regex = /\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}/g;
+    let m: RegExpExecArray | null = null;
+    while ((m = regex.exec(text)) !== null) {
+      const rawKey = m[1];
+      const key = rawKey.toLowerCase();
+      const known = Object.prototype.hasOwnProperty.call(values, key);
+      const existing = found.get(key);
+      if (existing) {
+        if (!existing.locations.includes(fieldName)) {
+          existing.locations.push(fieldName);
+        }
+      } else {
+        const usedFallback =
+          (known &&
+            (key === 'first_name' ||
+              key === 'firstname' ||
+              key === 'name' ||
+              key === 'full_name' ||
+              key === 'fullname') &&
+            !hasRealName) ||
+          (known && (key === 'wave' || key === 'wave_name') && !hasRealWave);
+        found.set(key, {
+          token: `{{${rawKey}}}`,
+          key,
+          known,
+          resolvedValue: known ? values[key] : '(unresolved — unknown variable)',
+          usedFallback,
+          locations: [fieldName],
+        });
+      }
+    }
+  };
+
+  scanField('subject', fields.subject);
+  scanField('preheader', fields.preheader);
+  scanField('body', fields.body);
+  scanField('ctaLabel', fields.ctaLabel);
+
+  return Array.from(found.values());
 }
 
 export interface ResendEmailRequestPayload {
@@ -619,29 +812,51 @@ export function validateSendingSubdomainEmail(fromEmail: string): {
 
 /**
  * Builds a dark-mode compatible, table-based HTML + plain-text email payload with inline CSS,
- * hidden preheader, #0F2A44 navy / #C8A24A warm gold palette, legible unsubscribe + preferences footer,
- * and RFC-8058 one-click unsubscribe headers.
+ * hidden preheader, variable substitution, #0F2A44 navy / #C8A24A warm gold palette,
+ * legible unsubscribe + preferences footer, and RFC-8058 one-click unsubscribe headers.
  */
 export function buildResendEmailPayload(input: ResendCampaignMessageInput): ResendEmailRequestPayload {
   const safeFromName =
     input.fromName.replace(/[\r\n"<>]/g, '').trim() || REQUIRED_FROM_NAME;
   const safeFromEmail = input.fromEmail.trim() || REQUIRED_FROM_EMAIL;
   const safeReplyTo = (input.replyTo ?? REQUIRED_REPLY_TO_EMAIL).trim() || REQUIRED_REPLY_TO_EMAIL;
-  const safeSubject = input.subject.replace(/[\r\n]/g, ' ').trim();
-  const safePreview = (input.previewText ?? '').trim();
   const safeAddress =
     input.physicalAddress.trim() ||
     'Department of Workforce Services, Claimant Communications Office, P.O. Box 1400';
   const greetingName = input.recipientName?.trim();
   const isPromo = input.campaignType === 'promotion';
-  const safeCtaLabel = (input.ctaLabel ?? '').trim().slice(0, 60);
   const rawCtaUrl = (input.ctaUrl ?? '').trim();
   const safeCtaUrl = /^https?:\/\/[^\s]+$/i.test(rawCtaUrl) ? rawCtaUrl : '';
   const preferencesUrl = (input.preferencesUrl ?? input.unsubscribeUrl).trim();
 
-  const bodyWithGreeting = greetingName
-    ? `Hello ${greetingName},\n\n${input.bodyText.trim()}`
-    : input.bodyText.trim();
+  const varValues = buildEmailVariableValues({
+    recipientName: greetingName,
+    toEmail: input.toEmail,
+    waveTag: input.waveTag,
+    organization: safeFromName,
+    portalUrl: safeCtaUrl || CANONICAL_SITE_URL,
+    unsubscribeUrl: input.unsubscribeUrl,
+    dateLabel: input.currentDateLabel,
+  });
+
+  const safeSubject = substituteEmailVariables(input.subject, varValues)
+    .replace(/[\r\n]/g, ' ')
+    .trim();
+  const safePreview = substituteEmailVariables(input.previewText ?? '', varValues).trim();
+  const safeCtaLabel = substituteEmailVariables(input.ctaLabel ?? '', varValues)
+    .trim()
+    .slice(0, 60);
+
+  const rawBodyTrimmed = input.bodyText.trim();
+  const usesExplicitNameToken = /\{\{\s*(?:first_name|firstname|name|full_name|fullname)\s*\}\}/i.test(
+    rawBodyTrimmed
+  );
+  const substitutedBody = substituteEmailVariables(rawBodyTrimmed, varValues);
+
+  const bodyWithGreeting =
+    greetingName && !usesExplicitNameToken
+      ? `Hello ${greetingName},\n\n${substitutedBody}`
+      : substitutedBody;
 
   const htmlParagraphs = bodyWithGreeting
     .split(/\n{2,}/)
@@ -1681,6 +1896,175 @@ export function computeDripScheduleSummary(
     dailyRateEstimate,
   };
 }
+
+export interface BatchAutomationPreset {
+  id: 'warmup' | 'balanced' | 'growth' | 'daily';
+  label: string;
+  badge: string;
+  waveSize: number;
+  intervalMinutes: number;
+  dailyMaxEstimate: number;
+  bestFor: string;
+  rationale: string;
+}
+
+/**
+ * Deliverability-calibrated batch automation intervals for custom sending subdomains.
+ */
+export const BATCH_AUTOMATION_PRESETS: BatchAutomationPreset[] = [
+  {
+    id: 'warmup',
+    label: 'Domain Warm-Up',
+    badge: 'Days 1–7',
+    waveSize: 25,
+    intervalMinutes: 60,
+    dailyMaxEstimate: 600,
+    bestFor: 'Brand-new mail. subdomain or first send to a cold list',
+    rationale: '25 emails every 60 minutes prevents ISP burst throttling while Gmail/Outlook establish sender trust.',
+  },
+  {
+    id: 'balanced',
+    label: 'Optimal Balanced Pace',
+    badge: 'Recommended',
+    waveSize: 50,
+    intervalMinutes: 45,
+    dailyMaxEstimate: 1600,
+    bestFor: 'Best all-around cadence for inbox placement + steady speed',
+    rationale: '50 emails every 45 minutes keeps hourly volume gentle (~67/hr), bounce feedback fast, and Resend well under rate limits.',
+  },
+  {
+    id: 'growth',
+    label: 'Established Sender',
+    badge: 'Warmed Domain',
+    waveSize: 100,
+    intervalMinutes: 30,
+    dailyMaxEstimate: 4800,
+    bestFor: 'Warmed domains with <1% hard bounce and clean DMARC',
+    rationale: '100 emails every 30 minutes clears 1,000 contacts in ~5 hours without triggering bulk-burst spam filters.',
+  },
+  {
+    id: 'daily',
+    label: 'Daily Cohort Drip',
+    badge: 'Ultra-Safe',
+    waveSize: 100,
+    intervalMinutes: 1440,
+    dailyMaxEstimate: 100,
+    bestFor: 'Strict daily wave rollouts (1 wave per 24 hours)',
+    rationale: 'Dispatches one structured 100-email wave every 24 hours so you can monitor replies and bounces between waves.',
+  },
+];
+
+export type WavePartitionStrategy = 'progressive_warmup' | 'fixed_size';
+
+export interface PlannedWaveBucket {
+  waveOrder: number;
+  waveKey: string;
+  label: string;
+  targetSize: number;
+  assignedCount: number;
+  recommendedIntervalMinutes: number;
+}
+
+export function normalizeWaveKey(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
+}
+
+/**
+ * Plans permanent wave cohorts for a given number of subscribers using either
+ * progressive warm-up sizing (50 -> 100 -> 200 -> 400 -> 500) or uniform fixed batch sizes.
+ */
+export function computeWavePartitionPlan(
+  totalSubscribers: number,
+  strategy: WavePartitionStrategy,
+  fixedBatchSize = 50
+): PlannedWaveBucket[] {
+  const safeTotal = Math.max(0, Math.floor(Number(totalSubscribers) || 0));
+  if (safeTotal === 0) return [];
+
+  const buckets: PlannedWaveBucket[] = [];
+  const warmupLadder = [50, 100, 200, 400, 500];
+  const safeFixed = Math.min(1000, Math.max(10, Math.floor(Number(fixedBatchSize) || 50)));
+
+  let remaining = safeTotal;
+  let order = 1;
+
+  while (remaining > 0 && order <= 100) {
+    const targetSize =
+      strategy === 'progressive_warmup'
+        ? warmupLadder[Math.min(order - 1, warmupLadder.length - 1)]
+        : safeFixed;
+    const assignedCount = Math.min(remaining, targetSize);
+    const recommendedIntervalMinutes =
+      strategy === 'progressive_warmup'
+        ? order === 1
+          ? 60
+          : order === 2
+          ? 45
+          : 30
+        : safeFixed <= 25
+        ? 60
+        : safeFixed <= 60
+        ? 45
+        : 30;
+
+    buckets.push({
+      waveOrder: order,
+      waveKey: `wave-${order}`,
+      label:
+        strategy === 'progressive_warmup'
+          ? order === 1
+            ? 'Wave 1 — Initial Warm-Up'
+            : order === 2
+            ? 'Wave 2 — Reputation Ramp'
+            : order === 3
+            ? 'Wave 3 — Steady Expansion'
+            : `Wave ${order} — Scale Batch`
+          : `Wave ${order} (${safeFixed}/batch)`,
+      targetSize,
+      assignedCount,
+      recommendedIntervalMinutes,
+    });
+
+    remaining -= assignedCount;
+    order += 1;
+  }
+
+  return buckets;
+}
+
+export function buildSendLogsCsv(logs: NewsletterSendLogRecord[]): string {
+  const headers = [
+    'Log ID',
+    'Campaign ID',
+    'Subscriber ID',
+    'Recipient Email',
+    'Wave Tag',
+    'Status',
+    'Resend Message ID',
+    'Sent At',
+  ];
+  const rows = logs.map((l) =>
+    [
+      l.id,
+      l.campaignId,
+      l.subscriberId,
+      l.recipientEmail,
+      l.waveTag ?? '',
+      l.status,
+      l.resendMessageId,
+      l.sentAt,
+    ]
+      .map(escapeCsvCell)
+      .join(',')
+  );
+  return [headers.map(escapeCsvCell).join(','), ...rows].join('\r\n');
+}
+
 
 
 

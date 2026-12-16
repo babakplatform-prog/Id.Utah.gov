@@ -32,7 +32,9 @@ import { normalizeTagList } from '../../src/utils/subscriberImport';
 import {
   type D1Database,
   type PagesEnv,
+  autoStructureEmailWavesD1,
   createDripCampaignD1,
+  deleteEmailWaveD1,
   dispatchResendBatchD1,
   ensureComplianceTablesD1,
   generateIdD1,
@@ -43,6 +45,9 @@ import {
   listActiveSendableSubscribersD1,
   listCampaignsD1,
   listDripCampaignsD1,
+  listDripQueueItemsD1,
+  listDueDripCampaignIdsD1,
+  listEmailWavesD1,
   listSendLogsD1,
   listSubscribersD1,
   mapCampaignRowD1,
@@ -50,8 +55,10 @@ import {
   mapSubscriberRowD1,
   recordSendLogsAndStatsD1,
   runDripWaveD1,
+  updateDripCampaignConfigD1,
   updateDripCampaignControlD1,
   updateSubscriberStatusD1,
+  upsertEmailWaveAndAddEmailsD1,
 } from '../_compliance';
 import {
   extractBearerToken,
@@ -472,6 +479,7 @@ async function getAdminDashboardDataD1(db: D1Database, env: PagesEnv) {
     campaigns,
     sendLogs,
     dripCampaigns,
+    emailWaves,
     settings,
     portalConfig,
   ] = await Promise.all([
@@ -481,8 +489,9 @@ async function getAdminDashboardDataD1(db: D1Database, env: PagesEnv) {
     db.prepare('SELECT * FROM registered_accounts ORDER BY created_at DESC LIMIT 100').all(),
     listSubscribersD1(db),
     listCampaignsD1(db),
-    listSendLogsD1(db, 150),
+    listSendLogsD1(db, 300),
     listDripCampaignsD1(db),
+    listEmailWavesD1(db),
     getAdminSettingsD1(db),
     getPortalConfigD1(db),
   ]);
@@ -510,6 +519,7 @@ async function getAdminDashboardDataD1(db: D1Database, env: PagesEnv) {
     newsletterCampaigns: campaigns,
     newsletterSendLogs: sendLogs,
     dripCampaigns,
+    emailWaves,
     resendConfigured: Boolean(env.RESEND_API_KEY && env.RESEND_API_KEY.trim()),
     defaultFromEmail: REQUIRED_FROM_EMAIL,
     settings,
@@ -1507,13 +1517,122 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
     return jsonResponse({
       subscribers: await listSubscribersD1(db),
       campaigns: await listCampaignsD1(db),
-      sendLogs: await listSendLogsD1(db, 150),
+      sendLogs: await listSendLogsD1(db, 300),
       dripCampaigns: await listDripCampaignsD1(db),
+      emailWaves: await listEmailWavesD1(db),
       resendConfigured: Boolean(env.RESEND_API_KEY && env.RESEND_API_KEY.trim()),
       webhookConfigured: Boolean(env.RESEND_WEBHOOK_SECRET && env.RESEND_WEBHOOK_SECRET.trim()),
       unsubscribeSecretConfigured: Boolean(env.UNSUBSCRIBE_SECRET && env.UNSUBSCRIBE_SECRET.trim()),
       defaultFromEmail: REQUIRED_FROM_EMAIL,
       defaultReplyTo: REQUIRED_REPLY_TO_EMAIL,
+    });
+  }
+
+  // GET /api/admin/newsletter/waves
+  if (method === 'GET' && subPath === 'admin/newsletter/waves') {
+    return jsonResponse({ emailWaves: await listEmailWavesD1(db) });
+  }
+
+  // POST /api/admin/newsletter/waves
+  if (method === 'POST' && subPath === 'admin/newsletter/waves') {
+    const body = await readJsonBody(request);
+    const waveKey = String(body.waveKey ?? '').trim();
+    if (!waveKey) {
+      return jsonResponse({ error: 'waveKey is required (e.g. wave-1).' }, 400);
+    }
+
+    const entries: Array<{ email: string; name?: string }> = [];
+    if (Array.isArray(body.entries)) {
+      for (const raw of body.entries.slice(0, 5000)) {
+        if (raw && typeof raw === 'object') {
+          const rec = raw as Record<string, unknown>;
+          entries.push({ email: String(rec.email ?? ''), name: String(rec.name ?? '') });
+        }
+      }
+    }
+    const rawBulk = String(body.bulkText ?? '').trim();
+    if (rawBulk) {
+      const parsed = parseSubscriberBulkInput(rawBulk);
+      for (const item of parsed.valid) {
+        entries.push({ email: item.email, name: item.name });
+      }
+    }
+
+    const result = await upsertEmailWaveAndAddEmailsD1(db, {
+      waveKey,
+      label: typeof body.label === 'string' ? body.label : undefined,
+      waveOrder: body.waveOrder !== undefined ? Number(body.waveOrder) : undefined,
+      targetSize: body.targetSize !== undefined ? Number(body.targetSize) : undefined,
+      recommendedIntervalMinutes:
+        body.recommendedIntervalMinutes !== undefined ? Number(body.recommendedIntervalMinutes) : undefined,
+      notes: typeof body.notes === 'string' ? body.notes : undefined,
+      entries,
+      sourceLabel: typeof body.sourceLabel === 'string' ? body.sourceLabel : undefined,
+    });
+
+    return jsonResponse(
+      {
+        wave: result.wave,
+        addedNew: result.addedNew,
+        assignedExisting: result.assignedExisting,
+        skippedSuppressed: result.skippedSuppressed,
+        rejectedInvalid: result.rejectedInvalid,
+        emailWaves: result.waves,
+        subscribers: result.subscribers,
+        message: `Wave "${result.wave.label}" saved permanently (${result.addedNew} new added, ${result.assignedExisting} existing assigned${result.skippedSuppressed > 0 ? `, ${result.skippedSuppressed} suppressed skipped` : ''}).`,
+      },
+      201
+    );
+  }
+
+  // POST /api/admin/newsletter/waves/auto-structure
+  if (method === 'POST' && subPath === 'admin/newsletter/waves/auto-structure') {
+    const body = await readJsonBody(request);
+    const strategy = body.strategy === 'fixed_size' ? 'fixed_size' : 'progressive_warmup';
+    const fixedSize = body.fixedSize !== undefined ? Number(body.fixedSize) : 50;
+    const recommendedIntervalMinutes =
+      body.recommendedIntervalMinutes !== undefined ? Number(body.recommendedIntervalMinutes) : 45;
+    const onlyUnassigned = Boolean(body.onlyUnassigned);
+    const replaceExistingWaveTags = body.replaceExistingWaveTags !== false;
+
+    const result = await autoStructureEmailWavesD1(db, {
+      strategy,
+      fixedSize,
+      recommendedIntervalMinutes,
+      onlyUnassigned,
+      replaceExistingWaveTags,
+    });
+
+    if (result.subscribersAssigned === 0) {
+      return jsonResponse(
+        { error: 'No active subscribers matched for wave assignment. Import subscribers first.' },
+        400
+      );
+    }
+
+    return jsonResponse({
+      wavesCreated: result.wavesCreated,
+      subscribersAssigned: result.subscribersAssigned,
+      emailWaves: result.waves,
+      subscribers: result.subscribers,
+      message: `Structured ${result.subscribersAssigned} active subscribers into ${result.wavesCreated} permanent wave${result.wavesCreated === 1 ? '' : 's'} in the database.`,
+    });
+  }
+
+  // DELETE /api/admin/newsletter/waves/:waveKey
+  if (method === 'DELETE' && subPath.startsWith('admin/newsletter/waves/')) {
+    const waveKey = decodeURIComponent(subPath.slice('admin/newsletter/waves/'.length));
+    const urlObj = new URL(request.url);
+    const clearTags = urlObj.searchParams.get('clearTags') === '1' || urlObj.searchParams.get('clearTags') === 'true';
+    const result = await deleteEmailWaveD1(db, waveKey, clearTags);
+    if (!result.deleted) {
+      return jsonResponse({ error: 'Email wave not found.' }, 404);
+    }
+    return jsonResponse({
+      ok: true,
+      emailWaves: result.waves,
+      subscribers: result.subscribers,
+      message: `Deleted wave "${waveKey}"${clearTags ? ' and cleared its subscriber tags' : ''}.`,
     });
   }
 
@@ -2110,7 +2229,12 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
       resendApiKey,
       unsubSecret: getUnsubscribeSecretD1(env),
       campaignId,
-      recipients: activeBatch.map((s) => ({ id: s.id, email: s.email, name: s.name })),
+      recipients: activeBatch.map((s) => ({
+        id: s.id,
+        email: s.email,
+        name: s.name,
+        waveTag: parsed.audienceTag || s.tags.find((t) => t.startsWith('wave-')) || '',
+      })),
       fromName: parsed.fromName,
       fromEmail: domainCheck.email,
       replyTo: parsed.replyTo,
@@ -2121,6 +2245,7 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
       campaignType: parsed.campaignType,
       ctaLabel: parsed.ctaLabel,
       ctaUrl: parsed.ctaUrl,
+      waveTag: parsed.audienceTag,
       isTest: false,
       delayMs: parsed.delayMs,
     });
@@ -2339,12 +2464,30 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
     }
 
     const waveSize = Math.min(1000, Math.max(1, Math.floor(Number(body.waveSize ?? 50) || 50)));
-    const intervalMinutes = Math.min(10080, Math.max(1, Math.floor(Number(body.intervalMinutes ?? 60) || 60)));
+    const intervalMinutes = Math.min(10080, Math.max(1, Math.floor(Number(body.intervalMinutes ?? 45) || 45)));
     const startDelayMinutes = Math.min(10080, Math.max(0, Math.floor(Number(body.startDelayMinutes ?? 0) || 0)));
+    const orderByWaves = Boolean(body.orderByWaves);
 
-    const recipients = await listActiveSendableSubscribersD1(db, parsed.audienceTag);
+    let recipients = await listActiveSendableSubscribersD1(db, parsed.audienceTag);
     if (recipients.length === 0) {
       return jsonResponse({ error: 'No active subscribed contacts matched your audience filter.' }, 400);
+    }
+
+    let orderedRecipients = recipients.map((s) => ({
+      id: s.id,
+      email: s.email,
+      name: s.name,
+      waveKey: parsed.audienceTag || s.tags.find((t) => t.startsWith('wave-')) || '',
+    }));
+
+    if (orderByWaves && !parsed.audienceTag) {
+      const waves = await listEmailWavesD1(db);
+      const orderByKey = new Map(waves.map((w) => [w.waveKey, w.waveOrder]));
+      orderedRecipients = [...orderedRecipients].sort((a, b) => {
+        const oa = a.waveKey && orderByKey.has(a.waveKey) ? orderByKey.get(a.waveKey)! : 9999;
+        const ob = b.waveKey && orderByKey.has(b.waveKey) ? orderByKey.get(b.waveKey)! : 9999;
+        return oa - ob;
+      });
     }
 
     const nextRunAt = new Date(Date.now() + startDelayMinutes * 60_000).toISOString();
@@ -2366,7 +2509,7 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
         intervalMinutes,
         nextRunAt,
       },
-      recipients.map((s) => ({ id: s.id, email: s.email, name: s.name }))
+      orderedRecipients
     );
 
     let finalDrip = created;
@@ -2381,11 +2524,59 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
         dripCampaigns: await listDripCampaignsD1(db),
         message:
           startDelayMinutes === 0
-            ? `Scheduled drip queue for ${recipients.length} recipients (${waveSize}/wave). Wave 1 dispatched.`
-            : `Scheduled drip queue for ${recipients.length} recipients (${waveSize}/wave every ${intervalMinutes}m).`,
+            ? `Scheduled batch automation for ${orderedRecipients.length} recipients (${waveSize}/batch every ${intervalMinutes}m). Batch 1 dispatched.`
+            : `Scheduled batch automation for ${orderedRecipients.length} recipients (${waveSize}/batch every ${intervalMinutes}m).`,
       },
       201
     );
+  }
+
+  // POST /api/admin/newsletter/drip/tick
+  if (method === 'POST' && subPath === 'admin/newsletter/drip/tick') {
+    const dueIds = await listDueDripCampaignIdsD1(db);
+    let executed = 0;
+    for (const id of dueIds) {
+      const res = await runDripWaveD1(db, env, id, false);
+      if (res.ok) executed += 1;
+    }
+    return jsonResponse({
+      dueCount: dueIds.length,
+      executed,
+      dripCampaigns: await listDripCampaignsD1(db),
+      sendLogs: await listSendLogsD1(db, 300),
+      message:
+        executed > 0
+          ? `Processed ${executed} due batch${executed === 1 ? '' : 'es'}.`
+          : 'No batches are due right now.',
+    });
+  }
+
+  // GET /api/admin/newsletter/drip/:id/items
+  if (method === 'GET' && subPath.startsWith('admin/newsletter/drip/') && subPath.endsWith('/items')) {
+    const rest = subPath.slice('admin/newsletter/drip/'.length, -'/items'.length);
+    const dripId = decodeURIComponent(rest);
+    if (!dripId) return jsonResponse({ error: 'Invalid drip id.' }, 400);
+    const items = await listDripQueueItemsD1(db, dripId, 500);
+    return jsonResponse({ items });
+  }
+
+  // PATCH /api/admin/newsletter/drip/:id/config
+  if (method === 'PATCH' && subPath.startsWith('admin/newsletter/drip/') && subPath.endsWith('/config')) {
+    const rest = subPath.slice('admin/newsletter/drip/'.length, -'/config'.length);
+    const dripId = decodeURIComponent(rest);
+    if (!dripId) return jsonResponse({ error: 'Invalid drip id.' }, 400);
+    const body = await readJsonBody(request);
+    const updated = await updateDripCampaignConfigD1(db, dripId, {
+      waveSize: body.waveSize !== undefined ? Number(body.waveSize) : undefined,
+      intervalMinutes: body.intervalMinutes !== undefined ? Number(body.intervalMinutes) : undefined,
+      nextRunAt: typeof body.nextRunAt === 'string' ? body.nextRunAt : undefined,
+    });
+    if (!updated) return jsonResponse({ error: 'Drip campaign not found.' }, 404);
+    return jsonResponse({
+      drip: updated,
+      dripCampaigns: await listDripCampaignsD1(db),
+      message: `Updated automation cadence to ${updated.waveSize}/batch every ${updated.intervalMinutes}m.`,
+    });
   }
 
   // POST /api/admin/newsletter/drip/:id/(run-now|pause|resume|cancel)

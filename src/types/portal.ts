@@ -167,8 +167,41 @@ export interface NewsletterSendLogRecord {
   subscriberId: string;
   recipientEmail: string;
   resendMessageId: string;
+  waveTag?: string;
   status: 'sent' | 'delivered' | 'bounced' | 'complained' | 'failed';
   sentAt: string;
+}
+
+export type EmailWaveStatus = 'ready' | 'scheduled' | 'sending' | 'completed' | 'paused';
+
+export interface EmailWaveRecord {
+  id: string;
+  waveKey: string;
+  label: string;
+  waveOrder: number;
+  targetSize: number;
+  recommendedIntervalMinutes: number;
+  status: EmailWaveStatus;
+  notes: string;
+  totalCount: number;
+  activeCount: number;
+  sentCount: number;
+  suppressedCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DripQueueItemRecord {
+  id: string;
+  dripId: string;
+  subscriberId: string;
+  email: string;
+  name: string;
+  waveKey?: string;
+  status: 'queued' | 'processing' | 'sent' | 'failed' | 'skipped';
+  errorMessage: string;
+  sentAt: string;
+  updatedAt: string;
 }
 
 export type DripCampaignStatus =
