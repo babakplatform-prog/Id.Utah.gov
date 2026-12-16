@@ -2,6 +2,8 @@ import type {
   DripCampaignRecord,
   DripCampaignStatus,
   DripQueueItemRecord,
+  EmailBlacklistEntry,
+  EmailBlacklistMatchType,
   EmailWaveRecord,
   EmailWaveStatus,
   NewsletterCampaignRecord,
@@ -10,6 +12,11 @@ import type {
   RejectedImportRow,
   SubscriberStatus,
 } from '../src/types/portal';
+import {
+  buildBlacklistIndex,
+  evaluateSingleRecipientPreDispatch,
+  formatPreDispatchBlockReason,
+} from '../src/utils/preDispatchCheck';
 import {
   buildResendEmailPayload,
   CANONICAL_SITE_URL,
@@ -243,6 +250,16 @@ export async function ensureComplianceTablesD1(db: D1Database): Promise<void> {
     `),
     db.prepare(`
       CREATE INDEX IF NOT EXISTS idx_drip_queue_drip_status ON drip_queue_items (drip_id, status)
+    `),
+    db.prepare(`
+      CREATE TABLE IF NOT EXISTS email_blacklist (
+        id TEXT PRIMARY KEY,
+        pattern TEXT NOT NULL UNIQUE,
+        match_type TEXT NOT NULL DEFAULT 'email',
+        reason TEXT NOT NULL DEFAULT '',
+        source TEXT NOT NULL DEFAULT 'Admin Blacklist',
+        created_at TEXT NOT NULL
+      )
     `),
   ]);
 
@@ -1302,8 +1319,12 @@ export async function runDripWaveD1(
     .run();
 
   const subIds = items.map((i) => String(i.subscriber_id));
-  const activeSubs = await listActiveSendableSubscribersD1(db, drip.audienceTag, subIds);
+  const [activeSubs, blacklistEntries] = await Promise.all([
+    listActiveSendableSubscribersD1(db, drip.audienceTag, subIds),
+    listEmailBlacklistD1(db),
+  ]);
   const activeById = new Map(activeSubs.map((s) => [s.id, s]));
+  const blacklistIndex = buildBlacklistIndex(blacklistEntries);
 
   const toSend: Array<{ itemId: string; id: string; email: string; name: string; waveTag: string }> = [];
   const outcomes: Array<{ itemId: string; status: 'sent' | 'failed' | 'skipped'; errorMessage: string }> = [];
@@ -1319,6 +1340,15 @@ export async function runDripWaveD1(
         errorMessage: 'Unsubscribed, suppressed, or excluded by audience filter',
       });
     } else {
+      const flagged = evaluateSingleRecipientPreDispatch(active, blacklistIndex);
+      if (flagged && flagged.severity === 'block') {
+        outcomes.push({
+          itemId,
+          status: 'skipped',
+          errorMessage: formatPreDispatchBlockReason(flagged),
+        });
+        continue;
+      }
       const subWaveTag =
         String(item.wave_key ?? '').trim() ||
         drip.audienceTag ||
@@ -1948,4 +1978,134 @@ export async function deleteEmailWaveD1(
   };
 }
 
+function mapEmailBlacklistRowD1(row: Record<string, unknown>): EmailBlacklistEntry {
+  const matchType: EmailBlacklistMatchType =
+    String(row.match_type ?? 'email') === 'domain' ? 'domain' : 'email';
+  return {
+    id: String(row.id),
+    pattern: String(row.pattern ?? '').toLowerCase(),
+    matchType,
+    reason: String(row.reason ?? ''),
+    source: String(row.source ?? 'Admin Blacklist'),
+    createdAt: String(row.created_at ?? ''),
+  };
+}
+
+export async function listEmailBlacklistD1(db: D1Database): Promise<EmailBlacklistEntry[]> {
+  const res = await db
+    .prepare('SELECT * FROM email_blacklist ORDER BY created_at DESC LIMIT 5000')
+    .all();
+  return res.results.map(mapEmailBlacklistRowD1);
+}
+
+export async function addEmailBlacklistEntriesD1(
+  db: D1Database,
+  entries: Array<{ pattern: string; matchType: EmailBlacklistMatchType }>,
+  reason = '',
+  source = 'Admin Blacklist'
+): Promise<{ added: number; skippedDuplicate: number; blacklist: EmailBlacklistEntry[] }> {
+  const now = new Date().toISOString();
+  const cleanReason = reason.trim().slice(0, 240);
+  const cleanSource = source.trim().slice(0, 120) || 'Admin Blacklist';
+  const existing = await listEmailBlacklistD1(db);
+  const existingSet = new Set(existing.map((e) => e.pattern.toLowerCase()));
+
+  let added = 0;
+  let skippedDuplicate = 0;
+  const stmts: D1PreparedStatement[] = [];
+
+  for (const item of entries.slice(0, 1000)) {
+    const pattern = item.pattern.trim().toLowerCase().replace(/^@/, '');
+    if (!pattern) continue;
+    if (existingSet.has(pattern)) {
+      skippedDuplicate += 1;
+      continue;
+    }
+    existingSet.add(pattern);
+    const matchType: EmailBlacklistMatchType =
+      item.matchType === 'domain' || !pattern.includes('@') ? 'domain' : 'email';
+    stmts.push(
+      db
+        .prepare(
+          `INSERT OR IGNORE INTO email_blacklist (id, pattern, match_type, reason, source, created_at)
+           VALUES (?, ?, ?, ?, ?, ?)`
+        )
+        .bind(generateIdD1('blk'), pattern, matchType, cleanReason, cleanSource, now)
+    );
+    added += 1;
+  }
+
+  for (let i = 0; i < stmts.length; i += 50) {
+    await db.batch(stmts.slice(i, i + 50));
+  }
+
+  return {
+    added,
+    skippedDuplicate,
+    blacklist: await listEmailBlacklistD1(db),
+  };
+}
+
+export async function deleteEmailBlacklistEntryD1(
+  db: D1Database,
+  id: string
+): Promise<{ deleted: boolean; blacklist: EmailBlacklistEntry[] }> {
+  const res = await db.prepare('DELETE FROM email_blacklist WHERE id = ?').bind(id).run();
+  return {
+    deleted: Number(res.meta.changes ?? 0) > 0,
+    blacklist: await listEmailBlacklistD1(db),
+  };
+}
+
+export async function bulkSuppressSubscribersD1(
+  db: D1Database,
+  subscriberIds: string[],
+  action: 'bounced' | 'unsubscribed' | 'delete',
+  reason = 'Flagged by pre-dispatch spam & bounce check'
+): Promise<{ updatedCount: number; subscribers: NewsletterSubscriberRecord[] }> {
+  const cleanIds = Array.from(
+    new Set(subscriberIds.map((id) => String(id).trim()).filter(Boolean))
+  ).slice(0, 2000);
+  if (cleanIds.length === 0) {
+    return { updatedCount: 0, subscribers: await listSubscribersD1(db) };
+  }
+
+  const now = new Date().toISOString();
+  const cleanReason = reason.trim().slice(0, 240);
+  const stmts: D1PreparedStatement[] = [];
+
+  for (const id of cleanIds) {
+    if (action === 'delete') {
+      stmts.push(db.prepare('DELETE FROM newsletter_subscribers WHERE id = ?').bind(id));
+    } else {
+      stmts.push(
+        db
+          .prepare(
+            `UPDATE newsletter_subscribers
+             SET status = ?,
+                 unsubscribed_at = CASE WHEN ? = 'unsubscribed' AND unsubscribed_at = '' THEN ? ELSE unsubscribed_at END,
+                 unsubscribe_reason = ?,
+                 updated_at = ?
+             WHERE id = ?`
+          )
+          .bind(action, action, now, cleanReason, now, id)
+      );
+    }
+  }
+
+  let updatedCount = 0;
+  for (let i = 0; i < stmts.length; i += 50) {
+    const results = await db.batch(stmts.slice(i, i + 50));
+    for (const r of results) {
+      updatedCount += Number(r.meta.changes ?? 0);
+    }
+  }
+
+  return {
+    updatedCount,
+    subscribers: await listSubscribersD1(db),
+  };
+}
+
 export { REQUIRED_FROM_EMAIL, REQUIRED_FROM_NAME, REQUIRED_REPLY_TO_EMAIL };
+

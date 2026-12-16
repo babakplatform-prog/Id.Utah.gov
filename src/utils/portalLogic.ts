@@ -1993,7 +1993,7 @@ export function computeWavePartitionPlan(
   let remaining = safeTotal;
   let order = 1;
 
-  while (remaining > 0 && order <= 100) {
+  while (remaining > 0 && order <= 500) {
     const targetSize =
       strategy === 'progressive_warmup'
         ? warmupLadder[Math.min(order - 1, warmupLadder.length - 1)]
@@ -2035,6 +2035,22 @@ export function computeWavePartitionPlan(
   }
 
   return buckets;
+}
+
+export function formatCountdownMs(targetIso: string, nowMs = Date.now()): string {
+  if (!targetIso) return '';
+  const targetMs = Date.parse(targetIso);
+  if (Number.isNaN(targetMs)) return '';
+  const diffSec = Math.max(0, Math.floor((targetMs - nowMs) / 1000));
+  if (diffSec === 0) return 'Dispatching now...';
+  const days = Math.floor(diffSec / 86400);
+  const hours = Math.floor((diffSec % 86400) / 3600);
+  const mins = Math.floor((diffSec % 3600) / 60);
+  const secs = diffSec % 60;
+  if (days > 0) return `${days}d ${hours}h ${mins}m`;
+  if (hours > 0) return `${hours}h ${mins}m ${secs}s`;
+  if (mins > 0) return `${mins}m ${secs}s`;
+  return `${secs}s`;
 }
 
 export function buildSendLogsCsv(logs: NewsletterSendLogRecord[]): string {

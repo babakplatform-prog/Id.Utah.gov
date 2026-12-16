@@ -6,13 +6,16 @@ import http from 'node:http';
 import path from 'node:path';
 import type { Request, Response } from 'express';
 import {
+  addEmailBlacklistEntries,
   addNewsletterSubscribers,
   applyResendWebhookEvent,
   autoStructureEmailWaves,
+  bulkSuppressSubscribers,
   claimNextDripWaveItems,
   createClaimantSession,
   createDripCampaign,
   createVisitorAlert,
+  deleteEmailBlacklistEntry,
   deleteEmailWave,
   deleteNewsletterSubscriber,
   deleteSessionById,
@@ -29,6 +32,7 @@ import {
   listDripCampaigns,
   listDripQueueItems,
   listDueDripCampaignIds,
+  listEmailBlacklist,
   listEmailWaves,
   listNewsletterCampaigns,
   listNewsletterSendLogs,
@@ -72,6 +76,7 @@ import {
   evaluateDeliverabilityRecords,
   extractSubscriberEntriesFromText,
   inferContactMethod,
+  inspectEmailSpamRisk,
   maskContact,
   parseSubscriberBulkInput,
   parseTestSeedEmails,
@@ -82,6 +87,15 @@ import {
   validatePublicImportUrl,
   validateSendingSubdomainEmail,
 } from './src/utils/portalLogic.ts';
+import {
+  buildBlacklistIndex,
+  evaluateRecipientsPreDispatch,
+  evaluateSingleRecipientPreDispatch,
+  extractDomainsForMxLookup,
+  formatPreDispatchBlockReason,
+  type MxCheckResult,
+  parseBlacklistInput,
+} from './src/utils/preDispatchCheck.ts';
 import {
   renderUnsubscribeHtmlPage,
   signUnsubscribeToken,
@@ -1070,12 +1084,186 @@ app.get('/api/admin/newsletter', (_req, res) => {
     sendLogs: listNewsletterSendLogs(300),
     dripCampaigns: listDripCampaigns(),
     emailWaves: listEmailWaves(),
+    emailBlacklist: listEmailBlacklist(),
     resendConfigured: Boolean(process.env.RESEND_API_KEY && process.env.RESEND_API_KEY.trim()),
     webhookConfigured: Boolean(process.env.RESEND_WEBHOOK_SECRET && process.env.RESEND_WEBHOOK_SECRET.trim()),
     unsubscribeSecretConfigured: Boolean(process.env.UNSUBSCRIBE_SECRET && process.env.UNSUBSCRIBE_SECRET.trim()),
     defaultFromEmail: REQUIRED_FROM_EMAIL,
     defaultReplyTo: REQUIRED_REPLY_TO_EMAIL,
   });
+});
+
+// Email Blacklist & Pre-Dispatch Spam/Bounce Hygiene Routes
+app.get('/api/admin/newsletter/blacklist', (_req, res) => {
+  res.json({ blacklist: listEmailBlacklist() });
+});
+
+app.post('/api/admin/newsletter/blacklist', (req, res) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const rawInput =
+    typeof body.rawInput === 'string'
+      ? body.rawInput
+      : typeof body.pattern === 'string'
+      ? body.pattern
+      : Array.isArray(body.patterns)
+      ? body.patterns.map(String).join('\n')
+      : '';
+  const reason = String(body.reason ?? '').trim().slice(0, 240);
+  const source = String(body.source ?? 'Admin Blacklist').trim().slice(0, 120) || 'Admin Blacklist';
+
+  const parsed = parseBlacklistInput(rawInput);
+  if (parsed.valid.length === 0) {
+    res.status(400).json({
+      error:
+        parsed.invalid[0]?.error ||
+        'Provide at least one valid email address or domain (e.g. spam@example.com or @bad-domain.com).',
+      invalid: parsed.invalid,
+    });
+    return;
+  }
+
+  const result = addEmailBlacklistEntries(parsed.valid, reason, source);
+  broadcastEvent('newsletter_updated', { emailBlacklist: result.blacklist });
+  res.status(201).json({
+    added: result.added,
+    skippedDuplicate: result.skippedDuplicate,
+    invalid: parsed.invalid,
+    blacklist: result.blacklist,
+    message: `Added ${result.added} blacklist entr${result.added === 1 ? 'y' : 'ies'}${
+      result.skippedDuplicate > 0 ? ` (${result.skippedDuplicate} already listed)` : ''
+    }${parsed.invalid.length > 0 ? `, ${parsed.invalid.length} invalid skipped` : ''}.`,
+  });
+});
+
+app.delete('/api/admin/newsletter/blacklist/:id', (req, res) => {
+  const result = deleteEmailBlacklistEntry(req.params.id);
+  if (!result.deleted) {
+    res.status(404).json({ error: 'Blacklist entry not found.' });
+    return;
+  }
+  broadcastEvent('newsletter_updated', { emailBlacklist: result.blacklist });
+  res.json({
+    ok: true,
+    blacklist: result.blacklist,
+    message: 'Removed entry from email blacklist.',
+  });
+});
+
+app.post('/api/admin/newsletter/subscribers/bulk-suppress', (req, res) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const subscriberIds = Array.isArray(body.subscriberIds)
+    ? body.subscriberIds.map(String).filter(Boolean).slice(0, 2000)
+    : [];
+  const actionRaw = String(body.action ?? 'bounced').trim().toLowerCase();
+  const action: 'bounced' | 'unsubscribed' | 'delete' =
+    actionRaw === 'delete'
+      ? 'delete'
+      : actionRaw === 'unsubscribed'
+      ? 'unsubscribed'
+      : 'bounced';
+  const reason =
+    String(body.reason ?? 'Flagged by pre-dispatch spam & bounce check').trim().slice(0, 240);
+  const addToBlacklist = Boolean(body.addToBlacklist);
+
+  if (subscriberIds.length === 0) {
+    res.status(400).json({ error: 'Select at least one subscriber ID to suppress.' });
+    return;
+  }
+
+  let blacklist = listEmailBlacklist();
+  if (addToBlacklist) {
+    const allSubs = listNewsletterSubscribers();
+    const idSet = new Set(subscriberIds);
+    const matchingEmails = allSubs
+      .filter((s) => idSet.has(s.id))
+      .map((s) => ({ pattern: s.email.trim().toLowerCase(), matchType: 'email' as const }));
+    if (matchingEmails.length > 0) {
+      blacklist = addEmailBlacklistEntries(matchingEmails, reason, 'Pre-Dispatch Quarantine').blacklist;
+    }
+  }
+
+  const result = bulkSuppressSubscribers(subscriberIds, action, reason);
+  broadcastEvent('newsletter_updated', {
+    subscribers: result.subscribers,
+    emailBlacklist: blacklist,
+  });
+
+  res.json({
+    updatedCount: result.updatedCount,
+    subscribers: result.subscribers,
+    blacklist,
+    message:
+      action === 'delete'
+        ? `Deleted ${result.updatedCount} flagged subscriber${result.updatedCount === 1 ? '' : 's'}.`
+        : `Quarantined ${result.updatedCount} flagged subscriber${result.updatedCount === 1 ? '' : 's'} as "${action}"${
+            addToBlacklist ? ' and added to blacklist' : ''
+          }.`,
+  });
+});
+
+app.post('/api/admin/newsletter/pre-dispatch-check', async (req, res) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const audienceTag = String(body.audienceTag ?? '').trim().toLowerCase().slice(0, 64);
+  const checkMx = body.checkMx !== false;
+
+  const recipients = listActiveSendableSubscribers(audienceTag);
+  const blacklist = listEmailBlacklist();
+
+  const mxResults = new Map<string, MxCheckResult>();
+  if (checkMx && recipients.length > 0) {
+    const domainsToCheck = extractDomainsForMxLookup(recipients, 40);
+    const CONCURRENCY = 6;
+    for (let i = 0; i < domainsToCheck.length; i += CONCURRENCY) {
+      const slice = domainsToCheck.slice(i, i + CONCURRENCY);
+      const settled = await Promise.all(
+        slice.map(async (domain) => {
+          const lookup = await queryDnsRecords(domain, 'MX');
+          return {
+            domain,
+            hasMx: lookup.records.length > 0,
+            records: lookup.records,
+            error: lookup.error,
+          };
+        })
+      );
+      for (const item of settled) {
+        // Only treat lookup errors as missing MX when there's no transient resolver failure
+        if (item.error && !item.hasMx) {
+          mxResults.set(item.domain, { domain: item.domain, hasMx: true, error: item.error });
+        } else {
+          mxResults.set(item.domain, item);
+        }
+      }
+    }
+  }
+
+  const subject = String(body.subject ?? '').trim();
+  const bodyText = String(body.bodyText ?? '').trim();
+  const spamContent =
+    subject || bodyText
+      ? inspectEmailSpamRisk({
+          subject,
+          previewText: String(body.previewText ?? '').trim(),
+          bodyText,
+          ctaLabel: String(body.ctaLabel ?? '').trim(),
+          ctaUrl: String(body.ctaUrl ?? '').trim(),
+          physicalAddress: String(body.physicalAddress ?? '').trim(),
+          fromEmail: String(body.fromEmail ?? '').trim(),
+          replyTo: String(body.replyTo ?? '').trim(),
+        })
+      : null;
+
+  const report = evaluateRecipientsPreDispatch({
+    recipients,
+    blacklist,
+    audienceTag,
+    mxResults: checkMx ? mxResults : undefined,
+    mxChecked: checkMx,
+    contentSpamScore: spamContent?.score,
+    contentSpamStatus: spamContent?.status,
+  });
+
+  res.json({ report, blacklist });
 });
 
 // Structured Email Waves (permanent DB cohorts)
@@ -1903,9 +2091,31 @@ app.post('/api/admin/newsletter/campaigns/prepare', (req, res) => {
     return;
   }
 
-  const recipients = listActiveSendableSubscribers(parsed.audienceTag);
-  if (recipients.length === 0) {
+  const rawRecipients = listActiveSendableSubscribers(parsed.audienceTag);
+  if (rawRecipients.length === 0) {
     res.status(400).json({ error: 'No active subscribed contacts matched your audience filter.' });
+    return;
+  }
+
+  const excludeFlagged = (req.body as Record<string, unknown> | undefined)?.excludeFlagged !== false;
+  const blacklist = listEmailBlacklist();
+  const preCheck = evaluateRecipientsPreDispatch({
+    recipients: rawRecipients,
+    blacklist,
+    audienceTag: parsed.audienceTag,
+  });
+  const blockedIdSet = new Set(preCheck.blockedRecipientIds);
+  const recipients = excludeFlagged
+    ? rawRecipients.filter((r) => !blockedIdSet.has(r.id))
+    : rawRecipients;
+  const preDispatchExcludedCount = rawRecipients.length - recipients.length;
+
+  if (recipients.length === 0) {
+    res.status(400).json({
+      error: `All ${rawRecipients.length} active recipients were flagged by the pre-dispatch spam & bounce check (invalid syntax, disposable domains, or blacklisted). Review or clean your list before sending.`,
+      preDispatchExcludedCount,
+      preCheckCounts: preCheck.counts,
+    });
     return;
   }
 
@@ -1932,6 +2142,7 @@ app.post('/api/admin/newsletter/campaigns/prepare', (req, res) => {
     campaign,
     recipientIds: recipients.map((r) => r.id),
     totalRecipients: recipients.length,
+    preDispatchExcludedCount,
   });
 });
 
@@ -1960,8 +2171,16 @@ app.post('/api/admin/newsletter/campaigns/send-batch', async (req, res) => {
     return;
   }
 
-  // Re-check hard SQL suppression immediately before sending each batch
-  const activeBatch = listActiveSendableSubscribers(parsed.audienceTag, recipientIds);
+  // Re-check hard SQL suppression + pre-dispatch hygiene immediately before sending each batch
+  const excludeFlagged = body.excludeFlagged !== false;
+  const activeBatchRaw = listActiveSendableSubscribers(parsed.audienceTag, recipientIds);
+  const blacklistIndex = buildBlacklistIndex(listEmailBlacklist());
+  const activeBatch = excludeFlagged
+    ? activeBatchRaw.filter((s) => {
+        const flagged = evaluateSingleRecipientPreDispatch(s, blacklistIndex);
+        return !(flagged && flagged.severity === 'block');
+      })
+    : activeBatchRaw;
   const suppressedSkipped = recipientIds.length - activeBatch.length;
 
   if (activeBatch.length === 0) {
@@ -2076,17 +2295,28 @@ app.post('/api/admin/newsletter/send', async (req, res) => {
     return;
   }
 
+  const excludeFlagged = (req.body as Record<string, unknown> | undefined)?.excludeFlagged !== false;
+  const blacklistIndex = buildBlacklistIndex(listEmailBlacklist());
   const recipients =
     parsed.mode === 'test'
       ? parsedSeeds.valid.map((email) => ({ id: 'test', email, name: 'Inbox Placement Test' }))
-      : listActiveSendableSubscribers(parsed.audienceTag).map((s) => ({
-          id: s.id,
-          email: s.email,
-          name: s.name,
-        }));
+      : listActiveSendableSubscribers(parsed.audienceTag)
+          .filter((s) => {
+            if (!excludeFlagged) return true;
+            const flagged = evaluateSingleRecipientPreDispatch(s, blacklistIndex);
+            return !(flagged && flagged.severity === 'block');
+          })
+          .map((s) => ({
+            id: s.id,
+            email: s.email,
+            name: s.name,
+          }));
 
   if (recipients.length === 0) {
-    res.status(400).json({ error: 'No active subscribed contacts found. Add subscribers first.' });
+    res.status(400).json({
+      error:
+        'No eligible active subscribed contacts remain after suppression and pre-dispatch hygiene checks.',
+    });
     return;
   }
 
@@ -2215,6 +2445,7 @@ async function processDripWave(dripId: string, allowPaused = false) {
       items.map((i) => i.subscriberId)
     );
     const activeById = new Map(activeSubscribers.map((s) => [s.id, s]));
+    const blacklistIndex = buildBlacklistIndex(listEmailBlacklist());
 
     const toSend: Array<{ itemId: string; id: string; email: string; name: string; waveKey: string }> = [];
     const outcomes: Array<{
@@ -2232,6 +2463,15 @@ async function processDripWave(dripId: string, allowPaused = false) {
           errorMessage: 'Unsubscribed, suppressed, or excluded by audience filter',
         });
       } else {
+        const flagged = evaluateSingleRecipientPreDispatch(active, blacklistIndex);
+        if (flagged && flagged.severity === 'block') {
+          outcomes.push({
+            itemId: item.id,
+            status: 'skipped',
+            errorMessage: formatPreDispatchBlockReason(flagged),
+          });
+          continue;
+        }
         const subWave =
           item.waveKey ||
           (active.tags ?? []).find((t) => /^wave[-_]\d+$/i.test(t)) ||
@@ -2409,9 +2649,29 @@ app.post('/api/admin/newsletter/drip', (req, res) => {
   );
   const orderByWaves = Boolean(body.orderByWaves);
 
-  let recipients = listActiveSendableSubscribers(parsed.audienceTag);
-  if (recipients.length === 0) {
+  const rawRecipients = listActiveSendableSubscribers(parsed.audienceTag);
+  if (rawRecipients.length === 0) {
     res.status(400).json({ error: 'No active subscribed contacts matched your audience filter.' });
+    return;
+  }
+
+  const excludeFlagged = body.excludeFlagged !== false;
+  const preCheck = evaluateRecipientsPreDispatch({
+    recipients: rawRecipients,
+    blacklist: listEmailBlacklist(),
+    audienceTag: parsed.audienceTag,
+  });
+  const blockedIdSet = new Set(preCheck.blockedRecipientIds);
+  let recipients = excludeFlagged
+    ? rawRecipients.filter((r) => !blockedIdSet.has(r.id))
+    : rawRecipients;
+  const preDispatchExcludedCount = rawRecipients.length - recipients.length;
+
+  if (recipients.length === 0) {
+    res.status(400).json({
+      error: `All ${rawRecipients.length} active recipients were flagged by the pre-dispatch spam & bounce check (invalid syntax, disposable domains, or blacklisted). Clean or review flagged emails before queuing.`,
+      preDispatchExcludedCount,
+    });
     return;
   }
 
@@ -2451,7 +2711,7 @@ app.post('/api/admin/newsletter/drip', (req, res) => {
       id: s.id,
       email: s.email,
       name: s.name,
-      waveKey: parsed.audienceTag || getRecipientWave(s.tags ?? ''),
+      waveKey: parsed.audienceTag || getRecipientWave(s.tags ?? []),
     }))
   );
 
@@ -2465,13 +2725,19 @@ app.post('/api/admin/newsletter/drip', (req, res) => {
     void processDripWave(drip.id);
   }
 
+  const excludedNote =
+    preDispatchExcludedCount > 0
+      ? ` (${preDispatchExcludedCount} flagged email${preDispatchExcludedCount === 1 ? '' : 's'} auto-excluded by pre-dispatch check)`
+      : '';
+
   res.status(201).json({
     drip,
     dripCampaigns,
+    preDispatchExcludedCount,
     message:
       startDelayMinutes === 0
-        ? `Scheduled batch automation for ${recipients.length} recipients (${waveSize}/batch every ${intervalMinutes}m). Launching Batch 1 now.`
-        : `Scheduled batch automation for ${recipients.length} recipients (${waveSize}/batch every ${intervalMinutes}m, starting in ${startDelayMinutes}m).`,
+        ? `Scheduled batch automation for ${recipients.length} recipients (${waveSize}/batch every ${intervalMinutes}m)${excludedNote}. Launching Batch 1 now.`
+        : `Scheduled batch automation for ${recipients.length} recipients (${waveSize}/batch every ${intervalMinutes}m, starting in ${startDelayMinutes}m)${excludedNote}.`,
   });
 });
 

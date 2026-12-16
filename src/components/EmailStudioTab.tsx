@@ -28,11 +28,13 @@ import {
 } from 'lucide-react';
 import { EmailPreviewModal } from './EmailPreviewModal';
 import { EmailWavePlanner } from './EmailWavePlanner';
+import { PreDispatchCheckPanel } from './PreDispatchCheckPanel';
 import type {
   ClaimantSessionRecord,
   DeliverabilityReport,
   DripCampaignRecord,
   DripQueueItemRecord,
+  EmailBlacklistEntry,
   EmailWaveRecord,
   NewsletterCampaignRecord,
   NewsletterSendLogRecord,
@@ -42,6 +44,10 @@ import type {
   SubscriberStatus,
 } from '../types/portal';
 import {
+  evaluateRecipientsPreDispatch,
+  filterAudienceSubscribers,
+} from '../utils/preDispatchCheck';
+import {
   BATCH_AUTOMATION_PRESETS,
   buildResendEmailPayload,
   buildSendLogsCsv,
@@ -50,6 +56,7 @@ import {
   CLAIM_NOTIFICATION_PRESET,
   computeDripScheduleSummary,
   EMAIL_TEMPLATE_VARIABLES,
+  formatCountdownMs,
   inspectEmailSpamRisk,
   REQUIRED_FROM_EMAIL,
   REQUIRED_FROM_NAME,
@@ -280,7 +287,21 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
   const [inspectedDripItems, setInspectedDripItems] = useState<DripQueueItemRecord[]>([]);
   const [loadingDripItems, setLoadingDripItems] = useState(false);
   const [isTickingDrips, setIsTickingDrips] = useState(false);
+  const [liveNowMs, setLiveNowMs] = useState(() => Date.now());
   const composerSectionRef = useRef<HTMLElement | null>(null);
+
+  const hasActiveScheduledQueues = useMemo(
+    () =>
+      dripCampaigns.some((d) => d.status === 'scheduled' || d.status === 'sending'),
+    [dripCampaigns]
+  );
+
+  useEffect(() => {
+    if (!hasActiveScheduledQueues) return;
+    setLiveNowMs(Date.now());
+    const id = window.setInterval(() => setLiveNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [hasActiveScheduledQueues]);
   const [testEmailInput, setTestEmailInput] = useState(
     adminAlertEmail && adminAlertEmail.includes('@') && adminAlertEmail !== 'alerts@loveportal.org'
       ? adminAlertEmail
@@ -340,6 +361,30 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
   const [copiedDnsId, setCopiedDnsId] = useState<string | null>(null);
   const [lastTestedSeeds, setLastTestedSeeds] = useState<string[]>([]);
 
+  // Pre-Dispatch Spam & Bounce Check + Persistent Blacklist state
+  const [emailBlacklist, setEmailBlacklist] = useState<EmailBlacklistEntry[]>([]);
+  const [excludeFlaggedBeforeDispatch, setExcludeFlaggedBeforeDispatch] = useState(true);
+
+  useEffect(() => {
+    let active = true;
+    const loadBlacklist = async () => {
+      try {
+        const res = await authedFetch('/api/admin/newsletter/blacklist');
+        if (!res.ok) return;
+        const { ok, data } = await readApiJson<{ blacklist?: EmailBlacklistEntry[] }>(res);
+        if (active && ok && Array.isArray(data.blacklist)) {
+          setEmailBlacklist(data.blacklist);
+        }
+      } catch {
+        // Non-blocking background load
+      }
+    };
+    void loadBlacklist();
+    return () => {
+      active = false;
+    };
+  }, [adminToken]);
+
   // ---------------------------------------------------------------------------
   // Derived Import Plans & Preview Data
   // ---------------------------------------------------------------------------
@@ -371,24 +416,37 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
   const singleSyntaxValid = singleNormalized ? isValidSubscriberEmail(singleNormalized) : false;
   const singleExistingStatus = singleNormalized ? existingStatusByEmail.get(singleNormalized) : undefined;
 
-  // Target audience count (excluding suppressed)
-  const targetAudienceCount = useMemo(() => {
-    return subscribers.filter((s) => {
-      if (s.status !== 'subscribed') return false;
-      if (audienceTag && !(s.tags ?? []).includes(audienceTag)) return false;
-      return true;
-    }).length;
-  }, [subscribers, audienceTag]);
+  // Target audience count (excluding suppressed) + live pre-dispatch hygiene summary
+  const targetAudienceSubscribers = useMemo(
+    () => filterAudienceSubscribers(subscribers, audienceTag),
+    [subscribers, audienceTag]
+  );
+
+  const targetAudienceCount = targetAudienceSubscribers.length;
+
+  const livePreDispatchSummary = useMemo(
+    () =>
+      evaluateRecipientsPreDispatch({
+        recipients: targetAudienceSubscribers,
+        blacklist: emailBlacklist,
+        audienceTag,
+      }),
+    [targetAudienceSubscribers, emailBlacklist, audienceTag]
+  );
+
+  const effectiveDispatchCount = excludeFlaggedBeforeDispatch
+    ? livePreDispatchSummary.cleanCount
+    : targetAudienceCount;
 
   const dripScheduleSummary = useMemo(
     () =>
       computeDripScheduleSummary(
-        targetAudienceCount,
+        effectiveDispatchCount,
         dripWaveSize,
         dripIntervalMinutes,
         dripStartDelayMinutes
       ),
-    [targetAudienceCount, dripWaveSize, dripIntervalMinutes, dripStartDelayMinutes]
+    [effectiveDispatchCount, dripWaveSize, dripIntervalMinutes, dripStartDelayMinutes]
   );
 
   const subdomainCheck = useMemo(() => validateSendingSubdomainEmail(campFromEmail), [campFromEmail]);
@@ -949,16 +1007,21 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
       reportComposerFeedback('Subject line and email body are required before sending.', 'error');
       return;
     }
-    if (targetAudienceCount === 0) {
+    if (effectiveDispatchCount === 0) {
       reportComposerFeedback(
-        'No active subscribed recipients match the selected audience. Add or import subscribers first, or use Send Test (up to 5).',
+        targetAudienceCount > 0 && excludeFlaggedBeforeDispatch
+          ? `All ${targetAudienceCount} active recipients in this audience were flagged by the pre-dispatch spam & bounce check. Review or clean the flagged list before sending.`
+          : 'No active subscribed recipients match the selected audience. Add or import subscribers first, or use Send Test (up to 5).',
         'error'
       );
       return;
     }
-    if (targetAudienceCount > 500 && largeSendConfirmText.trim().toUpperCase() !== `SEND ${targetAudienceCount}`) {
+    if (
+      effectiveDispatchCount > 500 &&
+      largeSendConfirmText.trim().toUpperCase() !== `SEND ${effectiveDispatchCount}`
+    ) {
       reportComposerFeedback(
-        `Safety confirmation required: type "SEND ${targetAudienceCount}" before broadcasting to more than 500 subscribers.`,
+        `Safety confirmation required: type "SEND ${effectiveDispatchCount}" before broadcasting to more than 500 subscribers.`,
         'error'
       );
       return;
@@ -966,7 +1029,13 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
 
     setIsSending(true);
     setSendingMode('broadcast');
-    setSendProgress({ total: targetAudienceCount, processed: 0, sent: 0, failed: 0, suppressedSkipped: 0 });
+    setSendProgress({
+      total: effectiveDispatchCount,
+      processed: 0,
+      sent: 0,
+      failed: 0,
+      suppressedSkipped: 0,
+    });
     try {
       const prepRes = await authedFetch('/api/admin/newsletter/campaigns/prepare', {
         method: 'POST',
@@ -984,12 +1053,14 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
           physicalAddress: campPhysicalAddress,
           audienceTag,
           batchDelayMs,
+          excludeFlagged: excludeFlaggedBeforeDispatch,
         }),
       });
       const { ok: prepOk, data: prepData } = await readApiJson<{
         error?: string;
         campaignId?: string;
         recipientIds?: string[];
+        preDispatchExcludedCount?: number;
       }>(prepRes);
       if (!prepOk) {
         reportComposerFeedback(prepData.error || 'Could not initialize campaign.', 'error');
@@ -999,11 +1070,12 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
 
       const campaignId = String(prepData.campaignId);
       const recipientIds = (prepData.recipientIds || []) as string[];
+      const preDispatchExcluded = Number(prepData.preDispatchExcludedCount ?? 0);
       const total = recipientIds.length;
       let processed = 0;
       let sent = 0;
       let failed = 0;
-      let suppressedSkipped = 0;
+      let suppressedSkipped = preDispatchExcluded;
       let firstBatchError = '';
 
       for (let i = 0; i < recipientIds.length; i += 100) {
@@ -1029,6 +1101,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
             physicalAddress: campPhysicalAddress,
             audienceTag,
             batchDelayMs,
+            excludeFlagged: excludeFlaggedBeforeDispatch,
           }),
         });
         const { ok: batchOk, data: batchData } = await readApiJson<{
@@ -1097,19 +1170,21 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
       reportComposerFeedback('Subject line and email body are required before scheduling a drip queue.', 'error');
       return;
     }
-    if (targetAudienceCount === 0) {
+    if (effectiveDispatchCount === 0) {
       reportComposerFeedback(
-        'No active subscribed recipients match the selected audience. Add or import subscribers first.',
+        targetAudienceCount > 0 && excludeFlaggedBeforeDispatch
+          ? `All ${targetAudienceCount} active recipients were flagged by the pre-dispatch spam & bounce check. Review or clean flagged addresses before queuing.`
+          : 'No active subscribed recipients match the selected audience. Add or import subscribers first.',
         'error'
       );
       return;
     }
     if (
-      targetAudienceCount > 500 &&
-      largeSendConfirmText.trim().toUpperCase() !== `SEND ${targetAudienceCount}`
+      effectiveDispatchCount > 500 &&
+      largeSendConfirmText.trim().toUpperCase() !== `SEND ${effectiveDispatchCount}`
     ) {
       reportComposerFeedback(
-        `Safety confirmation required: type "SEND ${targetAudienceCount}" before queuing more than 500 subscribers.`,
+        `Safety confirmation required: type "SEND ${effectiveDispatchCount}" before queuing more than 500 subscribers.`,
         'error'
       );
       return;
@@ -1137,6 +1212,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
           intervalMinutes: dripIntervalMinutes,
           startDelayMinutes: dripStartDelayMinutes,
           orderByWaves: dripOrderByWaves,
+          excludeFlagged: excludeFlaggedBeforeDispatch,
         }),
       });
       const { ok, data } = await readApiJson<{
@@ -2460,50 +2536,103 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
               />
             </div>
 
+            {/* Pre-Dispatch Spam, Syntax, Disposable Domain & Blacklist Check */}
+            <PreDispatchCheckPanel
+              subscribers={subscribers}
+              setSubscribers={setSubscribers}
+              blacklist={emailBlacklist}
+              setBlacklist={setEmailBlacklist}
+              audienceTag={audienceTag}
+              draft={{
+                fromEmail: campFromEmail,
+                replyTo: campReplyTo,
+                subject: campSubject,
+                previewText: campPreviewText,
+                bodyText: campBodyText,
+                ctaLabel: campCtaLabel,
+                ctaUrl: campCtaUrl,
+                physicalAddress: campPhysicalAddress,
+              }}
+              excludeFlagged={excludeFlaggedBeforeDispatch}
+              setExcludeFlagged={setExcludeFlaggedBeforeDispatch}
+              authedFetch={authedFetch}
+              showStatusMessage={showStatusMessage}
+            />
+
             {/* Large Send Safety Confirmation (>500 recipients) */}
-            {targetAudienceCount > 500 && (
+            {effectiveDispatchCount > 500 && (
               <div className="p-3 rounded-md bg-amber-50 border border-amber-300 space-y-2 text-xs">
                 <div className="font-bold text-amber-950 flex items-center gap-1.5">
                   <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
-                  <span>Large Broadcast Confirmation ({targetAudienceCount} active subscribers)</span>
+                  <span>Large Broadcast Confirmation ({effectiveDispatchCount} clean subscribers)</span>
                 </div>
                 <p className="text-[11px] text-amber-900">
-                  Type <code>SEND {targetAudienceCount}</code> below to unlock the bulk dispatch button.
+                  Type <code>SEND {effectiveDispatchCount}</code> below to unlock the bulk dispatch button.
                 </p>
                 <input
                   type="text"
                   value={largeSendConfirmText}
                   onChange={(e) => setLargeSendConfirmText(e.target.value)}
-                  placeholder={`Type SEND ${targetAudienceCount}`}
+                  placeholder={`Type SEND ${effectiveDispatchCount}`}
                   className="w-full sm:w-64 h-8 px-2.5 text-xs bg-white border border-amber-300 rounded font-mono"
                 />
               </div>
             )}
 
-            {/* Progress Bar for Batch Send */}
-            {sendProgress && (
-              <div className="p-3 rounded-md bg-blue-50 border border-blue-200 space-y-1.5 text-xs">
-                <div className="flex justify-between font-semibold text-[#0F2A44]">
-                  <span>
-                    Dispatching Batch Campaign: {sendProgress.processed} / {sendProgress.total}
-                  </span>
-                  <span className="tabular-nums">
-                    {sendProgress.sent} sent · {sendProgress.failed} failed
-                  </span>
+            {/* Smooth Animated Progress Bar for Active Batch Send */}
+            {sendProgress && (() => {
+              const sentPct = Math.min(
+                100,
+                (sendProgress.sent / Math.max(1, sendProgress.total)) * 100
+              );
+              const failedPct = Math.min(
+                100 - sentPct,
+                (sendProgress.failed / Math.max(1, sendProgress.total)) * 100
+              );
+              const totalPct = Math.min(
+                100,
+                Math.round((sendProgress.processed / Math.max(1, sendProgress.total)) * 100)
+              );
+              return (
+                <div className="p-3 rounded-lg bg-gradient-to-r from-blue-50 to-slate-50 border border-blue-200 space-y-2 text-xs shadow-2xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2 font-semibold text-[#0F2A44]">
+                    <span className="inline-flex items-center gap-2">
+                      <span className="relative flex h-2.5 w-2.5">
+                        <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#0066CC] opacity-75" />
+                        <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-[#0066CC]" />
+                      </span>
+                      <span>
+                        Dispatching Batch Campaign: {sendProgress.processed.toLocaleString()} /{' '}
+                        {sendProgress.total.toLocaleString()} ({totalPct}%)
+                      </span>
+                    </span>
+                    <span className="tabular-nums text-[11px]">
+                      <strong className="text-emerald-700">{sendProgress.sent} sent</strong>
+                      {sendProgress.failed > 0 ? (
+                        <span className="text-red-700 ml-2">{sendProgress.failed} failed</span>
+                      ) : null}
+                      {sendProgress.suppressedSkipped > 0 ? (
+                        <span className="text-amber-700 ml-2">
+                          {sendProgress.suppressedSkipped} suppressed skipped
+                        </span>
+                      ) : null}
+                    </span>
+                  </div>
+                  <div className="w-full h-2.5 bg-blue-100 rounded-full overflow-hidden flex">
+                    <div
+                      className="h-full bg-gradient-to-r from-[#0F2A44] via-[#0066CC] to-[#2B6CB0] wave-progress-fill wave-progress-stripes wave-progress-shimmer"
+                      style={{ width: `${Math.max(sentPct, totalPct > 0 ? 2 : 0)}%` }}
+                    />
+                    {failedPct > 0 && (
+                      <div
+                        className="h-full bg-rose-500 wave-progress-fill"
+                        style={{ width: `${failedPct}%` }}
+                      />
+                    )}
+                  </div>
                 </div>
-                <div className="w-full h-2 bg-blue-100 rounded-full overflow-hidden">
-                  <div
-                    className="h-full bg-[#0F2A44] transition-all"
-                    style={{
-                      width: `${Math.min(
-                        100,
-                        Math.round((sendProgress.processed / Math.max(1, sendProgress.total)) * 100)
-                      )}%`,
-                    }}
-                  />
-                </div>
-              </div>
-            )}
+              );
+            })()}
 
             {composerStatus && (
               <div
@@ -2564,34 +2693,38 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                     type="button"
                     disabled={
                       isSending ||
-                      targetAudienceCount === 0 ||
+                      effectiveDispatchCount === 0 ||
                       !subdomainCheck.ok ||
-                      (targetAudienceCount > 500 &&
-                        largeSendConfirmText.trim().toUpperCase() !== `SEND ${targetAudienceCount}`)
+                      (effectiveDispatchCount > 500 &&
+                        largeSendConfirmText.trim().toUpperCase() !== `SEND ${effectiveDispatchCount}`)
                     }
                     onClick={handleScheduleDrip}
                     className="h-9 px-4 text-xs font-semibold rounded bg-[#0F2A44] text-white hover:bg-[#163b5f] disabled:opacity-50 whitespace-nowrap cursor-pointer"
                   >
                     {isSending && sendingMode === 'drip'
                       ? 'Scheduling Batches...'
-                      : `Start Batch Automation (${targetAudienceCount} Active)`}
+                      : excludeFlaggedBeforeDispatch && livePreDispatchSummary.blockedCount > 0
+                      ? `Start Batch Automation (${effectiveDispatchCount} Clean)`
+                      : `Start Batch Automation (${effectiveDispatchCount} Active)`}
                   </button>
                 ) : (
                   <button
                     type="button"
                     disabled={
                       isSending ||
-                      targetAudienceCount === 0 ||
+                      effectiveDispatchCount === 0 ||
                       !subdomainCheck.ok ||
-                      (targetAudienceCount > 500 &&
-                        largeSendConfirmText.trim().toUpperCase() !== `SEND ${targetAudienceCount}`)
+                      (effectiveDispatchCount > 500 &&
+                        largeSendConfirmText.trim().toUpperCase() !== `SEND ${effectiveDispatchCount}`)
                     }
                     onClick={handleBulkBroadcast}
                     className="h-9 px-4 text-xs font-semibold rounded bg-[#0F2A44] text-white hover:bg-[#163b5f] disabled:opacity-50 whitespace-nowrap cursor-pointer"
                   >
                     {isSending && sendingMode === 'broadcast'
                       ? 'Sending Batches...'
-                      : `Send Campaign (${targetAudienceCount} Active)`}
+                      : excludeFlaggedBeforeDispatch && livePreDispatchSummary.blockedCount > 0
+                      ? `Send Campaign (${effectiveDispatchCount} Clean)`
+                      : `Send Campaign (${effectiveDispatchCount} Active)`}
                   </button>
                 )}
               </div>
@@ -3113,25 +3246,125 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                     </div>
                   )}
 
-                  <div className="space-y-1">
-                    <div className="flex flex-wrap justify-between text-[11px] tabular-nums text-slate-600">
-                      <span>
-                        <strong className="text-emerald-700">{drip.sentCount}</strong> sent ·{' '}
-                        <strong>{drip.queuedCount}</strong> queued
-                        {drip.failedCount > 0 ? ` · ${drip.failedCount} failed` : ''}
-                        {drip.skippedCount > 0 ? ` · ${drip.skippedCount} skipped` : ''}
-                      </span>
-                      <span>
-                        {processed} / {drip.totalRecipients} ({pct}%)
-                      </span>
-                    </div>
-                    <div className="w-full h-1.5 bg-slate-100 rounded-full overflow-hidden">
-                      <div
-                        className="h-full bg-[#0F2A44] transition-all"
-                        style={{ width: `${pct}%` }}
-                      />
-                    </div>
-                  </div>
+                  {(() => {
+                    const total = Math.max(1, drip.totalRecipients);
+                    const sentPct = Math.min(100, (drip.sentCount / total) * 100);
+                    const skippedPct = Math.min(100 - sentPct, (drip.skippedCount / total) * 100);
+                    const failedPct = Math.min(
+                      100 - sentPct - skippedPct,
+                      (drip.failedCount / total) * 100
+                    );
+                    const isSendingNow = drip.status === 'sending' || busy;
+                    const isActiveScheduled = drip.status === 'scheduled' && drip.queuedCount > 0;
+                    const inFlightPct =
+                      isSendingNow && drip.queuedCount > 0
+                        ? Math.min(
+                            100 - sentPct - skippedPct - failedPct,
+                            Math.max(4, (Math.min(drip.waveSize, drip.queuedCount) / total) * 100)
+                          )
+                        : 0;
+                    const countdownText =
+                      isActiveScheduled && drip.nextRunAt
+                        ? formatCountdownMs(drip.nextRunAt, liveNowMs)
+                        : '';
+                    const totalBatchesEst = Math.max(
+                      1,
+                      Math.ceil(drip.totalRecipients / Math.max(1, drip.waveSize))
+                    );
+
+                    return (
+                      <div className="space-y-1.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] tabular-nums text-slate-600">
+                          <span className="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                            {(isSendingNow || isActiveScheduled) && (
+                              <span className="relative flex h-2 w-2 shrink-0">
+                                <span
+                                  className={`animate-ping absolute inline-flex h-full w-full rounded-full opacity-75 ${
+                                    isSendingNow ? 'bg-emerald-500' : 'bg-[#0066CC]'
+                                  }`}
+                                />
+                                <span
+                                  className={`relative inline-flex rounded-full h-2 w-2 ${
+                                    isSendingNow ? 'bg-emerald-600' : 'bg-[#0066CC]'
+                                  }`}
+                                />
+                              </span>
+                            )}
+                            <span>
+                              <strong className="text-emerald-700">
+                                {drip.sentCount.toLocaleString()}
+                              </strong>{' '}
+                              sent ·{' '}
+                              <strong>{drip.queuedCount.toLocaleString()}</strong> queued
+                              {drip.failedCount > 0 ? ` · ${drip.failedCount} failed` : ''}
+                              {drip.skippedCount > 0 ? ` · ${drip.skippedCount} skipped` : ''}
+                            </span>
+                            {isSendingNow && (
+                              <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 font-semibold text-[10px]">
+                                Dispatching batch {Math.min(totalBatchesEst, drip.wavesCompleted + 1)} of {totalBatchesEst}...
+                              </span>
+                            )}
+                            {!isSendingNow && countdownText && (
+                              <span className="px-1.5 py-0.5 rounded bg-blue-50 text-[#0F2A44] border border-blue-200 font-semibold text-[10px]">
+                                Next batch in {countdownText}
+                              </span>
+                            )}
+                          </span>
+                          <span className="font-semibold text-slate-800">
+                            {processed.toLocaleString()} / {drip.totalRecipients.toLocaleString()} ({pct}%)
+                          </span>
+                        </div>
+
+                        {/* Smooth Multi-Segment Animated Progress Bar */}
+                        <div
+                          className="w-full h-2.5 bg-slate-100 rounded-full overflow-hidden flex border border-slate-200/70"
+                          role="progressbar"
+                          aria-valuenow={pct}
+                          aria-valuemin={0}
+                          aria-valuemax={100}
+                        >
+                          {sentPct > 0 && (
+                            <div
+                              className={`h-full wave-progress-fill ${
+                                drip.status === 'completed'
+                                  ? 'bg-emerald-500'
+                                  : isSendingNow
+                                  ? 'bg-gradient-to-r from-emerald-600 via-emerald-500 to-teal-500 wave-progress-stripes wave-progress-shimmer'
+                                  : isActiveScheduled
+                                  ? 'bg-gradient-to-r from-[#0F2A44] via-[#0066CC] to-[#2B6CB0] wave-progress-shimmer'
+                                  : 'bg-[#0F2A44]'
+                              }`}
+                              style={{ width: `${sentPct}%` }}
+                            />
+                          )}
+                          {inFlightPct > 0 && (
+                            <div
+                              className="h-full bg-sky-400/90 wave-progress-fill wave-progress-stripes"
+                              style={{ width: `${inFlightPct}%` }}
+                            />
+                          )}
+                          {skippedPct > 0 && (
+                            <div
+                              className="h-full bg-amber-400 wave-progress-fill"
+                              style={{ width: `${skippedPct}%` }}
+                            />
+                          )}
+                          {failedPct > 0 && (
+                            <div
+                              className="h-full bg-rose-500 wave-progress-fill"
+                              style={{ width: `${failedPct}%` }}
+                            />
+                          )}
+                          {isActiveScheduled && sentPct === 0 && inFlightPct === 0 && (
+                            <div
+                              className="h-full bg-[#0066CC]/35 wave-progress-fill wave-progress-shimmer"
+                              style={{ width: '6%' }}
+                            />
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })()}
 
                   {drip.lastError && (
                     <div className="text-[11px] text-red-700 bg-red-50 border border-red-200 rounded px-2.5 py-1">

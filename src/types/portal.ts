@@ -331,3 +331,61 @@ export interface DeliverabilityReport {
   resendDomainRegion?: string;
   checks: DeliverabilityCheckItem[];
 }
+
+export type EmailBlacklistMatchType = 'email' | 'domain';
+
+export interface EmailBlacklistEntry {
+  id: string;
+  pattern: string;
+  matchType: EmailBlacklistMatchType;
+  reason: string;
+  source: string;
+  createdAt: string;
+}
+
+export type PreDispatchFlagCategory =
+  | 'invalid_syntax'
+  | 'disposable_domain'
+  | 'blacklisted'
+  | 'no_mx_record'
+  | 'suppressed_status'
+  | 'domain_typo';
+
+export interface PreDispatchFlaggedItem {
+  subscriberId: string;
+  email: string;
+  name: string;
+  waveTag: string;
+  categories: PreDispatchFlagCategory[];
+  severity: 'block' | 'warn';
+  reasons: string[];
+  suggestedFix?: string;
+}
+
+export interface PreDispatchCheckCounts {
+  invalidSyntax: number;
+  disposableDomain: number;
+  blacklisted: number;
+  noMxRecord: number;
+  suppressedStatus: number;
+  domainTypo: number;
+}
+
+export interface PreDispatchCheckReport {
+  checkedAt: string;
+  audienceTag: string;
+  totalScanned: number;
+  cleanCount: number;
+  flaggedCount: number;
+  blockedCount: number;
+  warningCount: number;
+  counts: PreDispatchCheckCounts;
+  mxChecked: boolean;
+  mxDomainsChecked: number;
+  flaggedItems: PreDispatchFlaggedItem[];
+  cleanRecipientIds: string[];
+  blockedRecipientIds: string[];
+  contentSpamScore?: number;
+  contentSpamStatus?: 'pass' | 'warn' | 'fail';
+}
+

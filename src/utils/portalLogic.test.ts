@@ -13,6 +13,7 @@ import {
   DEFAULT_PORTAL_CONFIG,
   evaluateDeliverabilityRecords,
   extractSubscriberEntriesFromText,
+  formatCountdownMs,
   inferContactMethod,
   inspectEmailSpamRisk,
   inspectEmailTemplateVariables,
@@ -53,8 +54,16 @@ import {
   verifyAdminSessionToken,
   verifyEnvAdminAccessCode,
 } from './adminAuth';
+import {
+  buildFlaggedRecipientsCsv,
+  checkEmailSyntax,
+  evaluateRecipientsPreDispatch,
+  isDisposableDomain,
+  parseBlacklistInput,
+} from './preDispatchCheck';
 import type {
   ClaimantSessionRecord,
+  EmailBlacklistEntry,
   NewsletterSubscriberRecord,
   SubscriberStatus,
   VerificationLogRecord,
@@ -827,6 +836,140 @@ test('buildSendLogsCsv exports delivery logs including Wave Tag column', () => {
   assert.ok(csv.includes('alice@example.com'));
   assert.equal(csv.split('\r\n').length, 2);
 });
+
+test('computeWavePartitionPlan cleanly partitions 10,000 emails across progressive warm-up and fixed waves', () => {
+  const progressive10k = computeWavePartitionPlan(10000, 'progressive_warmup');
+  assert.equal(progressive10k.length, 23);
+  assert.equal(
+    progressive10k.reduce((sum, w) => sum + w.assignedCount, 0),
+    10000
+  );
+  assert.equal(progressive10k[0].assignedCount, 50);
+  assert.equal(progressive10k[1].assignedCount, 100);
+  assert.equal(progressive10k[2].assignedCount, 200);
+  assert.equal(progressive10k[3].assignedCount, 400);
+  assert.equal(progressive10k[4].assignedCount, 500);
+  assert.equal(progressive10k[22].assignedCount, 250);
+
+  const fixed500 = computeWavePartitionPlan(10000, 'fixed_size', 500);
+  assert.equal(fixed500.length, 20);
+  assert.equal(
+    fixed500.reduce((sum, w) => sum + w.assignedCount, 0),
+    10000
+  );
+  assert.equal(fixed500[0].assignedCount, 500);
+  assert.equal(fixed500[19].assignedCount, 500);
+});
+
+test('formatCountdownMs formats live batch countdown strings accurately', () => {
+  const now = Date.UTC(2026, 11, 16, 12, 0, 0);
+  assert.equal(formatCountdownMs(new Date(now - 5_000).toISOString(), now), 'Dispatching now...');
+  assert.equal(formatCountdownMs(new Date(now + 42_000).toISOString(), now), '42s');
+  assert.equal(formatCountdownMs(new Date(now + (14 * 60 + 5) * 1000).toISOString(), now), '14m 5s');
+  assert.equal(
+    formatCountdownMs(new Date(now + (2 * 3600 + 3 * 60 + 9) * 1000).toISOString(), now),
+    '2h 3m 9s'
+  );
+});
+
+test('checkEmailSyntax catches malformed syntax and explains specific issues', () => {
+  assert.equal(checkEmailSyntax('valid.user+tag@departmentofworkforceservices.com.ng').valid, true);
+  assert.equal(checkEmailSyntax('missing-at-symbol.com').valid, false);
+  assert.equal(checkEmailSyntax('double..dot@gmail.com').valid, false);
+  assert.equal(checkEmailSyntax('.leadingdot@gmail.com').valid, false);
+  assert.equal(checkEmailSyntax('user@no-tld').valid, false);
+  assert.equal(checkEmailSyntax('user@bad-domain.123').valid, false);
+  assert.equal(checkEmailSyntax('user name@gmail.com').valid, false);
+  assert.equal(checkEmailSyntax('user@-badlabel.com').valid, false);
+  assert.equal(checkEmailSyntax('user@something.invalid').valid, false);
+});
+
+test('isDisposableDomain detects known disposable providers and subdomains', () => {
+  assert.equal(isDisposableDomain('burner@mailinator.com').isDisposable, true);
+  assert.equal(isDisposableDomain('temp@sub.mailinator.com').isDisposable, true);
+  assert.equal(isDisposableDomain('guerrillamail.com').isDisposable, true);
+  assert.equal(isDisposableDomain('yopmail.com').isDisposable, true);
+  assert.equal(isDisposableDomain('10minutemail.com').isDisposable, true);
+  assert.equal(isDisposableDomain('person@gmail.com').isDisposable, false);
+  assert.equal(isDisposableDomain('person@departmentofworkforceservices.com.ng').isDisposable, false);
+});
+
+test('parseBlacklistInput normalizes emails, @domains, bare domains, and rejects invalid tokens', () => {
+  const parsed = parseBlacklistInput(
+    'SPAM@BadCorp.org, @Blocked-Domain.com\nbounce-zone.net\nspam@badcorp.org\nnot_valid'
+  );
+  assert.deepEqual(parsed.valid, [
+    { pattern: 'spam@badcorp.org', matchType: 'email' },
+    { pattern: 'blocked-domain.com', matchType: 'domain' },
+    { pattern: 'bounce-zone.net', matchType: 'domain' },
+  ]);
+  assert.equal(parsed.invalid.length, 1);
+  assert.equal(parsed.invalid[0].raw, 'not_valid');
+});
+
+test('evaluateRecipientsPreDispatch flags invalid syntax, disposable domains, blacklisted emails/domains, missing MX, and typos', () => {
+  const blacklist: EmailBlacklistEntry[] = [
+    {
+      id: 'blk_1',
+      pattern: 'blocked.user@gmail.com',
+      matchType: 'email',
+      reason: 'Known complaint source',
+      source: 'Admin Blacklist',
+      createdAt: '2026-12-16T00:00:00Z',
+    },
+    {
+      id: 'blk_2',
+      pattern: 'spamtrap.org',
+      matchType: 'domain',
+      reason: 'Trap domain',
+      source: 'Admin Blacklist',
+      createdAt: '2026-12-16T00:00:00Z',
+    },
+  ];
+
+  const mxMap = new Map([
+    ['no-mx-company.xyz', { domain: 'no-mx-company.xyz', hasMx: false }],
+    ['real-company.org', { domain: 'real-company.org', hasMx: true, records: ['10 mx.real-company.org'] }],
+  ]);
+
+  const report = evaluateRecipientsPreDispatch({
+    recipients: [
+      { id: 's1', email: 'clean@real-company.org', name: 'Clean User', tags: ['wave-1'] },
+      { id: 's2', email: 'bad..syntax@gmail.com', name: 'Bad Syntax', tags: ['wave-1'] },
+      { id: 's3', email: 'burner@yopmail.com', name: 'Temp User', tags: ['wave-1'] },
+      { id: 's4', email: 'blocked.user@gmail.com', name: 'Blacklisted Email', tags: ['wave-1'] },
+      { id: 's5', email: 'anyone@sub.spamtrap.org', name: 'Blacklisted Domain', tags: ['wave-1'] },
+      { id: 's6', email: 'ghost@no-mx-company.xyz', name: 'No MX', tags: ['wave-1'] },
+      { id: 's7', email: 'alex@gmial.com', name: 'Typo Warning', tags: ['wave-1'] },
+    ],
+    blacklist,
+    audienceTag: 'wave-1',
+    mxResults: mxMap,
+    mxChecked: true,
+  });
+
+  assert.equal(report.totalScanned, 7);
+  assert.equal(report.blockedCount, 5);
+  assert.equal(report.warningCount, 1);
+  assert.equal(report.cleanCount, 2); // s1 (clean) + s7 (warn-only typo)
+  assert.equal(report.counts.invalidSyntax, 1);
+  assert.equal(report.counts.disposableDomain, 1);
+  assert.equal(report.counts.blacklisted, 2);
+  assert.equal(report.counts.noMxRecord, 1);
+  assert.equal(report.counts.domainTypo, 1);
+  assert.deepEqual(report.blockedRecipientIds, ['s2', 's3', 's4', 's5', 's6']);
+
+  const typoItem = report.flaggedItems.find((i) => i.subscriberId === 's7');
+  assert.equal(typoItem?.severity, 'warn');
+  assert.equal(typoItem?.suggestedFix, 'alex@gmail.com');
+
+  const csv = buildFlaggedRecipientsCsv(report.flaggedItems);
+  assert.ok(csv.includes('bad..syntax@gmail.com'));
+  assert.ok(csv.includes('burner@yopmail.com'));
+  assert.ok(csv.includes('alex@gmail.com'));
+  assert.equal(csv.split('\r\n').length, 7);
+});
+
 
 
 
