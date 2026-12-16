@@ -1048,10 +1048,10 @@ export function evaluateDeliverabilityRecords(
   const hasDuplicateDomainSpf = domainSpf.length > 1;
   const hasDuplicateRootSpf = !isSubdomain && rootSpf.length > 1;
   const sendSpfMatchesProvider = sendSpf.some((r) =>
-    /amazonses\.com|resend\.com/i.test(r)
+    /_spf\.forge\.rmta\.net|amazonses\.com|resend\.com/i.test(r)
   );
   const domainSpfMatchesProvider = domainSpf.some((r) =>
-    /amazonses\.com|resend\.com/i.test(r)
+    /_spf\.forge\.rmta\.net|amazonses\.com|resend\.com/i.test(r)
   );
 
   if (hasDuplicateSendSpf || hasDuplicateDomainSpf || hasDuplicateRootSpf) {
