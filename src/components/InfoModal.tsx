@@ -31,7 +31,7 @@ export const InfoModal: React.FC<InfoModalProps> = ({
   locationQuery = '84088',
   onClose,
 }) => {
-  const displayBrand = brandName.trim() || 'LOVE';
+  const displayBrand = brandName.trim() || 'Utah';
 
   useEffect(() => {
     if (!modalKey) return;

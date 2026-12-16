@@ -148,7 +148,7 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
         const cfg = sanitizePortalConfig(data.portalConfig);
         setPortalConfig(cfg);
         applyThemeVars(cfg.primaryColor);
-        document.title = `${cfg.brandName} | ${cfg.brandName}ID — Sign In`;
+        document.title = `${cfg.brandName.toUpperCase()} | ${cfg.brandName}ID — Sign In`;
       })
       .catch(() => {});
 
@@ -171,7 +171,7 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  const displayBrand = portalConfig.brandName.trim() || 'LOVE';
+  const displayBrand = portalConfig.brandName.trim() || 'Utah';
   const domainSlug = displayBrand.toLowerCase().replace(/[^a-z0-9]/g, '') || 'brand';
 
   const navigateIdp = (view: IdpView) => {

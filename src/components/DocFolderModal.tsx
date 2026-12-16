@@ -39,7 +39,7 @@ export const DocFolderModal: React.FC<DocFolderModalProps> = ({
 
   if (!open) return null;
 
-  const displayBrand = brandName.trim() || 'LOVE';
+  const displayBrand = brandName.trim() || 'Utah';
   const domainSlug = displayBrand.toLowerCase().replace(/[^a-z0-9]/g, '') || 'brand';
 
   const specJson = JSON.stringify(

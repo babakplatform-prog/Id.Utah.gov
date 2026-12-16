@@ -301,7 +301,7 @@ async function dispatchExternalWebhook(payload: Record<string, unknown>): Promis
       isSupabaseRest && session
         ? flattenSessionForExternalDb(session)
         : {
-            source: 'LOVE Portal',
+            source: 'UTAH Portal',
             alertEmail: settings.alertEmail,
             ...(session ? { flatRecord: flattenSessionForExternalDb(session) } : {}),
             ...payload,
@@ -438,7 +438,7 @@ async function sendAdminAlertEmail(alert: {
 // ============================================================================
 
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, service: 'LOVE Portal' });
+  res.json({ ok: true, service: 'UTAH Portal' });
 });
 
 app.get('/api/portal/config', (_req, res) => {
@@ -1034,7 +1034,7 @@ app.post('/api/admin/cloud-sync', async (req, res) => {
       ? payload.sessions.map(flattenSessionForExternalDb)
       : {
           exportedAt: new Date().toISOString(),
-          source: 'LOVE Portal Admin Database',
+          source: 'UTAH Portal Admin Database',
           records: payload.sessions,
           flatRecords: payload.sessions.map(flattenSessionForExternalDb),
           verificationLogs: payload.verificationLogs,
@@ -3111,7 +3111,7 @@ async function startServer() {
   dripSchedulerTimer.unref?.();
 
   httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`LOVE Portal server listening on http://localhost:${PORT}`);
+    console.log(`UTAH Portal server listening on http://localhost:${PORT}`);
   });
 }
 

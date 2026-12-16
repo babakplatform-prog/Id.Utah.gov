@@ -23,7 +23,7 @@ export const PortalHeader: React.FC<PortalHeaderProps> = ({
   onOpenModal,
   onOpenAdmin,
 }) => {
-  const displayBrand = brandName.trim() || 'LOVE';
+  const displayBrand = brandName.trim() || 'Utah';
   const displaySubtitle = portalSubtitle.trim() || 'An official workspace';
 
   return (

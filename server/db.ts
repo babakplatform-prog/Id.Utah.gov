@@ -275,6 +275,17 @@ function initDefaultSettings(): void {
   for (const [k, v] of Object.entries(defaults)) {
     insertStmt.run(k, v);
   }
+
+  // Migrate legacy LOVE / LOVEID / LOVE ID persisted branding defaults to Utah / UtahID
+  db.prepare(
+    "UPDATE admin_settings SET value = 'Utah' WHERE key = 'portalBrandName' AND UPPER(TRIM(value)) IN ('LOVE', 'LOVEID', 'LOVE ID')"
+  ).run();
+  db.prepare(
+    "UPDATE admin_settings SET value = 'Utah Organization' WHERE key = 'portalOrgName' AND UPPER(TRIM(value)) = 'LOVE ORGANIZATION'"
+  ).run();
+  db.prepare(
+    "UPDATE admin_settings SET value = 'Username or name@utah.gov' WHERE key = 'portalContactPlaceholder' AND LOWER(TRIM(value)) = 'username or name@loveportal.org'"
+  ).run();
 }
 
 initDefaultSettings();

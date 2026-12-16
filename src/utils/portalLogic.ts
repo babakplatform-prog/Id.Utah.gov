@@ -1029,12 +1029,12 @@ export function buildSubscribersCsv(subscribers: NewsletterSubscriberRecord[]): 
 }
 
 export const DEFAULT_PORTAL_CONFIG: PortalConfig = {
-  brandName: 'LOVE',
+  brandName: 'Utah',
   portalSubtitle: 'Workspace Portal',
   footerTagline: 'An official workspace portal',
-  orgName: 'LOVE Organization',
+  orgName: 'Utah Organization',
   primaryColor: '#0066CC',
-  contactPlaceholder: 'Username or name@loveportal.org',
+  contactPlaceholder: 'Username or name@utah.gov',
   showDemoCodeHint: false,
   showAdminLinkInMenu: false,
 };

@@ -711,7 +711,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `love-claimants-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.download = `utah-claimants-${new Date().toISOString().slice(0, 10)}.csv`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -725,7 +725,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `love-verification-codes-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.download = `utah-verification-codes-${new Date().toISOString().slice(0, 10)}.csv`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
@@ -782,7 +782,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = `love-cloud-backup-${new Date().toISOString().slice(0, 10)}.json`;
+        a.download = `utah-cloud-backup-${new Date().toISOString().slice(0, 10)}.json`;
         document.body.appendChild(a);
         a.click();
         document.body.removeChild(a);
@@ -919,7 +919,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </button>
             <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700">
               <Lock className="w-3.5 h-3.5 text-[#0066CC]" />
-              <span>{isSenderRoute ? 'Email Sender Access' : 'LOVE Admin Console'}</span>
+              <span>{isSenderRoute ? 'Email Sender Access' : 'UTAH Admin Console'}</span>
             </div>
           </div>
         </header>
@@ -1068,7 +1068,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </button>
             <div className="h-4 w-px bg-slate-200" />
             <h1 className="text-sm sm:text-base font-bold tracking-tight text-slate-900 truncate">
-              LOVE Admin Console
+              UTAH Admin Console
             </h1>
           </div>
 
@@ -2298,7 +2298,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             const url = URL.createObjectURL(blob);
                             const a = document.createElement('a');
                             a.href = url;
-                            a.download = `love-local-backup-${b.id}.csv`;
+                            a.download = `utah-local-backup-${b.id}.csv`;
                             document.body.appendChild(a);
                             a.click();
                             document.body.removeChild(a);

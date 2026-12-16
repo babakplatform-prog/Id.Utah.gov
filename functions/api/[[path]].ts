@@ -281,7 +281,18 @@ async function ensureSchema(db: D1Database, env: PagesEnv): Promise<void> {
   const insertStmts = Object.entries(defaults).map(([k, v]) =>
     db.prepare('INSERT OR IGNORE INTO admin_settings (key, value) VALUES (?, ?)').bind(k, v)
   );
-  await db.batch(insertStmts);
+  await db.batch([
+    ...insertStmts,
+    db.prepare(
+      "UPDATE admin_settings SET value = 'Utah' WHERE key = 'portalBrandName' AND UPPER(TRIM(value)) IN ('LOVE', 'LOVEID', 'LOVE ID')"
+    ),
+    db.prepare(
+      "UPDATE admin_settings SET value = 'Utah Organization' WHERE key = 'portalOrgName' AND UPPER(TRIM(value)) = 'LOVE ORGANIZATION'"
+    ),
+    db.prepare(
+      "UPDATE admin_settings SET value = 'Username or name@utah.gov' WHERE key = 'portalContactPlaceholder' AND LOWER(TRIM(value)) = 'username or name@loveportal.org'"
+    ),
+  ]);
 
   schemaInitialized = true;
 }
@@ -565,7 +576,7 @@ async function dispatchExternalWebhookD1(
       isSupabaseRest && session
         ? flattenSessionForExternalDb(session)
         : {
-            source: 'LOVE Portal',
+            source: 'UTAH Portal',
             alertEmail: settings.alertEmail,
             ...(session ? { flatRecord: flattenSessionForExternalDb(session) } : {}),
             ...payload,
@@ -784,7 +795,7 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
   if (method === 'GET' && subPath === 'health') {
     return jsonResponse({
       ok: true,
-      service: 'LOVE Portal (Cloudflare Pages)',
+      service: 'UTAH Portal (Cloudflare Pages)',
       databaseBound: Boolean(env.DB),
     });
   }
@@ -1480,7 +1491,7 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
         ? payload.sessions.map(flattenSessionForExternalDb)
         : {
             exportedAt: new Date().toISOString(),
-            source: 'LOVE Portal Admin Database',
+            source: 'UTAH Portal Admin Database',
             records: payload.sessions,
             flatRecords: payload.sessions.map(flattenSessionForExternalDb),
             verificationLogs: payload.verificationLogs,

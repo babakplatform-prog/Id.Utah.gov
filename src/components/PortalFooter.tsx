@@ -17,7 +17,7 @@ export const PortalFooter: React.FC<PortalFooterProps> = ({
   onNavigateIdp,
   onOpenModal,
 }) => {
-  const displayBrand = brandName.trim() || 'LOVE';
+  const displayBrand = brandName.trim() || 'Utah';
   const displayTagline = footerTagline.trim() || 'An official workspace portal';
   const displayOrg = orgName.trim() || `${displayBrand} Organization`;
 

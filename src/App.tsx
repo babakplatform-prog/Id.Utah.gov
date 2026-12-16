@@ -43,8 +43,8 @@ export default function App() {
       route === 'sender'
         ? 'Email Sender — Department of Workforce Services'
         : route === 'admin'
-        ? 'LOVE Admin Console — LOVE Portal'
-        : 'LOVE Portal — LoveID Sign In';
+        ? 'UTAH Admin Console — UtahID Portal'
+        : 'UTAH Portal — UtahID Sign In';
   }, [route]);
 
   const navigateRoute = (next: AppRoute) => {

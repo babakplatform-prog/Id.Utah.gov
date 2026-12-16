@@ -57,7 +57,7 @@ export const ServiceProviderShell: React.FC<ServiceProviderShellProps> = ({
   const [zipSearch, setZipSearch] = useState('');
   const [localBioValidation, setLocalBioValidation] = useState('');
 
-  const displayBrand = brandName.trim() || 'LOVE';
+  const displayBrand = brandName.trim() || 'Utah';
   const domainSlug = displayBrand.toLowerCase().replace(/[^a-z0-9]/g, '') || 'brand';
   const displayOrg = orgName.trim() || `${displayBrand} Organization`;
   const cleanIdentifier = signedInIdentifier.trim() || user.username || user.email;
