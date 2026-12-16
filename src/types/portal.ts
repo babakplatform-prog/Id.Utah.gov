@@ -117,7 +117,12 @@ export interface LocalStorageBackup {
   verificationLogs?: VerificationLogRecord[];
 }
 
-export type SubscriberStatus = 'subscribed' | 'unsubscribed' | 'bounced';
+export type SubscriberStatus =
+  | 'pending'
+  | 'subscribed'
+  | 'unsubscribed'
+  | 'bounced'
+  | 'complained';
 
 export interface NewsletterSubscriberRecord {
   id: string;
@@ -125,6 +130,13 @@ export interface NewsletterSubscriberRecord {
   name: string;
   status: SubscriberStatus;
   consentSource: string;
+  source: string;
+  tags: string[];
+  subscribedAt: string;
+  unsubscribedAt: string;
+  unsubscribeReason: string;
+  lastSentAt: string;
+  sendCount: number;
   unsubscribeToken: string;
   createdAt: string;
   updatedAt: string;
@@ -139,13 +151,41 @@ export interface NewsletterCampaignRecord {
   previewText: string;
   bodyText: string;
   physicalAddress: string;
+  audienceTag?: string;
   recipientCount: number;
   sentCount: number;
   failedCount: number;
   provider: string;
-  status: 'sent' | 'partial' | 'failed';
+  status: 'sending' | 'sent' | 'partial' | 'failed';
   errorSummary: string;
   createdAt: string;
+}
+
+export interface NewsletterSendLogRecord {
+  id: string;
+  campaignId: string;
+  subscriberId: string;
+  recipientEmail: string;
+  resendMessageId: string;
+  status: 'sent' | 'delivered' | 'bounced' | 'complained' | 'failed';
+  sentAt: string;
+}
+
+export interface RejectedImportRow {
+  rowNumber: number;
+  email: string;
+  rawInput: string;
+  reason: string;
+}
+
+export interface SubscriberImportCommitSummary {
+  added: number;
+  skippedDuplicate: number;
+  skippedSuppressed: number;
+  rejectedInvalid: number;
+  rejectedRows: RejectedImportRow[];
+  subscribers: NewsletterSubscriberRecord[];
+  message: string;
 }
 
 export interface PortalConfig {

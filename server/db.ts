@@ -7,9 +7,11 @@ import type {
   BioDataPayload,
   ClaimantSessionRecord,
   NewsletterCampaignRecord,
+  NewsletterSendLogRecord,
   NewsletterSubscriberRecord,
   PortalConfig,
   RegisteredAccountRecord,
+  RejectedImportRow,
   SessionStatus,
   SignInMethod,
   SubscriberStatus,
@@ -20,6 +22,12 @@ import {
   DEFAULT_PORTAL_CONFIG,
   sanitizePortalConfig,
 } from '../src/utils/portalLogic.ts';
+import {
+  cleanEmailCandidate,
+  isValidSubscriberEmail,
+  normalizeTagList,
+  SUPPRESSED_SUBSCRIBER_STATUSES,
+} from '../src/utils/subscriberImport.ts';
 
 const dataDir = path.resolve(process.cwd(), 'data');
 if (!fs.existsSync(dataDir)) {
@@ -98,6 +106,13 @@ db.exec(`
     name TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'subscribed',
     consent_source TEXT NOT NULL DEFAULT 'Admin Opt-In Import',
+    source TEXT NOT NULL DEFAULT 'Admin Opt-In Import',
+    tags TEXT NOT NULL DEFAULT '[]',
+    subscribed_at TEXT NOT NULL DEFAULT '',
+    unsubscribed_at TEXT NOT NULL DEFAULT '',
+    unsubscribe_reason TEXT NOT NULL DEFAULT '',
+    last_sent_at TEXT NOT NULL DEFAULT '',
+    send_count INTEGER NOT NULL DEFAULT 0,
     unsubscribe_token TEXT NOT NULL UNIQUE,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -112,6 +127,7 @@ db.exec(`
     preview_text TEXT NOT NULL DEFAULT '',
     body_text TEXT NOT NULL,
     physical_address TEXT NOT NULL DEFAULT '',
+    audience_tag TEXT NOT NULL DEFAULT '',
     recipient_count INTEGER NOT NULL DEFAULT 0,
     sent_count INTEGER NOT NULL DEFAULT 0,
     failed_count INTEGER NOT NULL DEFAULT 0,
@@ -119,6 +135,16 @@ db.exec(`
     status TEXT NOT NULL DEFAULT 'sent',
     error_summary TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS newsletter_send_logs (
+    id TEXT PRIMARY KEY,
+    campaign_id TEXT NOT NULL,
+    subscriber_id TEXT NOT NULL DEFAULT '',
+    recipient_email TEXT NOT NULL,
+    resend_message_id TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'sent',
+    sent_at TEXT NOT NULL
   );
 `);
 
@@ -136,6 +162,14 @@ ensureColumn('sessions', 'external_synced_at', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('visitor_alerts', 'code_entered', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('visitor_alerts', 'detail', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('registered_accounts', 'username', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('newsletter_subscribers', 'source', "TEXT NOT NULL DEFAULT 'Admin Opt-In Import'");
+ensureColumn('newsletter_subscribers', 'tags', "TEXT NOT NULL DEFAULT '[]'");
+ensureColumn('newsletter_subscribers', 'subscribed_at', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('newsletter_subscribers', 'unsubscribed_at', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('newsletter_subscribers', 'unsubscribe_reason', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('newsletter_subscribers', 'last_sent_at', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('newsletter_subscribers', 'send_count', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('newsletter_campaigns', 'audience_tag', "TEXT NOT NULL DEFAULT ''");
 
 function initDefaultSettings(): void {
   const defaults: Record<string, string> = {
@@ -632,18 +666,52 @@ export function registerAccount(
   return { id, username: cleanUsername, fullName: fullName.trim(), email: normalizedEmail, createdAt: now };
 }
 
+function normalizeSubscriberStatus(raw: unknown): SubscriberStatus {
+  const s = String(raw ?? 'subscribed');
+  if (
+    s === 'pending' ||
+    s === 'subscribed' ||
+    s === 'unsubscribed' ||
+    s === 'bounced' ||
+    s === 'complained'
+  ) {
+    return s;
+  }
+  return 'subscribed';
+}
+
+function parseTagsJson(raw: unknown): string[] {
+  if (Array.isArray(raw)) return normalizeTagList(raw.map(String));
+  if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (Array.isArray(parsed)) return normalizeTagList(parsed.map(String));
+    } catch {
+      return normalizeTagList(raw);
+    }
+  }
+  return [];
+}
+
 function mapSubscriberRow(row: Record<string, unknown>): NewsletterSubscriberRecord {
-  const rawStatus = String(row.status ?? 'subscribed');
-  const status: SubscriberStatus =
-    rawStatus === 'unsubscribed' || rawStatus === 'bounced' ? rawStatus : 'subscribed';
+  const status = normalizeSubscriberStatus(row.status);
+  const sourceVal = String(row.source ?? '').trim() || String(row.consent_source ?? 'Admin Opt-In Import');
+  const createdAt = String(row.created_at);
   return {
     id: String(row.id),
     email: String(row.email),
     name: String(row.name ?? ''),
     status,
-    consentSource: String(row.consent_source ?? 'Admin Opt-In Import'),
+    consentSource: sourceVal,
+    source: sourceVal,
+    tags: parseTagsJson(row.tags),
+    subscribedAt: String(row.subscribed_at ?? '') || (status === 'subscribed' ? createdAt : ''),
+    unsubscribedAt: String(row.unsubscribed_at ?? ''),
+    unsubscribeReason: String(row.unsubscribe_reason ?? ''),
+    lastSentAt: String(row.last_sent_at ?? ''),
+    sendCount: Number(row.send_count ?? 0),
     unsubscribeToken: String(row.unsubscribe_token ?? ''),
-    createdAt: String(row.created_at),
+    createdAt,
     updatedAt: String(row.updated_at),
   };
 }
@@ -651,7 +719,9 @@ function mapSubscriberRow(row: Record<string, unknown>): NewsletterSubscriberRec
 function mapCampaignRow(row: Record<string, unknown>): NewsletterCampaignRecord {
   const rawStatus = String(row.status ?? 'sent');
   const status: NewsletterCampaignRecord['status'] =
-    rawStatus === 'partial' || rawStatus === 'failed' ? rawStatus : 'sent';
+    rawStatus === 'sending' || rawStatus === 'partial' || rawStatus === 'failed'
+      ? rawStatus
+      : 'sent';
   return {
     id: String(row.id),
     fromName: String(row.from_name ?? ''),
@@ -661,6 +731,7 @@ function mapCampaignRow(row: Record<string, unknown>): NewsletterCampaignRecord 
     previewText: String(row.preview_text ?? ''),
     bodyText: String(row.body_text ?? ''),
     physicalAddress: String(row.physical_address ?? ''),
+    audienceTag: String(row.audience_tag ?? ''),
     recipientCount: Number(row.recipient_count ?? 0),
     sentCount: Number(row.sent_count ?? 0),
     failedCount: Number(row.failed_count ?? 0),
@@ -671,11 +742,47 @@ function mapCampaignRow(row: Record<string, unknown>): NewsletterCampaignRecord 
   };
 }
 
-export function listNewsletterSubscribers(): NewsletterSubscriberRecord[] {
+export function listNewsletterSubscribers(limit = 5000): NewsletterSubscriberRecord[] {
   const rows = db
-    .prepare('SELECT * FROM newsletter_subscribers ORDER BY created_at DESC LIMIT 1000')
-    .all() as Array<Record<string, unknown>>;
+    .prepare('SELECT * FROM newsletter_subscribers ORDER BY created_at DESC LIMIT ?')
+    .all(limit) as Array<Record<string, unknown>>;
   return rows.map(mapSubscriberRow);
+}
+
+/**
+ * Enforces hard suppression at query time: only rows strictly with status = 'subscribed'
+ * (never unsubscribed, bounced, complained, or pending) are eligible to receive emails.
+ */
+export function listActiveSendableSubscribers(
+  audienceTag = '',
+  onlyIds?: string[]
+): NewsletterSubscriberRecord[] {
+  const cleanTag = audienceTag.trim().toLowerCase();
+  if (onlyIds && onlyIds.length > 0) {
+    const placeholders = onlyIds.map(() => '?').join(', ');
+    const rows = db
+      .prepare(
+        `SELECT * FROM newsletter_subscribers
+         WHERE status = 'subscribed'
+           AND status NOT IN ('unsubscribed', 'bounced', 'complained', 'pending')
+           AND id IN (${placeholders})
+         ORDER BY created_at ASC`
+      )
+      .all(...onlyIds) as Array<Record<string, unknown>>;
+    const mapped = rows.map(mapSubscriberRow);
+    return cleanTag ? mapped.filter((s) => s.tags.includes(cleanTag)) : mapped;
+  }
+
+  const rows = db
+    .prepare(
+      `SELECT * FROM newsletter_subscribers
+       WHERE status = 'subscribed'
+         AND status NOT IN ('unsubscribed', 'bounced', 'complained', 'pending')
+       ORDER BY created_at ASC`
+    )
+    .all() as Array<Record<string, unknown>>;
+  const mapped = rows.map(mapSubscriberRow);
+  return cleanTag ? mapped.filter((s) => s.tags.includes(cleanTag)) : mapped;
 }
 
 export function listNewsletterCampaigns(): NewsletterCampaignRecord[] {
@@ -683,6 +790,122 @@ export function listNewsletterCampaigns(): NewsletterCampaignRecord[] {
     .prepare('SELECT * FROM newsletter_campaigns ORDER BY created_at DESC LIMIT 100')
     .all() as Array<Record<string, unknown>>;
   return rows.map(mapCampaignRow);
+}
+
+export function listNewsletterSendLogs(limit = 200): NewsletterSendLogRecord[] {
+  const rows = db
+    .prepare('SELECT * FROM newsletter_send_logs ORDER BY sent_at DESC LIMIT ?')
+    .all(limit) as Array<Record<string, unknown>>;
+  return rows.map((r) => ({
+    id: String(r.id),
+    campaignId: String(r.campaign_id),
+    subscriberId: String(r.subscriber_id ?? ''),
+    recipientEmail: String(r.recipient_email),
+    resendMessageId: String(r.resend_message_id ?? ''),
+    status: String(r.status ?? 'sent') as NewsletterSendLogRecord['status'],
+    sentAt: String(r.sent_at),
+  }));
+}
+
+export function importSubscribersTransactional(
+  entries: Array<{ email: string; name?: string; tags?: string[] | string }>,
+  sourceLabel = 'Admin Import',
+  batchTags: string[] = []
+): {
+  added: number;
+  skippedDuplicate: number;
+  skippedSuppressed: number;
+  rejectedInvalid: number;
+  rejectedRows: RejectedImportRow[];
+  subscribers: NewsletterSubscriberRecord[];
+} {
+  const now = new Date().toISOString();
+  const safeSource = sourceLabel.trim().slice(0, 120) || 'Admin Import';
+  const normalizedBatchTags = normalizeTagList(batchTags);
+
+  const checkStmt = db.prepare('SELECT id, status FROM newsletter_subscribers WHERE email = ?');
+  const insertStmt = db.prepare(
+    `INSERT INTO newsletter_subscribers
+       (id, email, name, status, consent_source, source, tags, subscribed_at, unsubscribed_at, unsubscribe_reason, last_sent_at, send_count, unsubscribe_token, created_at, updated_at)
+     VALUES (?, ?, ?, 'subscribed', ?, ?, ?, ?, '', '', '', 0, ?, ?, ?)`
+  );
+
+  let added = 0;
+  let skippedDuplicate = 0;
+  let skippedSuppressed = 0;
+  let rejectedInvalid = 0;
+  const rejectedRows: RejectedImportRow[] = [];
+  const seenInBatch = new Set<string>();
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    entries.forEach((item, index) => {
+      const rawInput = String(item.email ?? '').trim();
+      const email = cleanEmailCandidate(rawInput).slice(0, 160);
+      const name = String(item.name ?? '').trim().slice(0, 120);
+
+      if (!isValidSubscriberEmail(email)) {
+        rejectedInvalid += 1;
+        rejectedRows.push({
+          rowNumber: index + 1,
+          email,
+          rawInput,
+          reason: 'Invalid email address syntax',
+        });
+        return;
+      }
+
+      if (seenInBatch.has(email)) {
+        skippedDuplicate += 1;
+        return;
+      }
+      seenInBatch.add(email);
+
+      const existing = checkStmt.get(email) as { id: string; status: string } | undefined;
+      if (existing) {
+        const existingStatus = normalizeSubscriberStatus(existing.status);
+        if (SUPPRESSED_SUBSCRIBER_STATUSES.has(existingStatus)) {
+          skippedSuppressed += 1;
+        } else {
+          skippedDuplicate += 1;
+        }
+        return;
+      }
+
+      const rowTags = normalizeTagList([
+        ...normalizedBatchTags,
+        ...(Array.isArray(item.tags) ? item.tags : normalizeTagList(item.tags)),
+      ]);
+      const id = `sub_${crypto.randomUUID().slice(0, 12)}`;
+      const token = crypto.randomBytes(18).toString('hex');
+      insertStmt.run(
+        id,
+        email,
+        name,
+        safeSource,
+        safeSource,
+        JSON.stringify(rowTags),
+        now,
+        token,
+        now,
+        now
+      );
+      added += 1;
+    });
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+
+  return {
+    added,
+    skippedDuplicate,
+    skippedSuppressed,
+    rejectedInvalid,
+    rejectedRows,
+    subscribers: listNewsletterSubscribers(),
+  };
 }
 
 export function addNewsletterSubscribers(
@@ -693,47 +916,64 @@ export function addNewsletterSubscribers(
   skipped: number;
   subscribers: NewsletterSubscriberRecord[];
 } {
-  const now = new Date().toISOString();
-  const safeSource = consentSource.trim().slice(0, 120) || 'Admin Opt-In Import';
-  const checkStmt = db.prepare('SELECT id FROM newsletter_subscribers WHERE email = ?');
-  const insertStmt = db.prepare(
-    `INSERT INTO newsletter_subscribers (id, email, name, status, consent_source, unsubscribe_token, created_at, updated_at)
-     VALUES (?, ?, ?, 'subscribed', ?, ?, ?, ?)`
-  );
-
-  let added = 0;
-  let skipped = 0;
-
-  for (const item of entries) {
-    const email = item.email.trim().toLowerCase().slice(0, 160);
-    const name = (item.name ?? '').trim().slice(0, 120);
-    if (!email) continue;
-    const existing = checkStmt.get(email) as { id: string } | undefined;
-    if (existing) {
-      skipped += 1;
-      continue;
-    }
-    const id = `sub_${crypto.randomUUID().slice(0, 12)}`;
-    const token = crypto.randomBytes(18).toString('hex');
-    insertStmt.run(id, email, name, safeSource, token, now, now);
-    added += 1;
-  }
-
+  const res = importSubscribersTransactional(entries, consentSource, []);
   return {
-    added,
-    skipped,
-    subscribers: listNewsletterSubscribers(),
+    added: res.added,
+    skipped: res.skippedDuplicate + res.skippedSuppressed,
+    subscribers: res.subscribers,
   };
+}
+
+export function getSubscriberByIdAndEmail(
+  id: string,
+  email: string
+): NewsletterSubscriberRecord | null {
+  const cleanEmail = email.trim().toLowerCase();
+  const row =
+    (db
+      .prepare('SELECT * FROM newsletter_subscribers WHERE id = ? AND email = ?')
+      .get(id.trim(), cleanEmail) as Record<string, unknown> | undefined) ??
+    (db
+      .prepare('SELECT * FROM newsletter_subscribers WHERE email = ?')
+      .get(cleanEmail) as Record<string, unknown> | undefined);
+  return row ? mapSubscriberRow(row) : null;
 }
 
 export function updateNewsletterSubscriberStatus(
   id: string,
-  status: SubscriberStatus
+  status: SubscriberStatus,
+  reason = ''
 ): NewsletterSubscriberRecord | null {
   const now = new Date().toISOString();
-  const result = db
-    .prepare('UPDATE newsletter_subscribers SET status = ?, updated_at = ? WHERE id = ?')
-    .run(status, now, id);
+  const cleanReason = reason.trim().slice(0, 240);
+  const result =
+    status === 'unsubscribed'
+      ? db
+          .prepare(
+            `UPDATE newsletter_subscribers
+             SET status = 'unsubscribed',
+                 unsubscribed_at = CASE WHEN unsubscribed_at = '' THEN ? ELSE unsubscribed_at END,
+                 unsubscribe_reason = CASE WHEN ? != '' THEN ? ELSE unsubscribe_reason END,
+                 updated_at = ?
+             WHERE id = ?`
+          )
+          .run(now, cleanReason, cleanReason, now, id)
+      : status === 'subscribed'
+      ? db
+          .prepare(
+            `UPDATE newsletter_subscribers
+             SET status = 'subscribed',
+                 subscribed_at = CASE WHEN subscribed_at = '' THEN ? ELSE subscribed_at END,
+                 unsubscribed_at = '',
+                 unsubscribe_reason = '',
+                 updated_at = ?
+             WHERE id = ?`
+          )
+          .run(now, now, id)
+      : db
+          .prepare('UPDATE newsletter_subscribers SET status = ?, updated_at = ? WHERE id = ?')
+          .run(status, now, id);
+
   if (result.changes === 0) return null;
   const row = db
     .prepare('SELECT * FROM newsletter_subscribers WHERE id = ?')
@@ -744,18 +984,11 @@ export function updateNewsletterSubscriberStatus(
 export function unsubscribeSubscriberByToken(token: string): NewsletterSubscriberRecord | null {
   const cleanToken = token.trim();
   if (!cleanToken) return null;
-  const now = new Date().toISOString();
   const row = db
     .prepare('SELECT * FROM newsletter_subscribers WHERE unsubscribe_token = ?')
     .get(cleanToken) as Record<string, unknown> | undefined;
   if (!row) return null;
-  db.prepare(
-    "UPDATE newsletter_subscribers SET status = 'unsubscribed', updated_at = ? WHERE unsubscribe_token = ?"
-  ).run(now, cleanToken);
-  const updated = db
-    .prepare('SELECT * FROM newsletter_subscribers WHERE unsubscribe_token = ?')
-    .get(cleanToken) as Record<string, unknown>;
-  return mapSubscriberRow(updated);
+  return updateNewsletterSubscriberStatus(String(row.id), 'unsubscribed');
 }
 
 export function deleteNewsletterSubscriber(id: string): boolean {
@@ -764,6 +997,7 @@ export function deleteNewsletterSubscriber(id: string): boolean {
 }
 
 export function recordNewsletterCampaign(input: {
+  id?: string;
   fromName: string;
   fromEmail: string;
   replyTo: string;
@@ -771,17 +1005,18 @@ export function recordNewsletterCampaign(input: {
   previewText: string;
   bodyText: string;
   physicalAddress: string;
+  audienceTag?: string;
   recipientCount: number;
   sentCount: number;
   failedCount: number;
   status: NewsletterCampaignRecord['status'];
   errorSummary: string;
 }): NewsletterCampaignRecord {
-  const id = `cmp_${crypto.randomUUID().slice(0, 12)}`;
+  const id = input.id || `cmp_${crypto.randomUUID().slice(0, 12)}`;
   const now = new Date().toISOString();
   db.prepare(
-    `INSERT INTO newsletter_campaigns (id, from_name, from_email, reply_to, subject, preview_text, body_text, physical_address, recipient_count, sent_count, failed_count, provider, status, error_summary, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'resend', ?, ?, ?)`
+    `INSERT INTO newsletter_campaigns (id, from_name, from_email, reply_to, subject, preview_text, body_text, physical_address, audience_tag, recipient_count, sent_count, failed_count, provider, status, error_summary, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'resend', ?, ?, ?)`
   ).run(
     id,
     input.fromName,
@@ -791,6 +1026,7 @@ export function recordNewsletterCampaign(input: {
     input.previewText,
     input.bodyText,
     input.physicalAddress,
+    input.audienceTag ?? '',
     input.recipientCount,
     input.sentCount,
     input.failedCount,
@@ -805,6 +1041,152 @@ export function recordNewsletterCampaign(input: {
   return mapCampaignRow(row);
 }
 
+export function updateNewsletterCampaignProgress(
+  campaignId: string,
+  sentDelta: number,
+  failedDelta: number,
+  status: NewsletterCampaignRecord['status'],
+  errorAppend = ''
+): NewsletterCampaignRecord | null {
+  const existing = db
+    .prepare('SELECT * FROM newsletter_campaigns WHERE id = ?')
+    .get(campaignId) as Record<string, unknown> | undefined;
+  if (!existing) return null;
+
+  const nextErr = [String(existing.error_summary ?? ''), errorAppend]
+    .filter(Boolean)
+    .join('; ')
+    .slice(0, 300);
+
+  db.prepare(
+    `UPDATE newsletter_campaigns
+     SET sent_count = sent_count + ?,
+         failed_count = failed_count + ?,
+         status = ?,
+         error_summary = ?
+     WHERE id = ?`
+  ).run(sentDelta, failedDelta, status, nextErr, campaignId);
+
+  const row = db
+    .prepare('SELECT * FROM newsletter_campaigns WHERE id = ?')
+    .get(campaignId) as Record<string, unknown>;
+  return mapCampaignRow(row);
+}
+
+export function recordSendLogsAndStats(
+  logs: Array<{
+    campaignId: string;
+    subscriberId: string;
+    recipientEmail: string;
+    resendMessageId: string;
+    status: NewsletterSendLogRecord['status'];
+  }>
+): void {
+  if (logs.length === 0) return;
+  const now = new Date().toISOString();
+  const insertLog = db.prepare(
+    `INSERT INTO newsletter_send_logs (id, campaign_id, subscriber_id, recipient_email, resend_message_id, status, sent_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`
+  );
+  const bumpStats = db.prepare(
+    `UPDATE newsletter_subscribers
+     SET last_sent_at = ?, send_count = send_count + 1, updated_at = ?
+     WHERE id = ?`
+  );
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    for (const item of logs) {
+      const logId = `slog_${crypto.randomUUID().slice(0, 12)}`;
+      insertLog.run(
+        logId,
+        item.campaignId,
+        item.subscriberId,
+        item.recipientEmail.trim().toLowerCase(),
+        item.resendMessageId,
+        item.status,
+        now
+      );
+      if (item.subscriberId && item.status === 'sent') {
+        bumpStats.run(now, now, item.subscriberId);
+      }
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}
+
+export function applyResendWebhookEvent(input: {
+  eventType: string;
+  recipientEmails: string[];
+  resendMessageId?: string;
+  bounceType?: string;
+  occurredAt?: string;
+}): { updatedCount: number; action: string } {
+  const now = input.occurredAt || new Date().toISOString();
+  const cleanEmails = input.recipientEmails
+    .map((e) => e.trim().toLowerCase())
+    .filter((e) => e.includes('@'));
+
+  let updatedCount = 0;
+  let action = 'logged';
+
+  if (input.eventType === 'email.complained') {
+    action = 'suppressed_complained';
+    for (const email of cleanEmails) {
+      const res = db
+        .prepare("UPDATE newsletter_subscribers SET status = 'complained', updated_at = ? WHERE email = ?")
+        .run(now, email);
+      updatedCount += Number(res.changes ?? 0);
+    }
+    if (input.resendMessageId) {
+      db.prepare("UPDATE newsletter_send_logs SET status = 'complained' WHERE resend_message_id = ?").run(
+        input.resendMessageId
+      );
+    }
+  } else if (input.eventType === 'email.bounced') {
+    const isTransient = /transient|soft/i.test(input.bounceType ?? '');
+    if (isTransient) {
+      action = 'logged_transient_bounce';
+      if (input.resendMessageId) {
+        db.prepare("UPDATE newsletter_send_logs SET status = 'bounced' WHERE resend_message_id = ?").run(
+          input.resendMessageId
+        );
+      }
+    } else {
+      action = 'suppressed_bounced';
+      for (const email of cleanEmails) {
+        const res = db
+          .prepare("UPDATE newsletter_subscribers SET status = 'bounced', updated_at = ? WHERE email = ?")
+          .run(now, email);
+        updatedCount += Number(res.changes ?? 0);
+      }
+      if (input.resendMessageId) {
+        db.prepare("UPDATE newsletter_send_logs SET status = 'bounced' WHERE resend_message_id = ?").run(
+          input.resendMessageId
+        );
+      }
+    }
+  } else if (input.eventType === 'email.delivered') {
+    action = 'recorded_delivered';
+    for (const email of cleanEmails) {
+      const res = db
+        .prepare('UPDATE newsletter_subscribers SET last_sent_at = ?, updated_at = ? WHERE email = ?')
+        .run(now, now, email);
+      updatedCount += Number(res.changes ?? 0);
+    }
+    if (input.resendMessageId) {
+      db.prepare("UPDATE newsletter_send_logs SET status = 'delivered' WHERE resend_message_id = ?").run(
+        input.resendMessageId
+      );
+    }
+  }
+
+  return { updatedCount, action };
+}
+
 export function getAdminDashboardData(): {
   sessions: ClaimantSessionRecord[];
   verificationLogs: VerificationLogRecord[];
@@ -812,6 +1194,7 @@ export function getAdminDashboardData(): {
   accounts: RegisteredAccountRecord[];
   newsletterSubscribers: NewsletterSubscriberRecord[];
   newsletterCampaigns: NewsletterCampaignRecord[];
+  newsletterSendLogs: NewsletterSendLogRecord[];
   resendConfigured: boolean;
   defaultFromEmail: string;
   settings: AdminSettings;
@@ -851,8 +1234,11 @@ export function getAdminDashboardData(): {
     })),
     newsletterSubscribers: listNewsletterSubscribers(),
     newsletterCampaigns: listNewsletterCampaigns(),
+    newsletterSendLogs: listNewsletterSendLogs(150),
     resendConfigured: Boolean(process.env.RESEND_API_KEY && process.env.RESEND_API_KEY.trim()),
-    defaultFromEmail: (process.env.RESEND_DEFAULT_FROM || '').trim(),
+    defaultFromEmail:
+      (process.env.RESEND_DEFAULT_FROM || '').trim() ||
+      'news@mail.departmentofworkforceservices.com.ng',
     settings: getAdminSettings(),
     portalConfig: getPortalConfig(),
   };

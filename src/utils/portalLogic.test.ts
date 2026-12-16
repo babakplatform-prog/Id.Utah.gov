@@ -17,12 +17,28 @@ import {
   validateContactInput,
   validateEmailDomainName,
   validatePublicImportUrl,
+  validateSendingSubdomainEmail,
   validateUsernameOrEmail,
   validateVerificationCode,
 } from './portalLogic';
+import { zipSync, strToU8 } from 'fflate';
+import { parseXlsxBufferToRows } from './xlsxReader';
+import {
+  signUnsubscribeToken,
+  verifyResendWebhookSignature,
+  verifyUnsubscribeToken,
+} from './unsubscribeToken';
+import {
+  buildRejectedImportCsv,
+  buildSubscriberImportPlan,
+  detectColumnMapping,
+  normalizePastedListToMatrix,
+  parseDelimitedMatrix,
+} from './subscriberImport';
 import type {
   ClaimantSessionRecord,
   NewsletterSubscriberRecord,
+  SubscriberStatus,
   VerificationLogRecord,
 } from '../types/portal';
 
@@ -221,36 +237,64 @@ test('extractSubscriberEntriesFromText parses JSON contacts and skips unsubscrib
   assert.equal(res.unsubscribedSkipped, 1);
 });
 
-test('buildResendEmailPayload escapes HTML, sets RFC-8058 unsubscribe headers, and supports promo CTA', () => {
+test('buildResendEmailPayload escapes HTML, sets RFC-8058 unsubscribe headers, palette, and Manage Preferences', () => {
   const payload = buildResendEmailPayload({
-    fromName: 'LOVE Updates',
-    fromEmail: 'news@example.com',
-    replyTo: 'support@example.com',
+    fromName: 'Department of Workforce Services',
+    fromEmail: 'news@mail.departmentofworkforceservices.com.ng',
+    replyTo: 'hello@departmentofworkforceservices.com.ng',
     toEmail: 'subscriber@example.com',
     recipientName: 'Jordan',
     subject: 'Spring Release',
     previewText: 'New updates inside',
     bodyText: 'Check out <script>alert(1)</script> & latest news.',
-    physicalAddress: '100 Main St, Salt Lake City, UT 84101',
-    unsubscribeUrl: 'https://example.com/api/newsletter/unsubscribe?token=tok123',
+    physicalAddress: '140 E 300 S, Salt Lake City, UT 84111',
+    unsubscribeUrl: 'https://departmentofworkforceservices.com.ng/unsubscribe?token=tok123',
     campaignType: 'promotion',
     ctaLabel: 'Claim Offer',
-    ctaUrl: 'https://example.com/offer',
+    ctaUrl: 'https://departmentofworkforceservices.com.ng/offer',
   });
 
-  assert.equal(payload.from, 'LOVE Updates <news@example.com>');
-  assert.equal(payload.reply_to, 'support@example.com');
-  assert.equal(payload.headers['List-Unsubscribe'], '<https://example.com/api/newsletter/unsubscribe?token=tok123>');
+  assert.equal(
+    payload.from,
+    'Department of Workforce Services <news@mail.departmentofworkforceservices.com.ng>'
+  );
+  assert.equal(payload.reply_to, 'hello@departmentofworkforceservices.com.ng');
+  assert.equal(
+    payload.headers['List-Unsubscribe'],
+    '<https://departmentofworkforceservices.com.ng/unsubscribe?token=tok123>'
+  );
   assert.equal(payload.headers['List-Unsubscribe-Post'], 'List-Unsubscribe=One-Click');
   assert.ok(!payload.html.includes('<script>'));
   assert.ok(payload.html.includes('&lt;script&gt;'));
-  assert.ok(payload.html.includes('Special Promotion'));
-  assert.ok(payload.html.includes('https://example.com/offer'));
-  assert.ok(payload.text.includes('Claim Offer: https://example.com/offer'));
-  assert.ok(payload.text.includes('Unsubscribe: https://example.com/api/newsletter/unsubscribe?token=tok123'));
+  assert.ok(payload.html.includes('Announcement'));
+  assert.ok(payload.html.includes('#0F2A44'));
+  assert.ok(payload.html.includes('#C8A24A'));
+  assert.ok(payload.html.includes('color-scheme'));
+  assert.ok(payload.html.includes('Manage Preferences'));
+  assert.ok(payload.html.includes('https://departmentofworkforceservices.com.ng/offer'));
+  assert.ok(payload.text.includes('Claim Offer: https://departmentofworkforceservices.com.ng/offer'));
+  assert.ok(
+    payload.text.includes('Unsubscribe: https://departmentofworkforceservices.com.ng/unsubscribe?token=tok123')
+  );
 });
 
-test('buildSubscribersCsv exports newsletter subscriber records accurately', () => {
+test('validateSendingSubdomainEmail rejects bare root domain and enforces mail. subdomain', () => {
+  assert.equal(
+    validateSendingSubdomainEmail('news@mail.departmentofworkforceservices.com.ng').ok,
+    true
+  );
+  assert.equal(
+    validateSendingSubdomainEmail('news@departmentofworkforceservices.com.ng').ok,
+    false
+  );
+  assert.equal(
+    validateSendingSubdomainEmail('hello@departmentofworkforceservices.com.ng').ok,
+    false
+  );
+  assert.equal(validateSendingSubdomainEmail('not-an-email').ok, false);
+});
+
+test('buildSubscribersCsv exports newsletter subscriber records with extended compliance columns', () => {
   const list: NewsletterSubscriberRecord[] = [
     {
       id: 'sub_1',
@@ -258,14 +302,24 @@ test('buildSubscribersCsv exports newsletter subscriber records accurately', () 
       name: 'Alice',
       status: 'subscribed',
       consentSource: 'Website Signup',
+      source: 'Website Signup',
+      tags: ['claimants', 'spring-2026'],
+      subscribedAt: '2026-12-14T10:00:00Z',
+      unsubscribedAt: '',
+      unsubscribeReason: '',
+      lastSentAt: '2026-12-15T09:00:00Z',
+      sendCount: 2,
       unsubscribeToken: 'tok_1',
       createdAt: '2026-12-14T10:00:00Z',
-      updatedAt: '2026-12-14T10:00:00Z',
+      updatedAt: '2026-12-15T09:00:00Z',
     },
   ];
   const csv = buildSubscribersCsv(list);
-  assert.ok(csv.includes('Consent Source'));
+  assert.ok(csv.includes('Source'));
+  assert.ok(csv.includes('Tags'));
+  assert.ok(csv.includes('Send Count'));
   assert.ok(csv.includes('alice@example.com'));
+  assert.ok(csv.includes('claimants; spring-2026'));
   assert.equal(csv.split('\r\n').length, 2);
 });
 
@@ -375,4 +429,154 @@ test('evaluateDeliverabilityRecords scores passing subdomain, flags duplicate SP
   assert.equal(brokenSpfReport.checks.find((c) => c.id === 'isolation')?.status, 'fail');
   assert.equal(brokenSpfReport.checks.find((c) => c.id === 'content')?.status, 'warn');
 });
+
+test('signUnsubscribeToken and verifyUnsubscribeToken support roundtrip and reject tampering', async () => {
+  const secret = 'test-hmac-secret-32-chars-minimum';
+  const token = await signUnsubscribeToken('sub_abc123', 'Claimant@Example.com', secret);
+  assert.ok(!token.includes('Claimant@Example.com'));
+  assert.ok(!token.includes('sub_abc123'));
+
+  const ok = await verifyUnsubscribeToken(token, secret);
+  assert.equal(ok.valid, true);
+  assert.equal(ok.subscriberId, 'sub_abc123');
+  assert.equal(ok.email, 'claimant@example.com');
+
+  const tampered = `${token.slice(0, -4)}XXXX`;
+  const badSig = await verifyUnsubscribeToken(tampered, secret);
+  assert.equal(badSig.valid, false);
+
+  const wrongSecret = await verifyUnsubscribeToken(token, 'other-secret');
+  assert.equal(wrongSecret.valid, false);
+});
+
+test('verifyResendWebhookSignature validates Svix HMAC-SHA256 signatures and rejects replay/invalid signatures', async () => {
+  const rawSecret = Buffer.from('super-secret-resend-webhook-key').toString('base64');
+  const webhookSecret = `whsec_${rawSecret}`;
+  const svixId = 'msg_test123';
+  const nowSec = 1765800000;
+  const svixTimestamp = String(nowSec);
+  const rawBody = JSON.stringify({
+    type: 'email.bounced',
+    data: { email_id: 're_123', to: ['bounce@example.com'] },
+  });
+
+  const cryptoKey = await globalThis.crypto.subtle.importKey(
+    'raw',
+    Buffer.from(rawSecret, 'base64'),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const sigBuf = await globalThis.crypto.subtle.sign(
+    'HMAC',
+    cryptoKey,
+    new TextEncoder().encode(`${svixId}.${svixTimestamp}.${rawBody}`)
+  );
+  const validHeader = `v1,${Buffer.from(sigBuf).toString('base64')}`;
+
+  const validRes = await verifyResendWebhookSignature(
+    { svixId, svixTimestamp, svixSignature: validHeader },
+    rawBody,
+    webhookSecret,
+    nowSec * 1000
+  );
+  assert.equal(validRes.valid, true);
+
+  const invalidRes = await verifyResendWebhookSignature(
+    { svixId, svixTimestamp, svixSignature: 'v1,aW52YWxpZA==' },
+    rawBody,
+    webhookSecret,
+    nowSec * 1000
+  );
+  assert.equal(invalidRes.valid, false);
+
+  const expiredRes = await verifyResendWebhookSignature(
+    { svixId, svixTimestamp: String(nowSec - 600), svixSignature: validHeader },
+    rawBody,
+    webhookSecret,
+    nowSec * 1000
+  );
+  assert.equal(expiredRes.valid, false);
+});
+
+test('parseDelimitedMatrix and detectColumnMapping handle BOM, CRLF, embedded commas, and TSV', () => {
+  const csvWithBom = '\uFEFF"Email Address","Full Name","Tags"\r\n"jane@example.com","Doe, Jane","claims,vip"\r\n"john@example.com","John Smith","general"';
+  const parsedCsv = parseDelimitedMatrix(csvWithBom);
+  assert.equal(parsedCsv.delimiter, ',');
+  assert.equal(parsedCsv.rows.length, 3);
+  assert.equal(parsedCsv.rows[1][1], 'Doe, Jane');
+
+  const mapping = detectColumnMapping(parsedCsv.rows);
+  assert.equal(mapping.hasHeader, true);
+  assert.equal(mapping.emailCol, 0);
+  assert.equal(mapping.nameCol, 1);
+  assert.equal(mapping.tagsCol, 2);
+
+  const tsvText = 'First Name\tE-mail\tLabels\nAlice\talice@example.com\twaitlist';
+  const parsedTsv = parseDelimitedMatrix(tsvText);
+  assert.equal(parsedTsv.delimiter, '\t');
+  const tsvMap = detectColumnMapping(parsedTsv.rows);
+  assert.equal(tsvMap.emailCol, 1);
+  assert.equal(tsvMap.nameCol, 0);
+  assert.equal(tsvMap.tagsCol, 2);
+});
+
+test('normalizePastedListToMatrix and buildSubscriberImportPlan dedupe, validate, preserve suppressed statuses, and export rejected CSV', () => {
+  const pasted = [
+    'Ada Lovelace <ada@example.com>',
+    'bob@example.com; optedout@example.com, bounced@example.com',
+    'ADA@example.com bad-email@',
+  ].join('\n');
+
+  const normalized = normalizePastedListToMatrix(pasted);
+  const existing = new Map<string, SubscriberStatus>([
+    ['optedout@example.com', 'unsubscribed'],
+    ['bounced@example.com', 'bounced'],
+    ['bob@example.com', 'subscribed'],
+  ]);
+
+  const plan = buildSubscriberImportPlan({
+    rows: normalized.rows,
+    mapping: normalized.mapping,
+    batchTags: ['May Campaign'],
+    existingStatusByEmail: existing,
+  });
+
+  assert.equal(plan.counts.ready, 1);
+  assert.equal(plan.validEntries[0].email, 'ada@example.com');
+  assert.equal(plan.validEntries[0].name, 'Ada Lovelace');
+  assert.deepEqual(plan.validEntries[0].tags, ['may-campaign']);
+  assert.equal(plan.counts.duplicateInBatch, 1);
+  assert.equal(plan.counts.alreadySubscribed, 1);
+  assert.equal(plan.counts.suppressed, 2);
+  assert.equal(plan.counts.invalid, 1);
+
+  const rejectedCsv = buildRejectedImportCsv(plan.rejectedRows);
+  assert.ok(rejectedCsv.includes('bad-email@'));
+  assert.ok(rejectedCsv.includes('Invalid email address syntax'));
+});
+
+test('parseXlsxBufferToRows extracts sharedStrings and inlineStr rows from OpenXML .xlsx archives', () => {
+  const zipped = zipSync({
+    'xl/sharedStrings.xml': strToU8(
+      '<?xml version="1.0" encoding="UTF-8"?><sst><si><t>Email</t></si><si><t>Name</t></si><si><t>jane@example.com</t></si><si><t>Jane Doe</t></si></sst>'
+    ),
+    'xl/worksheets/sheet1.xml': strToU8(
+      '<?xml version="1.0" encoding="UTF-8"?><worksheet><sheetData>' +
+        '<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row>' +
+        '<row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2" t="s"><v>3</v></c></row>' +
+        '<row r="3"><c r="A3" t="inlineStr"><is><t>mark@example.com</t></is></c><c r="B3" t="inlineStr"><is><t>Mark Lee</t></is></c></row>' +
+      '</sheetData></worksheet>'
+    ),
+  });
+  const ab = zipped.buffer.slice(zipped.byteOffset, zipped.byteOffset + zipped.byteLength);
+  const rows = parseXlsxBufferToRows(ab as ArrayBuffer);
+  assert.deepEqual(rows, [
+    ['Email', 'Name'],
+    ['jane@example.com', 'Jane Doe'],
+    ['mark@example.com', 'Mark Lee'],
+  ]);
+});
+
+
 

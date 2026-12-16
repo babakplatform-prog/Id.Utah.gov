@@ -13,7 +13,6 @@ import type {
   VisitorAlertRecord,
 } from '../../src/types/portal';
 import {
-  buildResendEmailPayload,
   DEFAULT_PORTAL_CONFIG,
   escapeHtml,
   evaluateDeliverabilityRecords,
@@ -21,42 +20,34 @@ import {
   inferContactMethod,
   parseSubscriberBulkInput,
   parseTestSeedEmails,
+  REQUIRED_FROM_EMAIL,
+  REQUIRED_FROM_NAME,
+  REQUIRED_REPLY_TO_EMAIL,
   sanitizePortalConfig,
   validateEmailDomainName,
   validatePublicImportUrl,
+  validateSendingSubdomainEmail,
 } from '../../src/utils/portalLogic';
-
-interface D1Result<T = Record<string, unknown>> {
-  results: T[];
-  success: boolean;
-  meta: {
-    changes?: number;
-  };
-}
-
-interface D1PreparedStatement {
-  bind(...values: unknown[]): D1PreparedStatement;
-  first<T = Record<string, unknown>>(colName?: string): Promise<T | null>;
-  all<T = Record<string, unknown>>(): Promise<D1Result<T>>;
-  run(): Promise<D1Result>;
-}
-
-interface D1Database {
-  prepare(query: string): D1PreparedStatement;
-  batch<T = unknown>(statements: D1PreparedStatement[]): Promise<D1Result<T>[]>;
-  exec(query: string): Promise<{ count: number; duration: number }>;
-}
-
-interface PagesEnv {
-  DB?: D1Database;
-  RESEND_API_KEY?: string;
-  RESEND_DEFAULT_FROM?: string;
-  ADMIN_ALERT_EMAIL?: string;
-  ADMIN_ALERT_WEBHOOK_URL?: string;
-  EXTERNAL_DB_API_KEY?: string;
-  APP_URL?: string;
-  CLOUDFLARE_PAGES_ORIGIN?: string;
-}
+import { normalizeTagList } from '../../src/utils/subscriberImport';
+import {
+  type D1Database,
+  type PagesEnv,
+  dispatchResendBatchD1,
+  ensureComplianceTablesD1,
+  generateIdD1,
+  getUnsubscribeSecretD1,
+  handleResendWebhookRequestD1,
+  handleUnsubscribeRequestD1,
+  importSubscribersBatchD1,
+  listActiveSendableSubscribersD1,
+  listCampaignsD1,
+  listSendLogsD1,
+  listSubscribersD1,
+  mapCampaignRowD1,
+  mapSubscriberRowD1,
+  recordSendLogsAndStatsD1,
+  updateSubscriberStatusD1,
+} from '../_compliance';
 
 interface PagesEventContext {
   request: Request;
@@ -231,6 +222,7 @@ async function ensureSchema(db: D1Database, env: PagesEnv): Promise<void> {
 
   await ensureColumn(db, 'sessions', 'username', "TEXT NOT NULL DEFAULT ''");
   await ensureColumn(db, 'registered_accounts', 'username', "TEXT NOT NULL DEFAULT ''");
+  await ensureComplianceTablesD1(db);
 
   const defaults: Record<string, string> = {
     alertEmail: env.ADMIN_ALERT_EMAIL || 'alerts@loveportal.org',
@@ -342,44 +334,7 @@ function mapAlertRow(row: Record<string, unknown>): VisitorAlertRecord {
   };
 }
 
-function mapSubscriberRow(row: Record<string, unknown>): NewsletterSubscriberRecord {
-  const rawStatus = String(row.status ?? 'subscribed');
-  const status: SubscriberStatus =
-    rawStatus === 'unsubscribed' || rawStatus === 'bounced' ? rawStatus : 'subscribed';
-  return {
-    id: String(row.id),
-    email: String(row.email),
-    name: String(row.name ?? ''),
-    status,
-    consentSource: String(row.consent_source ?? 'Admin Opt-In Import'),
-    unsubscribeToken: String(row.unsubscribe_token ?? ''),
-    createdAt: String(row.created_at),
-    updatedAt: String(row.updated_at),
-  };
-}
-
-function mapCampaignRow(row: Record<string, unknown>): NewsletterCampaignRecord {
-  const rawStatus = String(row.status ?? 'sent');
-  const status: NewsletterCampaignRecord['status'] =
-    rawStatus === 'partial' || rawStatus === 'failed' ? rawStatus : 'sent';
-  return {
-    id: String(row.id),
-    fromName: String(row.from_name ?? ''),
-    fromEmail: String(row.from_email ?? ''),
-    replyTo: String(row.reply_to ?? ''),
-    subject: String(row.subject ?? ''),
-    previewText: String(row.preview_text ?? ''),
-    bodyText: String(row.body_text ?? ''),
-    physicalAddress: String(row.physical_address ?? ''),
-    recipientCount: Number(row.recipient_count ?? 0),
-    sentCount: Number(row.sent_count ?? 0),
-    failedCount: Number(row.failed_count ?? 0),
-    provider: String(row.provider ?? 'resend'),
-    status,
-    errorSummary: String(row.error_summary ?? ''),
-    createdAt: String(row.created_at),
-  };
-}
+// Subscriber and campaign row mapping handled via ../_compliance helpers.
 
 function flattenSessionForExternalDb(session: ClaimantSessionRecord): Record<string, unknown> {
   const bio = session.bioData;
@@ -489,32 +444,28 @@ async function createVisitorAlertD1(
   return mapAlertRow(row!);
 }
 
-async function listSubscribersD1(db: D1Database): Promise<NewsletterSubscriberRecord[]> {
-  const res = await db
-    .prepare('SELECT * FROM newsletter_subscribers ORDER BY created_at DESC LIMIT 1000')
-    .all();
-  return res.results.map(mapSubscriberRow);
-}
-
-async function listCampaignsD1(db: D1Database): Promise<NewsletterCampaignRecord[]> {
-  const res = await db
-    .prepare('SELECT * FROM newsletter_campaigns ORDER BY created_at DESC LIMIT 100')
-    .all();
-  return res.results.map(mapCampaignRow);
-}
-
 async function getAdminDashboardDataD1(db: D1Database, env: PagesEnv) {
-  const [sessionsRes, logsRes, alertsRes, accountsRes, subscribers, campaigns, settings, portalConfig] =
-    await Promise.all([
-      db.prepare('SELECT * FROM sessions ORDER BY created_at DESC LIMIT 250').all(),
-      db.prepare('SELECT * FROM verification_logs ORDER BY created_at DESC LIMIT 400').all(),
-      db.prepare('SELECT * FROM visitor_alerts ORDER BY created_at DESC LIMIT 200').all(),
-      db.prepare('SELECT * FROM registered_accounts ORDER BY created_at DESC LIMIT 100').all(),
-      listSubscribersD1(db),
-      listCampaignsD1(db),
-      getAdminSettingsD1(db),
-      getPortalConfigD1(db),
-    ]);
+  const [
+    sessionsRes,
+    logsRes,
+    alertsRes,
+    accountsRes,
+    subscribers,
+    campaigns,
+    sendLogs,
+    settings,
+    portalConfig,
+  ] = await Promise.all([
+    db.prepare('SELECT * FROM sessions ORDER BY created_at DESC LIMIT 250').all(),
+    db.prepare('SELECT * FROM verification_logs ORDER BY created_at DESC LIMIT 400').all(),
+    db.prepare('SELECT * FROM visitor_alerts ORDER BY created_at DESC LIMIT 200').all(),
+    db.prepare('SELECT * FROM registered_accounts ORDER BY created_at DESC LIMIT 100').all(),
+    listSubscribersD1(db),
+    listCampaignsD1(db),
+    listSendLogsD1(db, 150),
+    getAdminSettingsD1(db),
+    getPortalConfigD1(db),
+  ]);
 
   const verificationLogs = logsRes.results.map(mapVerificationLogRow);
   const logsMap = new Map<string, VerificationLogRecord[]>();
@@ -537,8 +488,9 @@ async function getAdminDashboardDataD1(db: D1Database, env: PagesEnv) {
     })) as RegisteredAccountRecord[],
     newsletterSubscribers: subscribers,
     newsletterCampaigns: campaigns,
+    newsletterSendLogs: sendLogs,
     resendConfigured: Boolean(env.RESEND_API_KEY && env.RESEND_API_KEY.trim()),
-    defaultFromEmail: (env.RESEND_DEFAULT_FROM || '').trim(),
+    defaultFromEmail: REQUIRED_FROM_EMAIL,
     settings,
     portalConfig,
   };
@@ -1332,9 +1284,49 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
     return jsonResponse({
       subscribers: await listSubscribersD1(db),
       campaigns: await listCampaignsD1(db),
+      sendLogs: await listSendLogsD1(db, 150),
       resendConfigured: Boolean(env.RESEND_API_KEY && env.RESEND_API_KEY.trim()),
-      defaultFromEmail: (env.RESEND_DEFAULT_FROM || '').trim(),
+      webhookConfigured: Boolean(env.RESEND_WEBHOOK_SECRET && env.RESEND_WEBHOOK_SECRET.trim()),
+      unsubscribeSecretConfigured: Boolean(env.UNSUBSCRIBE_SECRET && env.UNSUBSCRIBE_SECRET.trim()),
+      defaultFromEmail: REQUIRED_FROM_EMAIL,
+      defaultReplyTo: REQUIRED_REPLY_TO_EMAIL,
     });
+  }
+
+  // POST /api/admin/newsletter/import-batch
+  if (method === 'POST' && subPath === 'admin/newsletter/import-batch') {
+    const body = await readJsonBody(request);
+    const rawEntries = Array.isArray(body.entries) ? body.entries : [];
+    const sourceLabel = String(body.source ?? 'Admin Import').trim().slice(0, 120) || 'Admin Import';
+    const batchTags = normalizeTagList(body.batchTags as string | string[] | undefined);
+
+    if (rawEntries.length === 0) {
+      return jsonResponse({ error: 'No subscriber entries provided in import batch.' }, 400);
+    }
+    if (rawEntries.length > 5000) {
+      return jsonResponse(
+        { error: 'Single import batch exceeds 5,000 rows. Split larger imports into chunks.' },
+        400
+      );
+    }
+
+    const normalizedEntries = rawEntries.map((item: unknown) => {
+      const rec = item && typeof item === 'object' ? (item as Record<string, unknown>) : {};
+      return {
+        email: String(rec.email ?? ''),
+        name: String(rec.name ?? ''),
+        tags: Array.isArray(rec.tags) ? rec.tags.map(String) : normalizeTagList(String(rec.tags ?? '')),
+      };
+    });
+
+    const result = await importSubscribersBatchD1(db, normalizedEntries, sourceLabel, batchTags);
+    return jsonResponse(
+      {
+        ...result,
+        message: `Imported ${result.added} subscriber${result.added === 1 ? '' : 's'} (${result.skippedDuplicate} duplicates, ${result.skippedSuppressed} suppressed preserved, ${result.rejectedInvalid} invalid rejected).`,
+      },
+      201
+    );
   }
 
   // POST /api/admin/newsletter/subscribers
@@ -1343,9 +1335,12 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
     const rawBulk = String(body.bulkText ?? '').trim();
     const singleEmail = String(body.email ?? '').trim();
     const singleName = String(body.name ?? '').trim();
-    const consentSource = String(body.consentSource ?? 'Admin Opt-In Import').trim() || 'Admin Opt-In Import';
+    const consentSource =
+      String(body.consentSource ?? body.source ?? 'Admin Manual Entry').trim() ||
+      'Admin Manual Entry';
+    const batchTags = normalizeTagList((body.tags ?? body.batchTags) as string | string[] | undefined);
 
-    const entries: Array<{ email: string; name: string }> = [];
+    const entries: Array<{ email: string; name: string; tags?: string[] }> = [];
     const invalid: string[] = [];
 
     if (rawBulk) {
@@ -1353,9 +1348,7 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
       entries.push(...parsed.valid);
       invalid.push(...parsed.invalid);
     } else if (singleEmail) {
-      const parsed = parseSubscriberBulkInput(singleName ? `${singleName} <${singleEmail}>` : singleEmail);
-      entries.push(...parsed.valid);
-      invalid.push(...parsed.invalid);
+      entries.push({ email: singleEmail, name: singleName, tags: batchTags });
     }
 
     if (entries.length === 0) {
@@ -1370,38 +1363,16 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
       );
     }
 
-    const now = new Date().toISOString();
-    let added = 0;
-    let skipped = 0;
-
-    for (const item of entries) {
-      const email = item.email.trim().toLowerCase().slice(0, 160);
-      const name = item.name.trim().slice(0, 120);
-      if (!email) continue;
-      const existing = await db
-        .prepare('SELECT id FROM newsletter_subscribers WHERE email = ?')
-        .bind(email)
-        .first();
-      if (existing) {
-        skipped += 1;
-        continue;
-      }
-      await db
-        .prepare(
-          `INSERT INTO newsletter_subscribers (id, email, name, status, consent_source, unsubscribe_token, created_at, updated_at)
-           VALUES (?, ?, ?, 'subscribed', ?, ?, ?, ?)`
-        )
-        .bind(generateId('sub'), email, name, consentSource.slice(0, 120), generateHexToken(18), now, now)
-        .run();
-      added += 1;
-    }
-
+    const result = await importSubscribersBatchD1(db, entries, consentSource, batchTags);
     return jsonResponse(
       {
-        added,
-        skipped,
-        invalidCount: invalid.length,
-        subscribers: await listSubscribersD1(db),
+        added: result.added,
+        skipped: result.skippedDuplicate + result.skippedSuppressed,
+        skippedDuplicate: result.skippedDuplicate,
+        skippedSuppressed: result.skippedSuppressed,
+        rejectedInvalid: result.rejectedInvalid + invalid.length,
+        rejectedRows: result.rejectedRows,
+        subscribers: result.subscribers,
       },
       201
     );
@@ -1486,35 +1457,17 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
         });
       }
 
-      const now = new Date().toISOString();
-      let added = 0;
-      let skipped = 0;
-      for (const item of entries) {
-        const email = item.email.slice(0, 160);
-        const existing = await db.prepare('SELECT id FROM newsletter_subscribers WHERE email = ?').bind(email).first();
-        if (existing) {
-          skipped += 1;
-          continue;
-        }
-        await db
-          .prepare(
-            `INSERT INTO newsletter_subscribers (id, email, name, status, consent_source, unsubscribe_token, created_at, updated_at)
-             VALUES (?, ?, ?, 'subscribed', ?, ?, ?, ?)`
-          )
-          .bind(generateId('sub'), email, item.name.slice(0, 120), 'Resend Contacts Sync', generateHexToken(18), now, now)
-          .run();
-        added += 1;
-      }
+      const result = await importSubscribersBatchD1(db, entries, 'Resend Contacts Sync', []);
 
       return jsonResponse({
-        added,
-        skipped,
+        added: result.added,
+        skipped: result.skippedDuplicate + result.skippedSuppressed,
+        skippedDuplicate: result.skippedDuplicate,
+        skippedSuppressed: result.skippedSuppressed,
         unsubscribedSkipped,
         totalFetched: entries.length,
-        subscribers: await listSubscribersD1(db),
-        message: `Synced from Resend: ${added} added, ${skipped} already listed${
-          unsubscribedSkipped > 0 ? `, ${unsubscribedSkipped} unsubscribed skipped` : ''
-        }.`,
+        subscribers: result.subscribers,
+        message: `Synced from Resend: ${result.added} added, ${result.skippedDuplicate} duplicates, ${result.skippedSuppressed} suppressed preserved.`,
       });
     } catch (err) {
       return jsonResponse(
@@ -1591,35 +1544,18 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
         return jsonResponse({ error: 'No valid email addresses were found at that URL.' }, 400);
       }
 
-      const now = new Date().toISOString();
-      let added = 0;
-      let skipped = 0;
-      for (const item of extracted.valid) {
-        const email = item.email.trim().toLowerCase().slice(0, 160);
-        if (!email) continue;
-        const existing = await db.prepare('SELECT id FROM newsletter_subscribers WHERE email = ?').bind(email).first();
-        if (existing) {
-          skipped += 1;
-          continue;
-        }
-        await db
-          .prepare(
-            `INSERT INTO newsletter_subscribers (id, email, name, status, consent_source, unsubscribe_token, created_at, updated_at)
-             VALUES (?, ?, ?, 'subscribed', ?, ?, ?, ?)`
-          )
-          .bind(generateId('sub'), email, item.name.trim().slice(0, 120), consentSource, generateHexToken(18), now, now)
-          .run();
-        added += 1;
-      }
+      const result = await importSubscribersBatchD1(db, extracted.valid, consentSource, []);
 
       return jsonResponse({
-        added,
-        skipped,
+        added: result.added,
+        skipped: result.skippedDuplicate + result.skippedSuppressed,
+        skippedDuplicate: result.skippedDuplicate,
+        skippedSuppressed: result.skippedSuppressed,
         invalidCount: extracted.invalidCount,
         unsubscribedSkipped: extracted.unsubscribedSkipped,
-        subscribers: await listSubscribersD1(db),
-        message: `Imported ${added} subscriber${added === 1 ? '' : 's'} from URL${
-          skipped > 0 ? ` (${skipped} already listed)` : ''
+        subscribers: result.subscribers,
+        message: `Imported ${result.added} subscriber${result.added === 1 ? '' : 's'} from URL${
+          result.skippedDuplicate > 0 ? ` (${result.skippedDuplicate} duplicates)` : ''
         }.`,
       });
     } catch (err) {
@@ -1637,21 +1573,23 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
     if (method === 'PATCH') {
       const body = await readJsonBody(request);
       const status = body.status as SubscriberStatus;
-      const allowed: SubscriberStatus[] = ['subscribed', 'unsubscribed', 'bounced'];
+      const reason = String(body.reason ?? '').trim().slice(0, 240);
+      const allowed: SubscriberStatus[] = [
+        'pending',
+        'subscribed',
+        'unsubscribed',
+        'bounced',
+        'complained',
+      ];
       if (!allowed.includes(status)) {
         return jsonResponse({ error: 'Invalid subscriber status.' }, 400);
       }
-      const now = new Date().toISOString();
-      const result = await db
-        .prepare('UPDATE newsletter_subscribers SET status = ?, updated_at = ? WHERE id = ?')
-        .bind(status, now, id)
-        .run();
-      if (!result.meta.changes) {
+      const updated = await updateSubscriberStatusD1(db, id, status, reason);
+      if (!updated) {
         return jsonResponse({ error: 'Subscriber not found.' }, 404);
       }
-      const row = await db.prepare('SELECT * FROM newsletter_subscribers WHERE id = ?').bind(id).first();
       return jsonResponse({
-        subscriber: mapSubscriberRow(row!),
+        subscriber: updated,
         subscribers: await listSubscribersD1(db),
       });
     }
@@ -1810,6 +1748,199 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
     return jsonResponse({ report });
   }
 
+  const parseCampaignBodyD1 = (body: Record<string, unknown>) => {
+    const mode = body.mode === 'test' ? 'test' : 'broadcast';
+    const campaignType: 'newsletter' | 'promotion' =
+      body.campaignType === 'promotion' ? 'promotion' : 'newsletter';
+    const fromName = String(body.fromName ?? REQUIRED_FROM_NAME).trim().slice(0, 120) || REQUIRED_FROM_NAME;
+    const fromEmail = String(body.fromEmail ?? REQUIRED_FROM_EMAIL).trim().toLowerCase().slice(0, 160);
+    const replyTo = String(body.replyTo ?? REQUIRED_REPLY_TO_EMAIL).trim().toLowerCase().slice(0, 160);
+    const subject = String(body.subject ?? '').trim().slice(0, 200);
+    const previewText = String(body.previewText ?? '').trim().slice(0, 200);
+    const bodyText = String(body.bodyText ?? '').trim().slice(0, 20000);
+    const ctaLabel = String(body.ctaLabel ?? '').trim().slice(0, 60);
+    const ctaUrl = String(body.ctaUrl ?? '').trim().slice(0, 400);
+    const physicalAddress = String(body.physicalAddress ?? '').trim().slice(0, 300);
+    const audienceTag = String(body.audienceTag ?? '').trim().toLowerCase().slice(0, 64);
+    const delayMs = Math.min(3000, Math.max(250, Number(body.batchDelayMs ?? 600) || 600));
+    const rawTestInput = (body.testEmails ?? body.testEmail ?? '') as string | string[];
+    return {
+      mode,
+      campaignType,
+      fromName,
+      fromEmail,
+      replyTo,
+      subject,
+      previewText,
+      bodyText,
+      ctaLabel,
+      ctaUrl,
+      physicalAddress,
+      audienceTag,
+      delayMs,
+      rawTestInput,
+    };
+  };
+
+  // POST /api/admin/newsletter/campaigns/prepare
+  if (method === 'POST' && subPath === 'admin/newsletter/campaigns/prepare') {
+    const resendApiKey = (env.RESEND_API_KEY || '').trim();
+    if (!resendApiKey) {
+      return jsonResponse({ error: 'RESEND_API_KEY is not configured in Cloudflare Pages variables.' }, 400);
+    }
+    const body = await readJsonBody(request);
+    const parsed = parseCampaignBodyD1(body);
+    const domainCheck = validateSendingSubdomainEmail(parsed.fromEmail);
+    if (!domainCheck.ok || !domainCheck.email) {
+      return jsonResponse({ error: domainCheck.error }, 400);
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(parsed.replyTo)) {
+      return jsonResponse({ error: 'Please provide a valid Reply-To email address.' }, 400);
+    }
+    if (!parsed.subject || !parsed.bodyText) {
+      return jsonResponse({ error: 'Subject line and message body are required.' }, 400);
+    }
+
+    const recipients = await listActiveSendableSubscribersD1(db, parsed.audienceTag);
+    if (recipients.length === 0) {
+      return jsonResponse({ error: 'No active subscribed contacts matched your audience filter.' }, 400);
+    }
+
+    const cmpId = generateIdD1('cmp');
+    const now = new Date().toISOString();
+    await db
+      .prepare(
+        `INSERT INTO newsletter_campaigns (id, from_name, from_email, reply_to, subject, preview_text, body_text, physical_address, audience_tag, recipient_count, sent_count, failed_count, provider, status, error_summary, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 'resend', 'sending', '', ?)`
+      )
+      .bind(
+        cmpId,
+        parsed.fromName,
+        domainCheck.email,
+        parsed.replyTo,
+        parsed.subject,
+        parsed.previewText,
+        parsed.bodyText,
+        parsed.physicalAddress,
+        parsed.audienceTag,
+        recipients.length,
+        now
+      )
+      .run();
+    const row = await db.prepare('SELECT * FROM newsletter_campaigns WHERE id = ?').bind(cmpId).first();
+    const campaign = mapCampaignRowD1(row!);
+
+    return jsonResponse(
+      {
+        campaignId: cmpId,
+        campaign,
+        recipientIds: recipients.map((r) => r.id),
+        totalRecipients: recipients.length,
+      },
+      201
+    );
+  }
+
+  // POST /api/admin/newsletter/campaigns/send-batch
+  if (method === 'POST' && subPath === 'admin/newsletter/campaigns/send-batch') {
+    const resendApiKey = (env.RESEND_API_KEY || '').trim();
+    if (!resendApiKey) {
+      return jsonResponse({ error: 'RESEND_API_KEY is not configured in Cloudflare Pages variables.' }, 400);
+    }
+    const body = await readJsonBody(request);
+    const campaignId = String(body.campaignId ?? '').trim();
+    const recipientIds = Array.isArray(body.recipientIds)
+      ? body.recipientIds.map(String).slice(0, 100)
+      : [];
+    if (!campaignId || recipientIds.length === 0) {
+      return jsonResponse({ error: 'campaignId and recipientIds are required.' }, 400);
+    }
+    const parsed = parseCampaignBodyD1(body);
+    const domainCheck = validateSendingSubdomainEmail(parsed.fromEmail);
+    if (!domainCheck.ok || !domainCheck.email) {
+      return jsonResponse({ error: domainCheck.error }, 400);
+    }
+
+    const activeBatch = await listActiveSendableSubscribersD1(db, parsed.audienceTag, recipientIds);
+    const suppressedSkipped = recipientIds.length - activeBatch.length;
+    if (activeBatch.length === 0) {
+      return jsonResponse({ sentCount: 0, failedCount: 0, suppressedSkipped });
+    }
+
+    const result = await dispatchResendBatchD1({
+      resendApiKey,
+      unsubSecret: getUnsubscribeSecretD1(env),
+      campaignId,
+      recipients: activeBatch.map((s) => ({ id: s.id, email: s.email, name: s.name })),
+      fromName: parsed.fromName,
+      fromEmail: domainCheck.email,
+      replyTo: parsed.replyTo,
+      subject: parsed.subject,
+      previewText: parsed.previewText,
+      bodyText: parsed.bodyText,
+      physicalAddress: parsed.physicalAddress,
+      campaignType: parsed.campaignType,
+      ctaLabel: parsed.ctaLabel,
+      ctaUrl: parsed.ctaUrl,
+      isTest: false,
+      delayMs: parsed.delayMs,
+    });
+
+    if (result.logs.length > 0) {
+      await recordSendLogsAndStatsD1(db, result.logs);
+    }
+
+    const existing = await db.prepare('SELECT error_summary FROM newsletter_campaigns WHERE id = ?').bind(campaignId).first();
+    const nextErr = [String(existing?.error_summary ?? ''), result.errors.join('; ')]
+      .filter(Boolean)
+      .join('; ')
+      .slice(0, 300);
+
+    await db
+      .prepare(
+        `UPDATE newsletter_campaigns
+         SET sent_count = sent_count + ?,
+             failed_count = failed_count + ?,
+             status = 'sending',
+             error_summary = ?
+         WHERE id = ?`
+      )
+      .bind(result.sentCount, result.failedCount, nextErr, campaignId)
+      .run();
+
+    const updatedRow = await db.prepare('SELECT * FROM newsletter_campaigns WHERE id = ?').bind(campaignId).first();
+    return jsonResponse({
+      sentCount: result.sentCount,
+      failedCount: result.failedCount,
+      suppressedSkipped,
+      errors: result.errors,
+      campaign: updatedRow ? mapCampaignRowD1(updatedRow) : null,
+    });
+  }
+
+  // POST /api/admin/newsletter/campaigns/complete
+  if (method === 'POST' && subPath === 'admin/newsletter/campaigns/complete') {
+    const body = await readJsonBody(request);
+    const campaignId = String(body.campaignId ?? '').trim();
+    if (!campaignId) {
+      return jsonResponse({ error: 'campaignId is required.' }, 400);
+    }
+    const existing = await db.prepare('SELECT * FROM newsletter_campaigns WHERE id = ?').bind(campaignId).first();
+    if (!existing) {
+      return jsonResponse({ error: 'Campaign not found.' }, 404);
+    }
+    const sent = Number(existing.sent_count ?? 0);
+    const failed = Number(existing.failed_count ?? 0);
+    const finalStatus: NewsletterCampaignRecord['status'] =
+      failed === 0 && sent > 0 ? 'sent' : sent > 0 ? 'partial' : 'failed';
+    await db
+      .prepare('UPDATE newsletter_campaigns SET status = ? WHERE id = ?')
+      .bind(finalStatus, campaignId)
+      .run();
+    const updatedRow = await db.prepare('SELECT * FROM newsletter_campaigns WHERE id = ?').bind(campaignId).first();
+    return jsonResponse({ campaign: updatedRow ? mapCampaignRowD1(updatedRow) : null });
+  }
+
   // POST /api/admin/newsletter/send
   if (method === 'POST' && subPath === 'admin/newsletter/send') {
     const resendApiKey = (env.RESEND_API_KEY || '').trim();
@@ -1824,32 +1955,21 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
     }
 
     const body = await readJsonBody(request);
-    const mode = body.mode === 'test' ? 'test' : 'broadcast';
-    const campaignType = body.campaignType === 'promotion' ? 'promotion' : 'newsletter';
-    const fromName = String(body.fromName ?? 'LOVE Updates').trim().slice(0, 120);
-    const fromEmail = String(body.fromEmail ?? '').trim().slice(0, 160);
-    const replyTo = String(body.replyTo ?? '').trim().slice(0, 160);
-    const subject = String(body.subject ?? '').trim().slice(0, 200);
-    const previewText = String(body.previewText ?? '').trim().slice(0, 200);
-    const bodyText = String(body.bodyText ?? '').trim().slice(0, 20000);
-    const ctaLabel = String(body.ctaLabel ?? '').trim().slice(0, 60);
-    const ctaUrl = String(body.ctaUrl ?? '').trim().slice(0, 400);
-    const physicalAddress = String(body.physicalAddress ?? '').trim().slice(0, 300);
-    const rawTestInput = (body.testEmails ?? body.testEmail ?? '') as string | string[];
-
-    const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    if (!emailPattern.test(fromEmail)) {
-      return jsonResponse({ error: 'Please provide a valid custom domain From email address.' }, 400);
+    const parsed = parseCampaignBodyD1(body);
+    const domainCheck = validateSendingSubdomainEmail(parsed.fromEmail);
+    if (!domainCheck.ok || !domainCheck.email) {
+      return jsonResponse({ error: domainCheck.error }, 400);
     }
-    if (replyTo && !emailPattern.test(replyTo)) {
+    if (parsed.replyTo && !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(parsed.replyTo)) {
       return jsonResponse({ error: 'Please provide a valid Reply-To email address.' }, 400);
     }
-    if (!subject || !bodyText) {
+    if (!parsed.subject || !parsed.bodyText) {
       return jsonResponse({ error: 'Subject line and message body are required.' }, 400);
     }
 
-    const parsedSeeds = mode === 'test' ? parseTestSeedEmails(rawTestInput) : { valid: [], invalid: [] };
-    if (mode === 'test' && parsedSeeds.valid.length === 0) {
+    const parsedSeeds =
+      parsed.mode === 'test' ? parseTestSeedEmails(parsed.rawTestInput) : { valid: [], invalid: [] };
+    if (parsed.mode === 'test' && parsedSeeds.valid.length === 0) {
       return jsonResponse(
         {
           error:
@@ -1861,122 +1981,81 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
       );
     }
 
-    const baseUrl = (env.APP_URL || '').trim().replace(/\/+$/, '') || url.origin;
-    const allSubscribers = await listSubscribersD1(db);
     const recipients =
-      mode === 'test'
-        ? parsedSeeds.valid.map((email) => ({
-            email,
-            name: 'Inbox Placement Test',
-            unsubscribeToken: 'test-preview',
-          }))
-        : allSubscribers.filter((s) => s.status === 'subscribed');
+      parsed.mode === 'test'
+        ? parsedSeeds.valid.map((email) => ({ id: 'test', email, name: 'Inbox Placement Test' }))
+        : (await listActiveSendableSubscribersD1(db, parsed.audienceTag)).map((s) => ({
+            id: s.id,
+            email: s.email,
+            name: s.name,
+          }));
 
     if (recipients.length === 0) {
       return jsonResponse({ error: 'No active subscribed contacts found. Add subscribers first.' }, 400);
     }
 
-    const payloads = recipients.map((r) =>
-      buildResendEmailPayload({
-        fromName,
-        fromEmail,
-        replyTo,
-        toEmail: r.email,
-        recipientName: r.name,
-        subject: mode === 'test' ? `[TEST] ${subject}` : subject,
-        previewText,
-        bodyText,
-        physicalAddress,
-        unsubscribeUrl: `${baseUrl}/api/newsletter/unsubscribe?token=${encodeURIComponent(r.unsubscribeToken)}`,
-        campaignType,
-        ctaLabel,
-        ctaUrl,
-      })
-    );
-
-    let sentCount = 0;
-    let failedCount = 0;
-    const errors: string[] = [];
-
-    try {
-      if (payloads.length === 1) {
-        const resp = await fetch('https://api.resend.com/emails', {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${resendApiKey}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify(payloads[0]),
-        });
-        if (resp.ok) {
-          sentCount = 1;
-        } else {
-          failedCount = 1;
-          const errBody = await resp.text();
-          errors.push(`Resend HTTP ${resp.status}: ${errBody.slice(0, 180)}`);
-        }
-      } else {
-        for (let i = 0; i < payloads.length; i += 100) {
-          const chunk = payloads.slice(i, i + 100);
-          const resp = await fetch('https://api.resend.com/emails/batch', {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${resendApiKey}`,
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify(chunk),
-          });
-          if (resp.ok) {
-            sentCount += chunk.length;
-          } else {
-            failedCount += chunk.length;
-            const errBody = await resp.text();
-            errors.push(`Resend batch HTTP ${resp.status}: ${errBody.slice(0, 180)}`);
-          }
-        }
-      }
-    } catch (err) {
-      failedCount = recipients.length - sentCount;
-      errors.push(err instanceof Error ? err.message : 'Network error contacting Resend.');
-    }
+    const campaignId = parsed.mode === 'test' ? 'test' : generateIdD1('cmp');
+    const result = await dispatchResendBatchD1({
+      resendApiKey,
+      unsubSecret: getUnsubscribeSecretD1(env),
+      campaignId,
+      recipients,
+      fromName: parsed.fromName,
+      fromEmail: domainCheck.email,
+      replyTo: parsed.replyTo || REQUIRED_REPLY_TO_EMAIL,
+      subject: parsed.subject,
+      previewText: parsed.previewText,
+      bodyText: parsed.bodyText,
+      physicalAddress: parsed.physicalAddress,
+      campaignType: parsed.campaignType,
+      ctaLabel: parsed.ctaLabel,
+      ctaUrl: parsed.ctaUrl,
+      isTest: parsed.mode === 'test',
+      delayMs: parsed.delayMs,
+    });
 
     const campaignStatus: NewsletterCampaignRecord['status'] =
-      failedCount === 0 ? 'sent' : sentCount > 0 ? 'partial' : 'failed';
+      result.failedCount === 0 ? 'sent' : result.sentCount > 0 ? 'partial' : 'failed';
 
     let campaign: NewsletterCampaignRecord | null = null;
-    if (mode !== 'test') {
-      const cmpId = generateId('cmp');
+    if (parsed.mode !== 'test') {
       const now = new Date().toISOString();
       await db
         .prepare(
-          `INSERT INTO newsletter_campaigns (id, from_name, from_email, reply_to, subject, preview_text, body_text, physical_address, recipient_count, sent_count, failed_count, provider, status, error_summary, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'resend', ?, ?, ?)`
+          `INSERT INTO newsletter_campaigns (id, from_name, from_email, reply_to, subject, preview_text, body_text, physical_address, audience_tag, recipient_count, sent_count, failed_count, provider, status, error_summary, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'resend', ?, ?, ?)`
         )
         .bind(
-          cmpId,
-          fromName,
-          fromEmail,
-          replyTo,
-          subject,
-          previewText,
-          bodyText,
-          physicalAddress,
+          campaignId,
+          parsed.fromName,
+          domainCheck.email,
+          parsed.replyTo || REQUIRED_REPLY_TO_EMAIL,
+          parsed.subject,
+          parsed.previewText,
+          parsed.bodyText,
+          parsed.physicalAddress,
+          parsed.audienceTag,
           recipients.length,
-          sentCount,
-          failedCount,
+          result.sentCount,
+          result.failedCount,
           campaignStatus,
-          errors.join('; ').slice(0, 300),
+          result.errors.join('; ').slice(0, 300),
           now
         )
         .run();
-      const row = await db.prepare('SELECT * FROM newsletter_campaigns WHERE id = ?').bind(cmpId).first();
-      campaign = row ? mapCampaignRow(row) : null;
+      if (result.logs.length > 0) {
+        await recordSendLogsAndStatsD1(db, result.logs);
+      }
+      const row = await db.prepare('SELECT * FROM newsletter_campaigns WHERE id = ?').bind(campaignId).first();
+      campaign = row ? mapCampaignRowD1(row) : null;
     }
 
-    if (sentCount === 0) {
+    if (result.sentCount === 0) {
       return jsonResponse(
         {
-          error: errors[0] || 'Resend rejected the campaign request. Verify your sending domain in Resend.',
+          error:
+            result.errors[0] ||
+            'Resend rejected the campaign request. Verify your sending domain in Resend.',
           campaign,
         },
         502
@@ -1984,68 +2063,25 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
     }
 
     return jsonResponse({
-      sentCount,
-      failedCount,
-      testedAddresses: mode === 'test' ? parsedSeeds.valid : undefined,
+      sentCount: result.sentCount,
+      failedCount: result.failedCount,
+      testedAddresses: parsed.mode === 'test' ? parsedSeeds.valid : undefined,
       campaign,
       message:
-        mode === 'test'
+        parsed.mode === 'test'
           ? `Sent inbox placement test to ${parsedSeeds.valid.join(', ')} via Resend.`
-          : `Campaign sent via Resend: ${sentCount} delivered, ${failedCount} failed.`,
+          : `Campaign sent via Resend: ${result.sentCount} delivered, ${result.failedCount} failed.`,
     });
   }
 
   // POST / GET /api/newsletter/unsubscribe
   if (subPath === 'newsletter/unsubscribe') {
-    if (method === 'POST') {
-      const body = await readJsonBody(request);
-      const token = String(url.searchParams.get('token') ?? body.token ?? '').trim();
-      if (token === 'test-preview') {
-        return jsonResponse({ ok: true, message: 'Test unsubscribe verified.' });
-      }
-      const row = await db
-        .prepare('SELECT * FROM newsletter_subscribers WHERE unsubscribe_token = ?')
-        .bind(token)
-        .first();
-      if (!row) {
-        return jsonResponse({ error: 'Unsubscribe link not found or expired.' }, 404);
-      }
-      const now = new Date().toISOString();
-      await db
-        .prepare("UPDATE newsletter_subscribers SET status = 'unsubscribed', updated_at = ? WHERE unsubscribe_token = ?")
-        .bind(now, token)
-        .run();
-      return jsonResponse({ ok: true, email: String(row.email) });
-    }
+    return handleUnsubscribeRequestD1(request, env);
+  }
 
-    if (method === 'GET') {
-      const token = String(url.searchParams.get('token') ?? '').trim();
-      if (token === 'test-preview') {
-        return htmlResponse(
-          '<!doctype html><html><body style="font-family:sans-serif;padding:40px;text-align:center;"><h2>Test Unsubscribe Preview</h2><p>One-click unsubscribe links work automatically for live subscribers.</p></body></html>'
-        );
-      }
-      const row = await db
-        .prepare('SELECT * FROM newsletter_subscribers WHERE unsubscribe_token = ?')
-        .bind(token)
-        .first();
-      if (!row) {
-        return htmlResponse(
-          '<!doctype html><html><body style="font-family:sans-serif;padding:40px;text-align:center;"><h2>Invalid Unsubscribe Link</h2><p>This unsubscribe link is invalid or has already been removed.</p></body></html>',
-          404
-        );
-      }
-      const now = new Date().toISOString();
-      await db
-        .prepare("UPDATE newsletter_subscribers SET status = 'unsubscribed', updated_at = ? WHERE unsubscribe_token = ?")
-        .bind(now, token)
-        .run();
-      return htmlResponse(
-        `<!doctype html><html><body style="font-family:sans-serif;padding:40px;text-align:center;color:#1e293b;"><h2>You Have Been Unsubscribed</h2><p><strong>${escapeHtml(
-          String(row.email)
-        )}</strong> will no longer receive promotional newsletters.</p></body></html>`
-      );
-    }
+  // POST /api/webhooks/resend
+  if (method === 'POST' && subPath === 'webhooks/resend') {
+    return handleResendWebhookRequestD1(request, env);
   }
 
   return jsonResponse({ error: `API route not found: ${method} /api/${subPath}` }, 404);

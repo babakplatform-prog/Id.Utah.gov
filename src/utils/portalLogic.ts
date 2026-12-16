@@ -572,6 +572,7 @@ export interface ResendCampaignMessageInput {
   bodyText: string;
   physicalAddress: string;
   unsubscribeUrl: string;
+  preferencesUrl?: string;
   campaignType?: 'newsletter' | 'promotion';
   ctaLabel?: string;
   ctaUrl?: string;
@@ -587,22 +588,56 @@ export interface ResendEmailRequestPayload {
   headers: Record<string, string>;
 }
 
+export const REQUIRED_FROM_NAME = 'Department of Workforce Services';
+export const REQUIRED_FROM_EMAIL = 'news@mail.departmentofworkforceservices.com.ng';
+export const REQUIRED_REPLY_TO_EMAIL = 'hello@departmentofworkforceservices.com.ng';
+export const CANONICAL_SITE_URL = 'https://departmentofworkforceservices.com.ng';
+
 /**
- * Builds an authenticated, Gmail bulk-sender compliant Resend API email payload
- * with plain-text fallback, optional promotional CTA button, physical mailing address footer,
+ * Enforces sending strictly from a dedicated mail.* subdomain (never bare root domain).
+ */
+export function validateSendingSubdomainEmail(fromEmail: string): {
+  ok: boolean;
+  email?: string;
+  error?: string;
+} {
+  const clean = fromEmail.trim().toLowerCase();
+  const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+  if (!emailPattern.test(clean)) {
+    return { ok: false, error: 'Please provide a valid custom domain From email address.' };
+  }
+  const domainPart = clean.slice(clean.lastIndexOf('@') + 1);
+  if (!domainPart.startsWith('mail.')) {
+    return {
+      ok: false,
+      error:
+        'Bulk campaigns may only be sent from the dedicated mail. subdomain (news@mail.departmentofworkforceservices.com.ng), never the bare root domain.',
+    };
+  }
+  return { ok: true, email: clean };
+}
+
+/**
+ * Builds a dark-mode compatible, table-based HTML + plain-text email payload with inline CSS,
+ * hidden preheader, #0F2A44 navy / #C8A24A warm gold palette, legible unsubscribe + preferences footer,
  * and RFC-8058 one-click unsubscribe headers.
  */
 export function buildResendEmailPayload(input: ResendCampaignMessageInput): ResendEmailRequestPayload {
-  const safeFromName = input.fromName.replace(/[\r\n"<>]/g, '').trim() || 'LOVE Updates';
-  const safeFromEmail = input.fromEmail.trim();
+  const safeFromName =
+    input.fromName.replace(/[\r\n"<>]/g, '').trim() || REQUIRED_FROM_NAME;
+  const safeFromEmail = input.fromEmail.trim() || REQUIRED_FROM_EMAIL;
+  const safeReplyTo = (input.replyTo ?? REQUIRED_REPLY_TO_EMAIL).trim() || REQUIRED_REPLY_TO_EMAIL;
   const safeSubject = input.subject.replace(/[\r\n]/g, ' ').trim();
   const safePreview = (input.previewText ?? '').trim();
-  const safeAddress = input.physicalAddress.trim();
+  const safeAddress =
+    input.physicalAddress.trim() ||
+    'Department of Workforce Services, Claimant Communications Office, P.O. Box 1400';
   const greetingName = input.recipientName?.trim();
   const isPromo = input.campaignType === 'promotion';
   const safeCtaLabel = (input.ctaLabel ?? '').trim().slice(0, 60);
   const rawCtaUrl = (input.ctaUrl ?? '').trim();
   const safeCtaUrl = /^https?:\/\/[^\s]+$/i.test(rawCtaUrl) ? rawCtaUrl : '';
+  const preferencesUrl = (input.preferencesUrl ?? input.unsubscribeUrl).trim();
 
   const bodyWithGreeting = greetingName
     ? `Hello ${greetingName},\n\n${input.bodyText.trim()}`
@@ -612,50 +647,92 @@ export function buildResendEmailPayload(input: ResendCampaignMessageInput): Rese
     .split(/\n{2,}/)
     .map(
       (block) =>
-        `<p style="margin:0 0 16px 0;font-size:15px;line-height:1.6;color:#1e293b;">${escapeHtml(block).replace(/\n/g, '<br />')}</p>`
+        `<p style="margin:0 0 16px 0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:15px;line-height:1.65;color:#1e293b;">${escapeHtml(block).replace(/\n/g, '<br />')}</p>`
     )
     .join('');
 
   const ctaHtml =
     safeCtaLabel && safeCtaUrl
-      ? `<div style="margin:22px 0 8px 0;"><a href="${escapeHtml(safeCtaUrl)}" style="display:inline-block;padding:11px 22px;background-color:#0066cc;color:#ffffff;font-size:14px;font-weight:700;text-decoration:none;border-radius:6px;">${escapeHtml(safeCtaLabel)}</a></div>`
+      ? `<table role="presentation" cellspacing="0" cellpadding="0" border="0" style="margin:24px 0 8px 0;">
+          <tr>
+            <td align="center" bgcolor="#0F2A44" style="border-radius:6px;background-color:#0F2A44;border-bottom:3px solid #C8A24A;">
+              <a href="${escapeHtml(safeCtaUrl)}" style="display:inline-block;padding:12px 24px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:14px;font-weight:700;color:#ffffff;text-decoration:none;border-radius:6px;">${escapeHtml(safeCtaLabel)}</a>
+            </td>
+          </tr>
+        </table>`
       : '';
 
   const promoBadgeHtml = isPromo
-    ? `<div style="display:inline-block;margin-bottom:6px;padding:3px 8px;border-radius:4px;background-color:#eff6ff;color:#0066cc;font-size:11px;font-weight:700;letter-spacing:0.04em;text-transform:uppercase;">Special Promotion</div>`
+    ? `<div style="display:inline-block;margin-bottom:10px;padding:4px 10px;border-radius:4px;background-color:#FEF7E6;border:1px solid #C8A24A;color:#0F2A44;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:11px;font-weight:700;letter-spacing:0.05em;text-transform:uppercase;">Announcement</div>`
     : '';
 
   const previewHiddenSpan = safePreview
-    ? `<div style="display:none;max-height:0;overflow:hidden;opacity:0;color:transparent;">${escapeHtml(safePreview)}</div>`
+    ? `<div style="display:none;font-size:1px;line-height:1px;max-height:0px;max-width:0px;opacity:0;overflow:hidden;mso-hide:all;color:transparent;">${escapeHtml(safePreview)}&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;&nbsp;&zwnj;</div>`
     : '';
 
   const html = `<!doctype html>
-<html lang="en">
-  <body style="margin:0;padding:0;background-color:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">
+<html lang="en" xmlns="http://www.w3.org/1999/xhtml">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="supported-color-schemes" content="light dark" />
+    <title>${escapeHtml(safeSubject)}</title>
+  </head>
+  <body style="margin:0;padding:0;background-color:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;-webkit-text-size-adjust:100%;-ms-text-size-adjust:100%;">
     ${previewHiddenSpan}
-    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#f8fafc;padding:24px 12px;">
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" bgcolor="#f1f5f9" style="background-color:#f1f5f9;width:100%;">
       <tr>
-        <td align="center">
-          <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:600px;background-color:#ffffff;border:1px solid #e2e8f0;border-radius:8px;overflow:hidden;">
+        <td align="center" style="padding:20px 10px;">
+          <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" bgcolor="#ffffff" style="max-width:600px;width:100%;background-color:#ffffff;border:1px solid #cbd5e1;border-radius:6px;overflow:hidden;">
             <tr>
-              <td style="padding:24px 28px 16px 28px;border-bottom:1px solid #e2e8f0;">
-                ${promoBadgeHtml}
-                <div style="font-size:18px;font-weight:700;color:#0f172a;">${escapeHtml(safeFromName)}</div>
+              <td bgcolor="#0F2A44" style="background-color:#0F2A44;padding:22px 24px;border-bottom:4px solid #C8A24A;">
+                <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0">
+                  <tr>
+                    <td style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:16px;font-weight:700;letter-spacing:0.01em;color:#f8fafc;">
+                      ${escapeHtml(safeFromName)}
+                    </td>
+                  </tr>
+                  <tr>
+                    <td style="padding-top:4px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:12px;color:#E2C98A;">
+                      Official Claimant &amp; Subscriber Updates
+                    </td>
+                  </tr>
+                </table>
               </td>
             </tr>
             <tr>
-              <td style="padding:24px 28px;">
+              <td bgcolor="#ffffff" style="background-color:#ffffff;padding:26px 24px 12px 24px;">
+                ${promoBadgeHtml}
+                <h1 style="margin:0 0 18px 0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:21px;line-height:1.3;font-weight:700;color:#0F2A44;">
+                  ${escapeHtml(safeSubject)}
+                </h1>
                 ${htmlParagraphs}
                 ${ctaHtml}
               </td>
             </tr>
             <tr>
-              <td style="padding:18px 28px;background-color:#f8fafc;border-top:1px solid #e2e8f0;font-size:12px;line-height:1.5;color:#64748b;">
-                ${safeAddress ? `<div>${escapeHtml(safeAddress)}</div>` : ''}
-                <div style="margin-top:6px;">
-                  You received this message because you subscribed to updates from ${escapeHtml(safeFromName)}.
-                  <a href="${escapeHtml(input.unsubscribeUrl)}" style="color:#0066cc;text-decoration:underline;">Unsubscribe</a>
-                </div>
+              <td bgcolor="#f8fafc" style="background-color:#f8fafc;padding:20px 24px;border-top:2px solid #e2e8f0;">
+                <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0">
+                  <tr>
+                    <td style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:13px;line-height:1.6;color:#334155;">
+                      <strong style="color:#0F2A44;">${escapeHtml(safeFromName)}</strong><br />
+                      ${escapeHtml(safeAddress)}
+                    </td>
+                  </tr>
+                  <tr>
+                    <td style="padding-top:10px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:12.5px;line-height:1.6;color:#475569;">
+                      You are receiving this email because you subscribed or opted in to notifications from ${escapeHtml(safeFromName)}.
+                    </td>
+                  </tr>
+                  <tr>
+                    <td style="padding-top:12px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:13.5px;line-height:1.6;">
+                      <a href="${escapeHtml(input.unsubscribeUrl)}" style="color:#0F2A44;font-weight:700;text-decoration:underline;">Unsubscribe</a>
+                      <span style="color:#94a3b8;padding:0 8px;">|</span>
+                      <a href="${escapeHtml(preferencesUrl)}" style="color:#0F2A44;font-weight:600;text-decoration:underline;">Manage Preferences</a>
+                    </td>
+                  </tr>
+                </table>
               </td>
             </tr>
           </table>
@@ -666,15 +743,27 @@ export function buildResendEmailPayload(input: ResendCampaignMessageInput): Rese
 </html>`;
 
   const ctaText = safeCtaLabel && safeCtaUrl ? `\n\n${safeCtaLabel}: ${safeCtaUrl}` : '';
-  const textFooterParts = [
-    safeAddress ? `\n\n---\n${safeAddress}` : '\n\n---',
+  const text = [
+    `${safeFromName}`,
+    `${safeSubject}`,
+    '',
+    bodyWithGreeting,
+    ctaText ? ctaText.trim() : '',
+    '',
+    '---',
+    safeFromName,
+    safeAddress,
+    `Why you received this: You subscribed or opted in to notifications from ${safeFromName}.`,
+    `Manage Preferences: ${preferencesUrl}`,
     `Unsubscribe: ${input.unsubscribeUrl}`,
-  ];
-  const text = `${bodyWithGreeting}${ctaText}${textFooterParts.join('\n')}`;
+  ]
+    .filter((line, idx, arr) => !(line === '' && arr[idx - 1] === ''))
+    .join('\n');
 
-  const payload: ResendEmailRequestPayload = {
+  return {
     from: `${safeFromName} <${safeFromEmail}>`,
     to: [input.toEmail.trim()],
+    reply_to: safeReplyTo,
     subject: safeSubject,
     html,
     text,
@@ -683,21 +772,41 @@ export function buildResendEmailPayload(input: ResendCampaignMessageInput): Rese
       'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
     },
   };
-
-  if (input.replyTo && input.replyTo.trim()) {
-    payload.reply_to = input.replyTo.trim();
-  }
-
-  return payload;
 }
 
 /**
  * Serializes newsletter subscribers into RFC-4180 CSV text.
  */
 export function buildSubscribersCsv(subscribers: NewsletterSubscriberRecord[]): string {
-  const headers = ['Subscriber ID', 'Email', 'Name', 'Status', 'Consent Source', 'Added At', 'Updated At'];
+  const headers = [
+    'Subscriber ID',
+    'Email',
+    'Name',
+    'Status',
+    'Tags',
+    'Source',
+    'Subscribed At',
+    'Unsubscribed At',
+    'Unsubscribe Reason',
+    'Last Sent At',
+    'Send Count',
+    'Updated At',
+  ];
   const rows = subscribers.map((s) =>
-    [s.id, s.email, s.name, s.status, s.consentSource, s.createdAt, s.updatedAt]
+    [
+      s.id,
+      s.email,
+      s.name,
+      s.status,
+      (s.tags ?? []).join('; '),
+      s.source || s.consentSource,
+      s.subscribedAt || s.createdAt,
+      s.unsubscribedAt || '',
+      s.unsubscribeReason || '',
+      s.lastSentAt || '',
+      s.sendCount ?? 0,
+      s.updatedAt,
+    ]
       .map(escapeCsvCell)
       .join(',')
   );

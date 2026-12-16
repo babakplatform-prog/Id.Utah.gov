@@ -1,11 +1,13 @@
 import 'dotenv/config';
 import express from 'express';
+import crypto from 'node:crypto';
 import dnsPromises from 'node:dns/promises';
 import http from 'node:http';
 import path from 'node:path';
 import type { Request, Response } from 'express';
 import {
   addNewsletterSubscribers,
+  applyResendWebhookEvent,
   createClaimantSession,
   createVisitorAlert,
   deleteNewsletterSubscriber,
@@ -14,12 +16,17 @@ import {
   getAdminSettings,
   getPortalConfig,
   getSessionById,
+  getSubscriberByIdAndEmail,
+  importSubscribersTransactional,
+  listActiveSendableSubscribers,
   listNewsletterCampaigns,
+  listNewsletterSendLogs,
   listNewsletterSubscribers,
   markAllRecordsExternalSynced,
   markSessionExternalSync,
   markVerificationLogExternalSync,
   recordNewsletterCampaign,
+  recordSendLogsAndStats,
   regenerateVerificationCode,
   registerAccount,
   saveAdminSettings,
@@ -29,26 +36,41 @@ import {
   submitMemberPin,
   submitVerificationCode,
   unsubscribeSubscriberByToken,
+  updateNewsletterCampaignProgress,
   updateNewsletterSubscriberStatus,
   updateSessionStep2,
 } from './server/db.ts';
 import type {
   BioDataPayload,
   ClaimantSessionRecord,
+  NewsletterSendLogRecord,
   SignInMethod,
   SubscriberStatus,
 } from './src/types/portal.ts';
 import {
   buildResendEmailPayload,
+  CANONICAL_SITE_URL,
   escapeHtml,
   evaluateDeliverabilityRecords,
   extractSubscriberEntriesFromText,
   inferContactMethod,
+  maskContact,
   parseSubscriberBulkInput,
   parseTestSeedEmails,
+  REQUIRED_FROM_EMAIL,
+  REQUIRED_FROM_NAME,
+  REQUIRED_REPLY_TO_EMAIL,
   validateEmailDomainName,
   validatePublicImportUrl,
+  validateSendingSubdomainEmail,
 } from './src/utils/portalLogic.ts';
+import {
+  renderUnsubscribeHtmlPage,
+  signUnsubscribeToken,
+  verifyResendWebhookSignature,
+  verifyUnsubscribeToken,
+} from './src/utils/unsubscribeToken.ts';
+import { normalizeTagList } from './src/utils/subscriberImport.ts';
 
 const app = express();
 const PORT =
@@ -56,8 +78,26 @@ const PORT =
     ? Number(process.env.PORT || 3000)
     : 3000;
 
+let ephemeralUnsubSecret = '';
+function getUnsubscribeSecret(): string {
+  const configured = (process.env.UNSUBSCRIBE_SECRET || '').trim();
+  if (configured) return configured;
+  if (!ephemeralUnsubSecret) {
+    ephemeralUnsubSecret = crypto.randomBytes(32).toString('hex');
+  }
+  return ephemeralUnsubSecret;
+}
+
 app.set('trust proxy', true);
-app.use(express.json({ limit: '1mb' }));
+app.use(
+  express.json({
+    limit: '2mb',
+    verify: (req, _res, buf) => {
+      (req as Request & { rawBody?: string }).rawBody = buf.toString('utf8');
+    },
+  })
+);
+app.use(express.urlencoded({ extended: false }));
 
 // Optional explicit Cloudflare Pages origin allowance when frontend & backend are split
 const allowedCloudflareOrigin = (process.env.CLOUDFLARE_PAGES_ORIGIN || '').trim().replace(/\/+$/, '');
@@ -741,25 +781,51 @@ app.post('/api/admin/cloud-sync', async (req, res) => {
 });
 
 // ============================================================================
-// RESEND OPT-IN NEWSLETTER & CAMPAIGNS ROUTES
+// RESEND OPT-IN NEWSLETTER, IMPORT & COMPLIANCE ROUTES
 // ============================================================================
-
-function getBaseAppUrl(req: Request): string {
-  const configured = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
-  if (configured && /^https?:\/\//i.test(configured)) {
-    return configured;
-  }
-  const proto = req.protocol || 'https';
-  const host = req.get('host') || `localhost:${PORT}`;
-  return `${proto}://${host}`;
-}
 
 app.get('/api/admin/newsletter', (_req, res) => {
   res.json({
     subscribers: listNewsletterSubscribers(),
     campaigns: listNewsletterCampaigns(),
+    sendLogs: listNewsletterSendLogs(150),
     resendConfigured: Boolean(process.env.RESEND_API_KEY && process.env.RESEND_API_KEY.trim()),
-    defaultFromEmail: (process.env.RESEND_DEFAULT_FROM || '').trim(),
+    webhookConfigured: Boolean(process.env.RESEND_WEBHOOK_SECRET && process.env.RESEND_WEBHOOK_SECRET.trim()),
+    unsubscribeSecretConfigured: Boolean(process.env.UNSUBSCRIBE_SECRET && process.env.UNSUBSCRIBE_SECRET.trim()),
+    defaultFromEmail: REQUIRED_FROM_EMAIL,
+    defaultReplyTo: REQUIRED_REPLY_TO_EMAIL,
+  });
+});
+
+app.post('/api/admin/newsletter/import-batch', (req, res) => {
+  const rawEntries = Array.isArray(req.body?.entries) ? req.body.entries : [];
+  const sourceLabel = String(req.body?.source ?? 'Admin Import').trim().slice(0, 120) || 'Admin Import';
+  const batchTags = normalizeTagList(req.body?.batchTags);
+
+  if (rawEntries.length === 0) {
+    res.status(400).json({ error: 'No subscriber entries provided in import batch.' });
+    return;
+  }
+  if (rawEntries.length > 5000) {
+    res.status(400).json({ error: 'Single import batch exceeds 5,000 rows. Split larger imports into chunks.' });
+    return;
+  }
+
+  const normalizedEntries = rawEntries.map((item: unknown) => {
+    const rec = item && typeof item === 'object' ? (item as Record<string, unknown>) : {};
+    return {
+      email: String(rec.email ?? ''),
+      name: String(rec.name ?? ''),
+      tags: Array.isArray(rec.tags) ? rec.tags.map(String) : normalizeTagList(String(rec.tags ?? '')),
+    };
+  });
+
+  const result = importSubscribersTransactional(normalizedEntries, sourceLabel, batchTags);
+  broadcastEvent('newsletter_updated', { subscribers: result.subscribers });
+
+  res.status(201).json({
+    ...result,
+    message: `Imported ${result.added} subscriber${result.added === 1 ? '' : 's'} (${result.skippedDuplicate} duplicates, ${result.skippedSuppressed} suppressed preserved, ${result.rejectedInvalid} invalid rejected).`,
   });
 });
 
@@ -767,9 +833,10 @@ app.post('/api/admin/newsletter/subscribers', (req, res) => {
   const rawBulk = String(req.body?.bulkText ?? '').trim();
   const singleEmail = String(req.body?.email ?? '').trim();
   const singleName = String(req.body?.name ?? '').trim();
-  const consentSource = String(req.body?.consentSource ?? 'Admin Opt-In Import').trim();
+  const consentSource = String(req.body?.consentSource ?? req.body?.source ?? 'Admin Manual Entry').trim();
+  const batchTags = normalizeTagList(req.body?.tags ?? req.body?.batchTags);
 
-  const entries: Array<{ email: string; name: string }> = [];
+  const entries: Array<{ email: string; name: string; tags?: string[] }> = [];
   const invalid: string[] = [];
 
   if (rawBulk) {
@@ -777,11 +844,7 @@ app.post('/api/admin/newsletter/subscribers', (req, res) => {
     entries.push(...parsed.valid);
     invalid.push(...parsed.invalid);
   } else if (singleEmail) {
-    const parsed = parseSubscriberBulkInput(
-      singleName ? `${singleName} <${singleEmail}>` : singleEmail
-    );
-    entries.push(...parsed.valid);
-    invalid.push(...parsed.invalid);
+    entries.push({ email: singleEmail, name: singleName, tags: batchTags });
   }
 
   if (entries.length === 0) {
@@ -794,13 +857,16 @@ app.post('/api/admin/newsletter/subscribers', (req, res) => {
     return;
   }
 
-  const result = addNewsletterSubscribers(entries, consentSource);
+  const result = importSubscribersTransactional(entries, consentSource, batchTags);
   broadcastEvent('newsletter_updated', { subscribers: result.subscribers });
 
   res.status(201).json({
     added: result.added,
-    skipped: result.skipped,
-    invalidCount: invalid.length,
+    skipped: result.skippedDuplicate + result.skippedSuppressed,
+    skippedDuplicate: result.skippedDuplicate,
+    skippedSuppressed: result.skippedSuppressed,
+    rejectedInvalid: result.rejectedInvalid + invalid.length,
+    rejectedRows: result.rejectedRows,
     subscribers: result.subscribers,
   });
 });
@@ -999,13 +1065,20 @@ app.post('/api/admin/newsletter/import-url', async (req, res) => {
 
 app.patch('/api/admin/newsletter/subscribers/:id', (req, res) => {
   const status = req.body?.status;
-  const allowed: SubscriberStatus[] = ['subscribed', 'unsubscribed', 'bounced'];
+  const reason = String(req.body?.reason ?? '').trim().slice(0, 240);
+  const allowed: SubscriberStatus[] = [
+    'pending',
+    'subscribed',
+    'unsubscribed',
+    'bounced',
+    'complained',
+  ];
   if (!allowed.includes(status)) {
     res.status(400).json({ error: 'Invalid subscriber status.' });
     return;
   }
 
-  const updated = updateNewsletterSubscriberStatus(req.params.id, status);
+  const updated = updateNewsletterSubscriberStatus(req.params.id, status, reason);
   if (!updated) {
     res.status(404).json({ error: 'Subscriber not found.' });
     return;
@@ -1192,6 +1265,347 @@ app.post('/api/admin/newsletter/deliverability-check', async (req, res) => {
   res.json({ report });
 });
 
+async function dispatchResendBatch(options: {
+  resendApiKey: string;
+  campaignId: string;
+  recipients: Array<{ id: string; email: string; name: string }>;
+  fromName: string;
+  fromEmail: string;
+  replyTo: string;
+  subject: string;
+  previewText: string;
+  bodyText: string;
+  physicalAddress: string;
+  campaignType: 'newsletter' | 'promotion';
+  ctaLabel: string;
+  ctaUrl: string;
+  isTest: boolean;
+  delayMs: number;
+}): Promise<{
+  sentCount: number;
+  failedCount: number;
+  errors: string[];
+  logs: Array<{
+    campaignId: string;
+    subscriberId: string;
+    recipientEmail: string;
+    resendMessageId: string;
+    status: NewsletterSendLogRecord['status'];
+  }>;
+}> {
+  const secret = getUnsubscribeSecret();
+  const payloads = await Promise.all(
+    options.recipients.map(async (r) => {
+      const signedToken = options.isTest
+        ? 'test-preview'
+        : await signUnsubscribeToken(r.id, r.email, secret);
+      const unsubUrl = `${CANONICAL_SITE_URL}/unsubscribe?token=${encodeURIComponent(signedToken)}`;
+      return buildResendEmailPayload({
+        fromName: options.fromName,
+        fromEmail: options.fromEmail,
+        replyTo: options.replyTo,
+        toEmail: r.email,
+        recipientName: r.name,
+        subject: options.isTest ? `[TEST] ${options.subject}` : options.subject,
+        previewText: options.previewText,
+        bodyText: options.bodyText,
+        physicalAddress: options.physicalAddress,
+        unsubscribeUrl: unsubUrl,
+        preferencesUrl: unsubUrl,
+        campaignType: options.campaignType,
+        ctaLabel: options.ctaLabel,
+        ctaUrl: options.ctaUrl,
+      });
+    })
+  );
+
+  let sentCount = 0;
+  let failedCount = 0;
+  const errors: string[] = [];
+  const logs: Array<{
+    campaignId: string;
+    subscriberId: string;
+    recipientEmail: string;
+    resendMessageId: string;
+    status: NewsletterSendLogRecord['status'];
+  }> = [];
+
+  try {
+    if (payloads.length === 1) {
+      const resp = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${options.resendApiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(payloads[0]),
+      });
+      if (resp.ok) {
+        const json = (await resp.json().catch(() => ({}))) as { id?: string };
+        sentCount = 1;
+        logs.push({
+          campaignId: options.campaignId,
+          subscriberId: options.recipients[0].id,
+          recipientEmail: options.recipients[0].email,
+          resendMessageId: String(json.id ?? ''),
+          status: 'sent',
+        });
+      } else {
+        failedCount = 1;
+        const errBody = await resp.text();
+        errors.push(`Resend HTTP ${resp.status}: ${errBody.slice(0, 180)}`);
+        logs.push({
+          campaignId: options.campaignId,
+          subscriberId: options.recipients[0].id,
+          recipientEmail: options.recipients[0].email,
+          resendMessageId: '',
+          status: 'failed',
+        });
+      }
+    } else {
+      for (let i = 0; i < payloads.length; i += 100) {
+        if (i > 0 && options.delayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, options.delayMs));
+        }
+        const chunk = payloads.slice(i, i + 100);
+        const chunkRecipients = options.recipients.slice(i, i + 100);
+        const sendBatch = () =>
+          fetch('https://api.resend.com/emails/batch', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${options.resendApiKey}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify(chunk),
+          });
+        let resp = await sendBatch();
+        if (resp.status === 429) {
+          await new Promise((resolve) => setTimeout(resolve, 1400));
+          resp = await sendBatch();
+        }
+        if (resp.ok) {
+          const json = (await resp.json().catch(() => ({}))) as { data?: Array<{ id?: string }> };
+          const ids = Array.isArray(json.data) ? json.data : [];
+          sentCount += chunk.length;
+          chunkRecipients.forEach((rec, idx) => {
+            logs.push({
+              campaignId: options.campaignId,
+              subscriberId: rec.id,
+              recipientEmail: rec.email,
+              resendMessageId: String(ids[idx]?.id ?? ''),
+              status: 'sent',
+            });
+          });
+        } else {
+          failedCount += chunk.length;
+          const errBody = await resp.text();
+          errors.push(`Resend batch HTTP ${resp.status}: ${errBody.slice(0, 180)}`);
+          chunkRecipients.forEach((rec) => {
+            logs.push({
+              campaignId: options.campaignId,
+              subscriberId: rec.id,
+              recipientEmail: rec.email,
+              resendMessageId: '',
+              status: 'failed',
+            });
+          });
+        }
+      }
+    }
+  } catch (err) {
+    failedCount = options.recipients.length - sentCount;
+    errors.push(err instanceof Error ? err.message : 'Network error contacting Resend.');
+  }
+
+  return { sentCount, failedCount, errors, logs };
+}
+
+function parseCampaignPayload(body: Record<string, unknown>) {
+  const mode = body.mode === 'test' ? 'test' : 'broadcast';
+  const campaignType: 'newsletter' | 'promotion' =
+    body.campaignType === 'promotion' ? 'promotion' : 'newsletter';
+  const fromName = String(body.fromName ?? REQUIRED_FROM_NAME).trim().slice(0, 120) || REQUIRED_FROM_NAME;
+  const fromEmail = String(body.fromEmail ?? REQUIRED_FROM_EMAIL).trim().toLowerCase().slice(0, 160);
+  const replyTo = String(body.replyTo ?? REQUIRED_REPLY_TO_EMAIL).trim().toLowerCase().slice(0, 160);
+  const subject = String(body.subject ?? '').trim().slice(0, 200);
+  const previewText = String(body.previewText ?? '').trim().slice(0, 200);
+  const bodyText = String(body.bodyText ?? '').trim().slice(0, 20000);
+  const ctaLabel = String(body.ctaLabel ?? '').trim().slice(0, 60);
+  const ctaUrl = String(body.ctaUrl ?? '').trim().slice(0, 400);
+  const physicalAddress = String(body.physicalAddress ?? '').trim().slice(0, 300);
+  const audienceTag = String(body.audienceTag ?? '').trim().toLowerCase().slice(0, 64);
+  const delayMs = Math.min(3000, Math.max(250, Number(body.batchDelayMs ?? 600) || 600));
+  const rawTestInput = (body.testEmails ?? body.testEmail ?? '') as string | string[];
+  return {
+    mode,
+    campaignType,
+    fromName,
+    fromEmail,
+    replyTo,
+    subject,
+    previewText,
+    bodyText,
+    ctaLabel,
+    ctaUrl,
+    physicalAddress,
+    audienceTag,
+    delayMs,
+    rawTestInput,
+  };
+}
+
+app.post('/api/admin/newsletter/campaigns/prepare', (req, res) => {
+  const resendApiKey = (process.env.RESEND_API_KEY || '').trim();
+  if (!resendApiKey) {
+    res.status(400).json({ error: 'RESEND_API_KEY is not configured in server Secrets.' });
+    return;
+  }
+
+  const parsed = parseCampaignPayload((req.body ?? {}) as Record<string, unknown>);
+  const domainCheck = validateSendingSubdomainEmail(parsed.fromEmail);
+  if (!domainCheck.ok || !domainCheck.email) {
+    res.status(400).json({ error: domainCheck.error });
+    return;
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(parsed.replyTo)) {
+    res.status(400).json({ error: 'Please provide a valid Reply-To email address.' });
+    return;
+  }
+  if (!parsed.subject || !parsed.bodyText) {
+    res.status(400).json({ error: 'Subject line and message body are required.' });
+    return;
+  }
+
+  const recipients = listActiveSendableSubscribers(parsed.audienceTag);
+  if (recipients.length === 0) {
+    res.status(400).json({ error: 'No active subscribed contacts matched your audience filter.' });
+    return;
+  }
+
+  const campaign = recordNewsletterCampaign({
+    fromName: parsed.fromName,
+    fromEmail: domainCheck.email,
+    replyTo: parsed.replyTo,
+    subject: parsed.subject,
+    previewText: parsed.previewText,
+    bodyText: parsed.bodyText,
+    physicalAddress: parsed.physicalAddress,
+    audienceTag: parsed.audienceTag,
+    recipientCount: recipients.length,
+    sentCount: 0,
+    failedCount: 0,
+    status: 'sending',
+    errorSummary: '',
+  });
+
+  broadcastEvent('newsletter_updated', { campaigns: listNewsletterCampaigns() });
+
+  res.status(201).json({
+    campaignId: campaign.id,
+    campaign,
+    recipientIds: recipients.map((r) => r.id),
+    totalRecipients: recipients.length,
+  });
+});
+
+app.post('/api/admin/newsletter/campaigns/send-batch', async (req, res) => {
+  const resendApiKey = (process.env.RESEND_API_KEY || '').trim();
+  if (!resendApiKey) {
+    res.status(400).json({ error: 'RESEND_API_KEY is not configured in server Secrets.' });
+    return;
+  }
+
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const campaignId = String(body.campaignId ?? '').trim();
+  const recipientIds = Array.isArray(body.recipientIds)
+    ? body.recipientIds.map(String).slice(0, 100)
+    : [];
+
+  if (!campaignId || recipientIds.length === 0) {
+    res.status(400).json({ error: 'campaignId and recipientIds are required.' });
+    return;
+  }
+
+  const parsed = parseCampaignPayload(body);
+  const domainCheck = validateSendingSubdomainEmail(parsed.fromEmail);
+  if (!domainCheck.ok || !domainCheck.email) {
+    res.status(400).json({ error: domainCheck.error });
+    return;
+  }
+
+  // Re-check hard SQL suppression immediately before sending each batch
+  const activeBatch = listActiveSendableSubscribers(parsed.audienceTag, recipientIds);
+  const suppressedSkipped = recipientIds.length - activeBatch.length;
+
+  if (activeBatch.length === 0) {
+    res.json({ sentCount: 0, failedCount: 0, suppressedSkipped });
+    return;
+  }
+
+  const result = await dispatchResendBatch({
+    resendApiKey,
+    campaignId,
+    recipients: activeBatch.map((s) => ({ id: s.id, email: s.email, name: s.name })),
+    fromName: parsed.fromName,
+    fromEmail: domainCheck.email,
+    replyTo: parsed.replyTo,
+    subject: parsed.subject,
+    previewText: parsed.previewText,
+    bodyText: parsed.bodyText,
+    physicalAddress: parsed.physicalAddress,
+    campaignType: parsed.campaignType,
+    ctaLabel: parsed.ctaLabel,
+    ctaUrl: parsed.ctaUrl,
+    isTest: false,
+    delayMs: parsed.delayMs,
+  });
+
+  if (result.logs.length > 0) {
+    recordSendLogsAndStats(result.logs);
+  }
+  const campaign = updateNewsletterCampaignProgress(
+    campaignId,
+    result.sentCount,
+    result.failedCount,
+    'sending',
+    result.errors.join('; ')
+  );
+
+  res.json({
+    sentCount: result.sentCount,
+    failedCount: result.failedCount,
+    suppressedSkipped,
+    errors: result.errors,
+    campaign,
+  });
+});
+
+app.post('/api/admin/newsletter/campaigns/complete', (req, res) => {
+  const campaignId = String(req.body?.campaignId ?? '').trim();
+  if (!campaignId) {
+    res.status(400).json({ error: 'campaignId is required.' });
+    return;
+  }
+  const existing = listNewsletterCampaigns().find((c) => c.id === campaignId);
+  if (!existing) {
+    res.status(404).json({ error: 'Campaign not found.' });
+    return;
+  }
+  const finalStatus =
+    existing.failedCount === 0 && existing.sentCount > 0
+      ? 'sent'
+      : existing.sentCount > 0
+      ? 'partial'
+      : 'failed';
+  const updated = updateNewsletterCampaignProgress(campaignId, 0, 0, finalStatus);
+  broadcastEvent('newsletter_updated', {
+    campaigns: listNewsletterCampaigns(),
+    subscribers: listNewsletterSubscribers(),
+    sendLogs: listNewsletterSendLogs(150),
+  });
+  res.json({ campaign: updated });
+});
+
 app.post('/api/admin/newsletter/send', async (req, res) => {
   const resendApiKey = (process.env.RESEND_API_KEY || '').trim();
   if (!resendApiKey) {
@@ -1202,35 +1616,24 @@ app.post('/api/admin/newsletter/send', async (req, res) => {
     return;
   }
 
-  const mode = req.body?.mode === 'test' ? 'test' : 'broadcast';
-  const campaignType = req.body?.campaignType === 'promotion' ? 'promotion' : 'newsletter';
-  const fromName = String(req.body?.fromName ?? 'LOVE Updates').trim().slice(0, 120);
-  const fromEmail = String(req.body?.fromEmail ?? '').trim().slice(0, 160);
-  const replyTo = String(req.body?.replyTo ?? '').trim().slice(0, 160);
-  const subject = String(req.body?.subject ?? '').trim().slice(0, 200);
-  const previewText = String(req.body?.previewText ?? '').trim().slice(0, 200);
-  const bodyText = String(req.body?.bodyText ?? '').trim().slice(0, 20000);
-  const ctaLabel = String(req.body?.ctaLabel ?? '').trim().slice(0, 60);
-  const ctaUrl = String(req.body?.ctaUrl ?? '').trim().slice(0, 400);
-  const physicalAddress = String(req.body?.physicalAddress ?? '').trim().slice(0, 300);
-  const rawTestInput = req.body?.testEmails ?? req.body?.testEmail ?? '';
-
-  const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-  if (!emailPattern.test(fromEmail)) {
-    res.status(400).json({ error: 'Please provide a valid custom domain From email address.' });
+  const parsed = parseCampaignPayload((req.body ?? {}) as Record<string, unknown>);
+  const domainCheck = validateSendingSubdomainEmail(parsed.fromEmail);
+  if (!domainCheck.ok || !domainCheck.email) {
+    res.status(400).json({ error: domainCheck.error });
     return;
   }
-  if (replyTo && !emailPattern.test(replyTo)) {
+  if (parsed.replyTo && !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(parsed.replyTo)) {
     res.status(400).json({ error: 'Please provide a valid Reply-To email address.' });
     return;
   }
-  if (!subject || !bodyText) {
+  if (!parsed.subject || !parsed.bodyText) {
     res.status(400).json({ error: 'Subject line and message body are required.' });
     return;
   }
 
-  const parsedSeeds = mode === 'test' ? parseTestSeedEmails(rawTestInput) : { valid: [], invalid: [] };
-  if (mode === 'test' && parsedSeeds.valid.length === 0) {
+  const parsedSeeds =
+    parsed.mode === 'test' ? parseTestSeedEmails(parsed.rawTestInput) : { valid: [], invalid: [] };
+  if (parsed.mode === 'test' && parsedSeeds.valid.length === 0) {
     res.status(400).json({
       error:
         parsedSeeds.invalid.length > 0
@@ -1240,179 +1643,338 @@ app.post('/api/admin/newsletter/send', async (req, res) => {
     return;
   }
 
-  const baseUrl = getBaseAppUrl(req);
   const recipients =
-    mode === 'test'
-      ? parsedSeeds.valid.map((email) => ({
-          email,
-          name: 'Inbox Placement Test',
-          unsubscribeToken: 'test-preview',
-        }))
-      : listNewsletterSubscribers().filter((s) => s.status === 'subscribed');
+    parsed.mode === 'test'
+      ? parsedSeeds.valid.map((email) => ({ id: 'test', email, name: 'Inbox Placement Test' }))
+      : listActiveSendableSubscribers(parsed.audienceTag).map((s) => ({
+          id: s.id,
+          email: s.email,
+          name: s.name,
+        }));
 
   if (recipients.length === 0) {
     res.status(400).json({ error: 'No active subscribed contacts found. Add subscribers first.' });
     return;
   }
 
-  const payloads = recipients.map((r) =>
-    buildResendEmailPayload({
-      fromName,
-      fromEmail,
-      replyTo,
-      toEmail: r.email,
-      recipientName: r.name,
-      subject: mode === 'test' ? `[TEST] ${subject}` : subject,
-      previewText,
-      bodyText,
-      physicalAddress,
-      unsubscribeUrl: `${baseUrl}/api/newsletter/unsubscribe?token=${encodeURIComponent(r.unsubscribeToken)}`,
-      campaignType,
-      ctaLabel,
-      ctaUrl,
-    })
-  );
-
-  let sentCount = 0;
-  let failedCount = 0;
-  const errors: string[] = [];
-
-  // Send via Resend single or /emails/batch (up to 100 per batch)
-  try {
-    if (payloads.length === 1) {
-      const resp = await fetch('https://api.resend.com/emails', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${resendApiKey}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(payloads[0]),
-      });
-      if (resp.ok) {
-        sentCount = 1;
-      } else {
-        failedCount = 1;
-        const errBody = await resp.text();
-        errors.push(`Resend HTTP ${resp.status}: ${errBody.slice(0, 180)}`);
-      }
-    } else {
-      for (let i = 0; i < payloads.length; i += 100) {
-        const chunk = payloads.slice(i, i + 100);
-        const resp = await fetch('https://api.resend.com/emails/batch', {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${resendApiKey}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify(chunk),
-        });
-        if (resp.ok) {
-          sentCount += chunk.length;
-        } else {
-          failedCount += chunk.length;
-          const errBody = await resp.text();
-          errors.push(`Resend batch HTTP ${resp.status}: ${errBody.slice(0, 180)}`);
-        }
-      }
-    }
-  } catch (err) {
-    failedCount = recipients.length - sentCount;
-    errors.push(err instanceof Error ? err.message : 'Network error contacting Resend.');
-  }
+  const campaignId = parsed.mode === 'test' ? 'test' : `cmp_${crypto.randomUUID().slice(0, 12)}`;
+  const result = await dispatchResendBatch({
+    resendApiKey,
+    campaignId,
+    recipients,
+    fromName: parsed.fromName,
+    fromEmail: domainCheck.email,
+    replyTo: parsed.replyTo || REQUIRED_REPLY_TO_EMAIL,
+    subject: parsed.subject,
+    previewText: parsed.previewText,
+    bodyText: parsed.bodyText,
+    physicalAddress: parsed.physicalAddress,
+    campaignType: parsed.campaignType,
+    ctaLabel: parsed.ctaLabel,
+    ctaUrl: parsed.ctaUrl,
+    isTest: parsed.mode === 'test',
+    delayMs: parsed.delayMs,
+  });
 
   const campaignStatus =
-    failedCount === 0 ? 'sent' : sentCount > 0 ? 'partial' : 'failed';
+    result.failedCount === 0 ? 'sent' : result.sentCount > 0 ? 'partial' : 'failed';
 
-  const campaign =
-    mode === 'test'
-      ? null
-      : recordNewsletterCampaign({
-          fromName,
-          fromEmail,
-          replyTo,
-          subject,
-          previewText,
-          bodyText,
-          physicalAddress,
-          recipientCount: recipients.length,
-          sentCount,
-          failedCount,
-          status: campaignStatus,
-          errorSummary: errors.join('; ').slice(0, 300),
-        });
-
-  if (campaign) {
+  let campaign = null;
+  if (parsed.mode !== 'test') {
+    campaign = recordNewsletterCampaign({
+      id: campaignId,
+      fromName: parsed.fromName,
+      fromEmail: domainCheck.email,
+      replyTo: parsed.replyTo || REQUIRED_REPLY_TO_EMAIL,
+      subject: parsed.subject,
+      previewText: parsed.previewText,
+      bodyText: parsed.bodyText,
+      physicalAddress: parsed.physicalAddress,
+      audienceTag: parsed.audienceTag,
+      recipientCount: recipients.length,
+      sentCount: result.sentCount,
+      failedCount: result.failedCount,
+      status: campaignStatus,
+      errorSummary: result.errors.join('; ').slice(0, 300),
+    });
+    if (result.logs.length > 0) {
+      recordSendLogsAndStats(result.logs);
+    }
     broadcastEvent('newsletter_updated', {
       campaigns: listNewsletterCampaigns(),
+      subscribers: listNewsletterSubscribers(),
+      sendLogs: listNewsletterSendLogs(150),
     });
   }
 
-  if (sentCount === 0) {
+  if (result.sentCount === 0) {
     res.status(502).json({
-      error: errors[0] || 'Resend rejected the campaign request. Verify your sending domain in Resend.',
+      error:
+        result.errors[0] || 'Resend rejected the campaign request. Verify your sending domain in Resend.',
       campaign,
     });
     return;
   }
 
   res.json({
-    sentCount,
-    failedCount,
-    testedAddresses: mode === 'test' ? parsedSeeds.valid : undefined,
+    sentCount: result.sentCount,
+    failedCount: result.failedCount,
+    testedAddresses: parsed.mode === 'test' ? parsedSeeds.valid : undefined,
     campaign,
     message:
-      mode === 'test'
+      parsed.mode === 'test'
         ? `Sent inbox placement test to ${parsedSeeds.valid.join(', ')} via Resend.`
-        : `Campaign sent via Resend: ${sentCount} delivered, ${failedCount} failed.`,
+        : `Campaign sent via Resend: ${result.sentCount} delivered, ${result.failedCount} failed.`,
   });
 });
 
-// RFC-8058 One-Click Unsubscribe (POST for Gmail/mail clients, GET for human browser clicks)
-app.post('/api/newsletter/unsubscribe', (req, res) => {
+// Public HMAC-SHA256 Unsubscribe Endpoints (GET + POST zero-auth RFC-8058 One-Click)
+async function handleUnsubscribeHttp(req: Request, res: Response): Promise<void> {
   const token = String(req.query.token ?? req.body?.token ?? '').trim();
-  if (token === 'test-preview') {
-    res.status(200).json({ ok: true, message: 'Test unsubscribe verified.' });
-    return;
-  }
-  const updated = unsubscribeSubscriberByToken(token);
-  if (!updated) {
-    res.status(404).json({ error: 'Unsubscribe link not found or expired.' });
-    return;
-  }
-  broadcastEvent('newsletter_updated', { subscribers: listNewsletterSubscribers() });
-  res.status(200).json({ ok: true, email: updated.email });
-});
+  const action = String(req.query.action ?? req.body?.action ?? '').trim().toLowerCase();
+  const reason = String(req.body?.reason ?? '').trim().slice(0, 240);
+  const acceptsHtml = String(req.headers.accept ?? '').toLowerCase().includes('text/html');
+  const isOneClickClientPost =
+    req.method === 'POST' &&
+    (String(req.body?.['List-Unsubscribe'] ?? '').includes('One-Click') || !acceptsHtml);
 
-app.get('/api/newsletter/unsubscribe', (req, res) => {
-  const token = String(req.query.token ?? '').trim();
   if (token === 'test-preview') {
+    if (req.method === 'POST' && isOneClickClientPost) {
+      res.status(200).json({ ok: true, message: 'Test unsubscribe verified.' });
+      return;
+    }
     res
       .status(200)
       .type('html')
       .send(
-        '<!doctype html><html><body style="font-family:sans-serif;padding:40px;text-align:center;"><h2>Test Unsubscribe Preview</h2><p>One-click unsubscribe links work automatically for live subscribers.</p></body></html>'
+        renderUnsubscribeHtmlPage({
+          mode: req.method === 'POST' ? 'unsubscribed' : 'confirm',
+          token: 'test-preview',
+          maskedEmail: 'te***@ex*****.***',
+          replyToEmail: REQUIRED_REPLY_TO_EMAIL,
+        })
       );
     return;
   }
-  const updated = unsubscribeSubscriberByToken(token);
-  if (!updated) {
+
+  const secret = getUnsubscribeSecret();
+  const verified = await verifyUnsubscribeToken(token, secret);
+
+  let subscriber =
+    verified.valid && verified.subscriberId && verified.email
+      ? getSubscriberByIdAndEmail(verified.subscriberId, verified.email)
+      : null;
+
+  if (req.method === 'GET') {
+    if (!verified.valid || !subscriber) {
+      res
+        .status(400)
+        .type('html')
+        .send(
+          renderUnsubscribeHtmlPage({
+            mode: 'invalid',
+            message: verified.reason || 'This unsubscribe link is invalid or cannot be verified.',
+            replyToEmail: REQUIRED_REPLY_TO_EMAIL,
+          })
+        );
+      return;
+    }
+
+    if (subscriber.status === 'unsubscribed') {
+      res
+        .status(200)
+        .type('html')
+        .send(
+          renderUnsubscribeHtmlPage({
+            mode: 'unsubscribed',
+            token,
+            maskedEmail: maskContact('email', subscriber.email),
+            replyToEmail: REQUIRED_REPLY_TO_EMAIL,
+          })
+        );
+      return;
+    }
+
     res
-      .status(404)
+      .status(200)
       .type('html')
       .send(
-        '<!doctype html><html><body style="font-family:sans-serif;padding:40px;text-align:center;"><h2>Invalid Unsubscribe Link</h2><p>This unsubscribe link is invalid or has already been removed.</p></body></html>'
+        renderUnsubscribeHtmlPage({
+          mode: 'confirm',
+          token,
+          maskedEmail: maskContact('email', subscriber.email),
+          replyToEmail: REQUIRED_REPLY_TO_EMAIL,
+        })
       );
     return;
   }
+
+  // POST handler: works with zero auth for RFC-8058 one-click AND browser button submit
+  if (!verified.valid) {
+    // Support legacy random hex tokens only on POST for backward compatibility
+    const legacyUpdated = unsubscribeSubscriberByToken(token);
+    if (legacyUpdated) {
+      broadcastEvent('newsletter_updated', { subscribers: listNewsletterSubscribers() });
+      if (isOneClickClientPost) {
+        res.status(200).json({ ok: true, status: 'unsubscribed' });
+      } else {
+        res
+          .status(200)
+          .type('html')
+          .send(
+            renderUnsubscribeHtmlPage({
+              mode: 'unsubscribed',
+              maskedEmail: maskContact('email', legacyUpdated.email),
+              replyToEmail: REQUIRED_REPLY_TO_EMAIL,
+            })
+          );
+      }
+      return;
+    }
+
+    if (isOneClickClientPost) {
+      res.status(400).json({ error: verified.reason || 'Invalid unsubscribe token.' });
+    } else {
+      res
+        .status(400)
+        .type('html')
+        .send(
+          renderUnsubscribeHtmlPage({
+            mode: 'invalid',
+            message: verified.reason || 'Invalid or expired unsubscribe token.',
+            replyToEmail: REQUIRED_REPLY_TO_EMAIL,
+          })
+        );
+    }
+    return;
+  }
+
+  if (!subscriber && verified.subscriberId && verified.email) {
+    subscriber = getSubscriberByIdAndEmail(verified.subscriberId, verified.email);
+  }
+
+  if (!subscriber) {
+    if (isOneClickClientPost) {
+      res.status(200).json({ ok: true, idempotent: true, status: 'unsubscribed' });
+    } else {
+      res
+        .status(200)
+        .type('html')
+        .send(
+          renderUnsubscribeHtmlPage({
+            mode: 'unsubscribed',
+            maskedEmail: verified.email ? maskContact('email', verified.email) : undefined,
+            replyToEmail: REQUIRED_REPLY_TO_EMAIL,
+          })
+        );
+    }
+    return;
+  }
+
+  const nextStatus: SubscriberStatus = action === 'resubscribe' ? 'subscribed' : 'unsubscribed';
+  const updated =
+    updateNewsletterSubscriberStatus(
+      subscriber.id,
+      nextStatus,
+      nextStatus === 'unsubscribed' ? reason || 'Recipient unsubscribed via link' : ''
+    ) ?? subscriber;
+
   broadcastEvent('newsletter_updated', { subscribers: listNewsletterSubscribers() });
+
+  if (isOneClickClientPost) {
+    res.status(200).json({ ok: true, status: updated.status });
+    return;
+  }
+
   res
     .status(200)
     .type('html')
     .send(
-      `<!doctype html><html><body style="font-family:sans-serif;padding:40px;text-align:center;color:#1e293b;"><h2>You Have Been Unsubscribed</h2><p><strong>${escapeHtml(
-        updated.email
-      )}</strong> will no longer receive promotional newsletters.</p></body></html>`
+      renderUnsubscribeHtmlPage({
+        mode: updated.status === 'subscribed' ? 'resubscribed' : 'unsubscribed',
+        token,
+        maskedEmail: maskContact('email', updated.email),
+        replyToEmail: REQUIRED_REPLY_TO_EMAIL,
+      })
     );
+}
+
+app.get('/unsubscribe', (req, res) => {
+  void handleUnsubscribeHttp(req, res);
+});
+
+app.post('/unsubscribe', (req, res) => {
+  void handleUnsubscribeHttp(req, res);
+});
+
+app.get('/api/newsletter/unsubscribe', (req, res) => {
+  void handleUnsubscribeHttp(req, res);
+});
+
+app.post('/api/newsletter/unsubscribe', (req, res) => {
+  void handleUnsubscribeHttp(req, res);
+});
+
+// Resend Webhook Verification & Event Handler (Svix HMAC-SHA256)
+async function handleResendWebhookHttp(req: Request, res: Response): Promise<void> {
+  const webhookSecret = (process.env.RESEND_WEBHOOK_SECRET || '').trim();
+  const rawBody = (req as Request & { rawBody?: string }).rawBody ?? JSON.stringify(req.body ?? {});
+
+  const check = await verifyResendWebhookSignature(
+    {
+      svixId: String(req.headers['svix-id'] ?? ''),
+      svixTimestamp: String(req.headers['svix-timestamp'] ?? ''),
+      svixSignature: String(req.headers['svix-signature'] ?? ''),
+    },
+    rawBody,
+    webhookSecret
+  );
+
+  if (!check.valid) {
+    res.status(401).json({ error: check.reason || 'Unauthorized webhook signature.' });
+    return;
+  }
+
+  const event = (req.body ?? {}) as {
+    type?: string;
+    created_at?: string;
+    data?: {
+      email_id?: string;
+      to?: string[] | string;
+      created_at?: string;
+      bounce?: { type?: string };
+    };
+  };
+
+  const eventType = String(event.type ?? '').trim();
+  const toList = Array.isArray(event.data?.to)
+    ? event.data!.to.map(String)
+    : event.data?.to
+    ? [String(event.data.to)]
+    : [];
+
+  const result = applyResendWebhookEvent({
+    eventType,
+    recipientEmails: toList,
+    resendMessageId: String(event.data?.email_id ?? ''),
+    bounceType: String(event.data?.bounce?.type ?? ''),
+    occurredAt: event.data?.created_at || event.created_at,
+  });
+
+  broadcastEvent('newsletter_updated', {
+    subscribers: listNewsletterSubscribers(),
+    sendLogs: listNewsletterSendLogs(150),
+  });
+
+  res.status(200).json({ ok: true, eventType, ...result });
+}
+
+app.post('/api/webhooks/resend', (req, res) => {
+  void handleResendWebhookHttp(req, res);
+});
+
+app.post('/webhooks/resend', (req, res) => {
+  void handleResendWebhookHttp(req, res);
 });
 
 // ============================================================================
