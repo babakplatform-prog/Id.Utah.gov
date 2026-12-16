@@ -5,8 +5,8 @@
 -- Apply to Production (id-utah-portal-db / f56210ed-d136-44c0-9e5a-62c5a5dd1c71):
 --   npx wrangler d1 execute id-utah-portal-db --remote --file=migrations/0002_complete_d1_schema.sql
 --
--- Apply to Preview (6f9c4adf-8b61-4387-85ba-a0efcf46afc7 — look up name with `npx wrangler d1 list`):
---   npx wrangler d1 execute <PREVIEW_DATABASE_NAME> --remote --file=migrations/0002_complete_d1_schema.sql
+-- Apply to Preview (id-utah-portal-db-preview / 6f9c4adf-8b61-4387-85ba-a0efcf46afc7):
+--   npx wrangler d1 execute id-utah-portal-db-preview --remote --file=migrations/0002_complete_d1_schema.sql
 
 CREATE TABLE IF NOT EXISTS subscribers (
   id TEXT PRIMARY KEY,

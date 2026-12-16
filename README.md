@@ -30,7 +30,7 @@ This Cloudflare Pages project (`id-utah-gov`) binds `DB` to **two separate D1 da
 | Environment | Binding | Database Name | Database ID |
 | --- | --- | --- | --- |
 | **Production** | `DB` | `id-utah-portal-db` | `f56210ed-d136-44c0-9e5a-62c5a5dd1c71` |
-| **Preview** | `DB` | *(separate preview DB — look up via `npx wrangler d1 list`)* | `6f9c4adf-8b61-4387-85ba-a0efcf46afc7` |
+| **Preview** | `DB` | `id-utah-portal-db-preview` | `6f9c4adf-8b61-4387-85ba-a0efcf46afc7` |
 
 **Important Parity Rule**: Because Production and Preview use two distinct D1 databases, **every SQL migration must be applied to BOTH databases** so preview deployments do not fail on missing tables (such as `newsletter_send_logs` or `email_events`).
 
@@ -40,11 +40,8 @@ All statements in `migrations/0002_complete_d1_schema.sql` use `CREATE TABLE IF 
 # 1. Apply to Production (id-utah-portal-db / f56210ed-d136-44c0-9e5a-62c5a5dd1c71)
 npx wrangler d1 execute id-utah-portal-db --remote --file=migrations/0002_complete_d1_schema.sql
 
-# 2. List D1 databases to confirm the exact Preview database name for 6f9c4adf-8b61-4387-85ba-a0efcf46afc7
-npx wrangler d1 list
-
-# 3. Apply to Preview (replace <PREVIEW_DB_NAME> with the name matching 6f9c4adf-8b61-4387-85ba-a0efcf46afc7)
-npx wrangler d1 execute <PREVIEW_DB_NAME> --remote --file=migrations/0002_complete_d1_schema.sql
+# 2. Apply to Preview (id-utah-portal-db-preview / 6f9c4adf-8b61-4387-85ba-a0efcf46afc7)
+npx wrangler d1 execute id-utah-portal-db-preview --remote --file=migrations/0002_complete_d1_schema.sql
 ```
 
 *(Note: This repository does not use a `wrangler.toml` with `[env.preview]`, so pass the preview database name directly to `wrangler d1 execute` with `--remote`. Add `--env preview` only if you later define a named `[env.preview]` block in `wrangler.toml`.)*
