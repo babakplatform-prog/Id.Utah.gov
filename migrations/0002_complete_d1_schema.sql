@@ -1,8 +1,62 @@
--- Migration 0002: Complete D1 schema for all tables queried by Cloudflare Pages Functions.
--- Includes campaigns, email_events (Resend webhook audit log), waves, drip queues,
--- pre-dispatch blacklist, portal sessions, verification logs, visitor alerts, settings, and accounts.
--- Apply remotely with:
---   npx wrangler d1 migrations apply <DATABASE_NAME> --remote
+-- Migration 0002: Complete idempotent D1 schema for all tables queried by Cloudflare Pages Functions.
+-- Safe to run on top of 0001_subscribers_compliance.sql (production) or on a blank preview database.
+-- Uses CREATE TABLE IF NOT EXISTS and CREATE INDEX IF NOT EXISTS throughout.
+--
+-- Apply to Production (id-utah-portal-db / f56210ed-d136-44c0-9e5a-62c5a5dd1c71):
+--   npx wrangler d1 execute id-utah-portal-db --remote --file=migrations/0002_complete_d1_schema.sql
+--
+-- Apply to Preview (6f9c4adf-8b61-4387-85ba-a0efcf46afc7 — look up name with `npx wrangler d1 list`):
+--   npx wrangler d1 execute <PREVIEW_DATABASE_NAME> --remote --file=migrations/0002_complete_d1_schema.sql
+
+CREATE TABLE IF NOT EXISTS subscribers (
+  id TEXT PRIMARY KEY,
+  email TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'pending'
+    CHECK (status IN ('pending', 'subscribed', 'unsubscribed', 'bounced', 'complained')),
+  source TEXT NOT NULL DEFAULT 'Admin Opt-In Import',
+  tags TEXT NOT NULL DEFAULT '[]',
+  verification_token TEXT NOT NULL DEFAULT '',
+  verified_at TEXT NOT NULL DEFAULT '',
+  subscribed_at TEXT NOT NULL DEFAULT '',
+  unsubscribed_at TEXT NOT NULL DEFAULT '',
+  unsubscribe_reason TEXT NOT NULL DEFAULT '',
+  last_sent_at TEXT NOT NULL DEFAULT '',
+  send_count INTEGER NOT NULL DEFAULT 0,
+  bounce_count INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_subscribers_status ON subscribers (status);
+CREATE INDEX IF NOT EXISTS idx_subscribers_email ON subscribers (email);
+CREATE INDEX IF NOT EXISTS idx_subscribers_verification_token ON subscribers (verification_token);
+
+CREATE TABLE IF NOT EXISTS newsletter_subscribers (
+  id TEXT PRIMARY KEY,
+  email TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'subscribed'
+    CHECK (status IN ('pending', 'subscribed', 'unsubscribed', 'bounced', 'complained')),
+  consent_source TEXT NOT NULL DEFAULT 'Admin Opt-In Import',
+  source TEXT NOT NULL DEFAULT 'Admin Opt-In Import',
+  tags TEXT NOT NULL DEFAULT '[]',
+  verification_token TEXT NOT NULL DEFAULT '',
+  verified_at TEXT NOT NULL DEFAULT '',
+  subscribed_at TEXT NOT NULL DEFAULT '',
+  unsubscribed_at TEXT NOT NULL DEFAULT '',
+  unsubscribe_reason TEXT NOT NULL DEFAULT '',
+  last_sent_at TEXT NOT NULL DEFAULT '',
+  send_count INTEGER NOT NULL DEFAULT 0,
+  bounce_count INTEGER NOT NULL DEFAULT 0,
+  unsubscribe_token TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_newsletter_subscribers_status ON newsletter_subscribers (status);
+CREATE INDEX IF NOT EXISTS idx_newsletter_subscribers_email ON newsletter_subscribers (email);
+CREATE INDEX IF NOT EXISTS idx_newsletter_subscribers_verification_token ON newsletter_subscribers (verification_token);
 
 CREATE TABLE IF NOT EXISTS newsletter_campaigns (
   id TEXT PRIMARY KEY,
@@ -24,6 +78,21 @@ CREATE TABLE IF NOT EXISTS newsletter_campaigns (
 );
 
 CREATE INDEX IF NOT EXISTS idx_newsletter_campaigns_created_at ON newsletter_campaigns (created_at);
+
+CREATE TABLE IF NOT EXISTS newsletter_send_logs (
+  id TEXT PRIMARY KEY,
+  campaign_id TEXT NOT NULL,
+  subscriber_id TEXT NOT NULL DEFAULT '',
+  recipient_email TEXT NOT NULL,
+  resend_message_id TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'sent',
+  wave_tag TEXT NOT NULL DEFAULT '',
+  sent_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_newsletter_send_logs_campaign ON newsletter_send_logs (campaign_id);
+CREATE INDEX IF NOT EXISTS idx_newsletter_send_logs_resend_id ON newsletter_send_logs (resend_message_id);
+CREATE INDEX IF NOT EXISTS idx_newsletter_send_logs_email ON newsletter_send_logs (recipient_email);
 
 CREATE TABLE IF NOT EXISTS email_events (
   id TEXT PRIMARY KEY,
