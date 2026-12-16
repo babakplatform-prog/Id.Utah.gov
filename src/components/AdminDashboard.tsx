@@ -10,8 +10,11 @@ import {
   Database,
   Download,
   Eye,
+  EyeOff,
   Globe,
   HardDrive,
+  Link2,
+  Lock,
   Mail,
   Printer,
   RefreshCw,
@@ -19,6 +22,7 @@ import {
   Send,
   ShieldCheck,
   Trash2,
+  Unlock,
   UserPlus,
   X,
   XCircle,
@@ -28,6 +32,7 @@ import { EmailStudioTab } from './EmailStudioTab';
 import type {
   AdminSettings,
   ClaimantSessionRecord,
+  DripCampaignRecord,
   LocalStorageBackup,
   NewsletterCampaignRecord,
   NewsletterSendLogRecord,
@@ -44,10 +49,20 @@ import {
   DEFAULT_PORTAL_CONFIG,
   sanitizePortalConfig,
 } from '../utils/portalLogic';
-import { apiUrl } from '../utils/apiClient';
+import { apiUrl, readApiJson } from '../utils/apiClient';
+import { MIN_ADMIN_CODE_LENGTH } from '../utils/adminAuth';
+
+export type AdminDashboardTab =
+  | 'submissions'
+  | 'codes'
+  | 'newsletter'
+  | 'mainpage'
+  | 'alerts'
+  | 'settings';
 
 interface AdminDashboardProps {
   onBackToPortal: () => void;
+  initialTab?: AdminDashboardTab;
 }
 
 const BACKUP_STORAGE_KEY = 'love_portal_local_backups';
@@ -105,7 +120,28 @@ function playAlertChime() {
   }
 }
 
-export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }) => {
+export const AdminDashboard: React.FC<AdminDashboardProps> = ({
+  onBackToPortal,
+  initialTab = 'submissions',
+}) => {
+  const [adminToken, setAdminToken] = useState<string | null>(null);
+  const [authStatus, setAuthStatus] = useState<{
+    checked: boolean;
+    configured: boolean;
+    source: 'env' | 'claimed' | 'unset';
+    minCodeLength: number;
+  }>({
+    checked: false,
+    configured: false,
+    source: 'unset',
+    minCodeLength: MIN_ADMIN_CODE_LENGTH,
+  });
+  const [authCode, setAuthCode] = useState('');
+  const [authConfirmCode, setAuthConfirmCode] = useState('');
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [authSubmitting, setAuthSubmitting] = useState(false);
+  const [showAuthCode, setShowAuthCode] = useState(false);
+
   const [sessions, setSessions] = useState<ClaimantSessionRecord[]>([]);
   const [verificationLogs, setVerificationLogs] = useState<VerificationLogRecord[]>([]);
   const [alerts, setAlerts] = useState<VisitorAlertRecord[]>([]);
@@ -113,6 +149,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
   const [subscribers, setSubscribers] = useState<NewsletterSubscriberRecord[]>([]);
   const [campaigns, setCampaigns] = useState<NewsletterCampaignRecord[]>([]);
   const [sendLogs, setSendLogs] = useState<NewsletterSendLogRecord[]>([]);
+  const [dripCampaigns, setDripCampaigns] = useState<DripCampaignRecord[]>([]);
   const [resendConfigured, setResendConfigured] = useState(false);
   const [webhookConfigured, setWebhookConfigured] = useState(false);
 
@@ -124,19 +161,32 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
     soundAlertsEnabled: true,
   });
 
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | SessionStatus>('all');
-  const [activeTab, setActiveTab] = useState<
-    'submissions' | 'codes' | 'newsletter' | 'mainpage' | 'alerts' | 'settings'
-  >('submissions');
+  const [activeTab, setActiveTab] = useState<AdminDashboardTab>(initialTab);
   const [selectedRecord, setSelectedRecord] = useState<ClaimantSessionRecord | null>(null);
   const [liveBanner, setLiveBanner] = useState<string | null>(null);
   const [actionFeedback, setActionFeedback] = useState<{ text: string; tone: 'success' | 'error' | 'info' } | null>(null);
   const [portalConfig, setPortalConfig] = useState<PortalConfig>(DEFAULT_PORTAL_CONFIG);
   const [isSavingPortalConfig, setIsSavingPortalConfig] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
+  const [copiedSenderLink, setCopiedSenderLink] = useState(false);
   const [docsOpen, setDocsOpen] = useState(false);
+  const [isSendingTestAlert, setIsSendingTestAlert] = useState(false);
+  const [testAlertFeedback, setTestAlertFeedback] = useState<{
+    text: string;
+    tone: 'success' | 'error' | 'info';
+  } | null>(null);
+
+  const [currentCodeInput, setCurrentCodeInput] = useState('');
+  const [newCodeInput, setNewCodeInput] = useState('');
+  const [confirmNewCodeInput, setConfirmNewCodeInput] = useState('');
+  const [changeCodeFeedback, setChangeCodeFeedback] = useState<{
+    text: string;
+    tone: 'success' | 'error';
+  } | null>(null);
+  const [isChangingCode, setIsChangingCode] = useState(false);
 
   const [backups, setBackups] = useState<LocalStorageBackup[]>(() => {
     try {
@@ -147,14 +197,88 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
     }
   });
 
+  useEffect(() => {
+    setActiveTab(initialTab);
+  }, [initialTab]);
+
+  const lockAdminSession = useCallback((reason?: string) => {
+    setAdminToken(null);
+    setLoading(false);
+    setSelectedRecord(null);
+    if (reason) {
+      setAuthError(reason);
+    }
+  }, []);
+
+  const refreshAuthStatus = useCallback(async () => {
+    try {
+      const res = await fetch(apiUrl('/api/admin/auth/status'));
+      const parsed = await readApiJson<{
+        configured?: boolean;
+        source?: 'env' | 'claimed' | 'unset';
+        minCodeLength?: number;
+      }>(res);
+      if (parsed.ok) {
+        setAuthStatus({
+          checked: true,
+          configured: Boolean(parsed.data.configured),
+          source: parsed.data.source || 'unset',
+          minCodeLength: parsed.data.minCodeLength || MIN_ADMIN_CODE_LENGTH,
+        });
+        return;
+      }
+    } catch {
+      // Fallback below sets checked: true
+    }
+    setAuthStatus((prev) => ({ ...prev, checked: true }));
+  }, []);
+
+  useEffect(() => {
+    void refreshAuthStatus();
+  }, [refreshAuthStatus]);
+
+  const adminFetch = useCallback(
+    async (path: string, init: RequestInit = {}): Promise<Response> => {
+      const headers = new Headers(init.headers || undefined);
+      if (adminToken) {
+        headers.set('Authorization', `Bearer ${adminToken}`);
+      }
+      const res = await fetch(apiUrl(path), { ...init, headers });
+      if (res.status === 401) {
+        lockAdminSession('Admin session locked or expired. Enter your secret code to continue.');
+        void refreshAuthStatus();
+      }
+      return res;
+    },
+    [adminToken, lockAdminSession, refreshAuthStatus]
+  );
+
   const fetchDashboard = useCallback(async () => {
+    if (!adminToken) return;
     try {
       const [dashRes, newsRes] = await Promise.all([
-        fetch(apiUrl('/api/admin/dashboard')),
-        fetch(apiUrl('/api/admin/newsletter')),
+        adminFetch('/api/admin/dashboard'),
+        adminFetch('/api/admin/newsletter'),
       ]);
-      if (dashRes.ok) {
-        const data = await dashRes.json();
+      if (dashRes.status === 401 || newsRes.status === 401) {
+        return;
+      }
+      const dashParsed = await readApiJson<{
+        sessions?: ClaimantSessionRecord[];
+        verificationLogs?: VerificationLogRecord[];
+        alerts?: VisitorAlertRecord[];
+        accounts?: RegisteredAccountRecord[];
+        newsletterSubscribers?: NewsletterSubscriberRecord[];
+        newsletterCampaigns?: NewsletterCampaignRecord[];
+        newsletterSendLogs?: NewsletterSendLogRecord[];
+        dripCampaigns?: DripCampaignRecord[];
+        resendConfigured?: boolean;
+        settings?: Partial<AdminSettings>;
+        portalConfig?: Partial<PortalConfig>;
+        error?: string;
+      }>(dashRes);
+      if (dashParsed.ok) {
+        const data = dashParsed.data;
         setSessions(data.sessions || []);
         setVerificationLogs(data.verificationLogs || []);
         setAlerts(data.alerts || []);
@@ -162,124 +286,331 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
         setSubscribers(data.newsletterSubscribers || []);
         setCampaigns(data.newsletterCampaigns || []);
         setSendLogs(data.newsletterSendLogs || []);
+        if (Array.isArray(data.dripCampaigns)) {
+          setDripCampaigns(data.dripCampaigns);
+        }
         setResendConfigured(Boolean(data.resendConfigured));
         if (data.settings) {
           setSettings((prev) => ({
             ...prev,
             ...data.settings,
-            externalDbApiKey: data.settings.externalDbApiKey ?? '',
+            externalDbApiKey: data.settings?.externalDbApiKey ?? '',
           }));
         }
         if (data.portalConfig) {
           setPortalConfig(sanitizePortalConfig(data.portalConfig));
         }
+      } else if (dashParsed.data?.error) {
+        setActionFeedback({ text: dashParsed.data.error, tone: 'error' });
       }
-      if (newsRes.ok) {
-        const newsData = await newsRes.json();
+
+      const newsParsed = await readApiJson<{
+        resendConfigured?: boolean;
+        webhookConfigured?: boolean;
+        sendLogs?: NewsletterSendLogRecord[];
+        dripCampaigns?: DripCampaignRecord[];
+      }>(newsRes);
+      if (newsParsed.ok) {
+        const newsData = newsParsed.data;
+        if (typeof newsData.resendConfigured === 'boolean') {
+          setResendConfigured((prev) => prev || Boolean(newsData.resendConfigured));
+        }
         if (typeof newsData.webhookConfigured === 'boolean') {
           setWebhookConfigured(newsData.webhookConfigured);
         }
         if (Array.isArray(newsData.sendLogs)) {
           setSendLogs(newsData.sendLogs);
         }
+        if (Array.isArray(newsData.dripCampaigns)) {
+          setDripCampaigns(newsData.dripCampaigns);
+        }
       }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to reach Portal API.';
+      setActionFeedback({ text: msg, tone: 'error' });
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [adminToken, adminFetch]);
 
   useEffect(() => {
-    fetchDashboard();
-    const timer = setInterval(fetchDashboard, 4000);
+    if (!adminToken) return;
+    setLoading(true);
+    void fetchDashboard();
+    const timer = setInterval(() => {
+      void fetchDashboard();
+    }, 4000);
     return () => clearInterval(timer);
-  }, [fetchDashboard]);
+  }, [adminToken, fetchDashboard]);
 
-  // Real-time SSE listener for instant visitor notifications and submission updates
+  // Real-time fetch-based SSE listener authenticated with Bearer token
   useEffect(() => {
-    const source = new EventSource(apiUrl('/api/admin/stream'));
+    if (!adminToken) return;
+    const controller = new AbortController();
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let active = true;
 
-    source.addEventListener('visitor_alert', (evt) => {
-      const alert = JSON.parse((evt as MessageEvent).data) as VisitorAlertRecord;
-      setAlerts((prev) => [alert, ...prev.filter((a) => a.id !== alert.id)].slice(0, 150));
-      const label = EVENT_LABELS[alert.eventType] || 'Visitor Activity';
-      const detail = alert.contact ? ` (${alert.contact})` : '';
-      const codePart = alert.codeEntered ? ` — Code/PIN: ${alert.codeEntered}` : '';
-      setLiveBanner(`Instant Alert: ${label}${detail}${codePart} from ${alert.ipAddress}`);
-      if (settings.soundAlertsEnabled) {
-        playAlertChime();
+    const handleSseEvent = (eventName: string, rawData: string) => {
+      if (!rawData) return;
+      try {
+        if (eventName === 'visitor_alert') {
+          const alert = JSON.parse(rawData) as VisitorAlertRecord;
+          setAlerts((prev) => [alert, ...prev.filter((a) => a.id !== alert.id)].slice(0, 150));
+          const label = EVENT_LABELS[alert.eventType] || 'Visitor Activity';
+          const detail = alert.contact ? ` (${alert.contact})` : '';
+          const codePart = alert.codeEntered ? ` — Code/PIN: ${alert.codeEntered}` : '';
+          setLiveBanner(`Instant Alert: ${label}${detail}${codePart} from ${alert.ipAddress}`);
+          if (settings.soundAlertsEnabled) {
+            playAlertChime();
+          }
+        } else if (eventName === 'session_created') {
+          const session = JSON.parse(rawData) as ClaimantSessionRecord;
+          setSessions((prev) => [session, ...prev.filter((s) => s.id !== session.id)]);
+        } else if (eventName === 'session_updated') {
+          const session = JSON.parse(rawData) as ClaimantSessionRecord;
+          setSessions((prev) => {
+            const exists = prev.some((s) => s.id === session.id);
+            return exists
+              ? prev.map((s) => (s.id === session.id ? session : s))
+              : [session, ...prev];
+          });
+          setSelectedRecord((curr) => (curr && curr.id === session.id ? session : curr));
+        } else if (eventName === 'verification_logged') {
+          const log = JSON.parse(rawData) as VerificationLogRecord;
+          setVerificationLogs((prev) => [log, ...prev.filter((l) => l.id !== log.id)].slice(0, 300));
+          setSessions((prev) =>
+            prev.map((s) => {
+              if (s.id !== log.sessionId) return s;
+              const existingLogs = s.verificationLogs ?? [];
+              const nextLogs = [log, ...existingLogs.filter((l) => l.id !== log.id)];
+              return { ...s, verificationLogs: nextLogs };
+            })
+          );
+        } else if (eventName === 'session_deleted') {
+          const { id } = JSON.parse(rawData) as { id: string };
+          setSessions((prev) => prev.filter((s) => s.id !== id));
+          setVerificationLogs((prev) => prev.filter((l) => l.sessionId !== id));
+          setSelectedRecord((curr) => (curr && curr.id === id ? null : curr));
+        } else if (eventName === 'account_registered') {
+          const acc = JSON.parse(rawData) as RegisteredAccountRecord;
+          setAccounts((prev) => [acc, ...prev.filter((a) => a.id !== acc.id)]);
+        } else if (eventName === 'newsletter_updated') {
+          const payload = JSON.parse(rawData) as {
+            subscribers?: NewsletterSubscriberRecord[];
+            campaigns?: NewsletterCampaignRecord[];
+            sendLogs?: NewsletterSendLogRecord[];
+            dripCampaigns?: DripCampaignRecord[];
+          };
+          if (payload.subscribers) setSubscribers(payload.subscribers);
+          if (payload.campaigns) setCampaigns(payload.campaigns);
+          if (payload.sendLogs) setSendLogs(payload.sendLogs);
+          if (payload.dripCampaigns) setDripCampaigns(payload.dripCampaigns);
+        } else if (eventName === 'portal_config_updated') {
+          const updatedCfg = JSON.parse(rawData) as PortalConfig;
+          setPortalConfig(sanitizePortalConfig(updatedCfg));
+        }
+      } catch {
+        // Ignore malformed SSE payloads
       }
-    });
+    };
 
-    source.addEventListener('session_created', (evt) => {
-      const session = JSON.parse((evt as MessageEvent).data) as ClaimantSessionRecord;
-      setSessions((prev) => [session, ...prev.filter((s) => s.id !== session.id)]);
-    });
+    const connectStream = async () => {
+      try {
+        const res = await fetch(apiUrl('/api/admin/stream'), {
+          headers: { Authorization: `Bearer ${adminToken}` },
+          signal: controller.signal,
+        });
+        if (res.status === 401) {
+          lockAdminSession('Admin session locked or expired. Enter your secret code to continue.');
+          return;
+        }
+        if (!res.ok || !res.body) {
+          throw new Error('SSE unavailable');
+        }
 
-    source.addEventListener('session_updated', (evt) => {
-      const session = JSON.parse((evt as MessageEvent).data) as ClaimantSessionRecord;
-      setSessions((prev) => {
-        const exists = prev.some((s) => s.id === session.id);
-        return exists
-          ? prev.map((s) => (s.id === session.id ? session : s))
-          : [session, ...prev];
-      });
-      setSelectedRecord((curr) => (curr && curr.id === session.id ? session : curr));
-    });
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
 
-    source.addEventListener('verification_logged', (evt) => {
-      const log = JSON.parse((evt as MessageEvent).data) as VerificationLogRecord;
-      setVerificationLogs((prev) => [log, ...prev.filter((l) => l.id !== log.id)].slice(0, 300));
-      setSessions((prev) =>
-        prev.map((s) => {
-          if (s.id !== log.sessionId) return s;
-          const existingLogs = s.verificationLogs ?? [];
-          const nextLogs = [log, ...existingLogs.filter((l) => l.id !== log.id)];
-          return { ...s, verificationLogs: nextLogs };
-        })
-      );
-    });
+        while (active) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+          let boundary = buffer.indexOf('\n\n');
+          while (boundary !== -1) {
+            const rawFrame = buffer.slice(0, boundary);
+            buffer = buffer.slice(boundary + 2);
+            let eventName = 'message';
+            const dataLines: string[] = [];
+            for (const line of rawFrame.split('\n')) {
+              if (line.startsWith('event:')) {
+                eventName = line.slice(6).trim();
+              } else if (line.startsWith('data:')) {
+                dataLines.push(line.slice(5).trimStart());
+              }
+            }
+            if (dataLines.length > 0) {
+              handleSseEvent(eventName, dataLines.join('\n'));
+            }
+            boundary = buffer.indexOf('\n\n');
+          }
+        }
+      } catch {
+        if (active && !controller.signal.aborted) {
+          reconnectTimer = setTimeout(() => {
+            if (active) void connectStream();
+          }, 3500);
+        }
+      }
+    };
 
-    source.addEventListener('session_deleted', (evt) => {
-      const { id } = JSON.parse((evt as MessageEvent).data) as { id: string };
-      setSessions((prev) => prev.filter((s) => s.id !== id));
-      setVerificationLogs((prev) => prev.filter((l) => l.sessionId !== id));
-      setSelectedRecord((curr) => (curr && curr.id === id ? null : curr));
-    });
-
-    source.addEventListener('account_registered', (evt) => {
-      const acc = JSON.parse((evt as MessageEvent).data) as RegisteredAccountRecord;
-      setAccounts((prev) => [acc, ...prev.filter((a) => a.id !== acc.id)]);
-    });
-
-    source.addEventListener('newsletter_updated', (evt) => {
-      const payload = JSON.parse((evt as MessageEvent).data) as {
-        subscribers?: NewsletterSubscriberRecord[];
-        campaigns?: NewsletterCampaignRecord[];
-        sendLogs?: NewsletterSendLogRecord[];
-      };
-      if (payload.subscribers) setSubscribers(payload.subscribers);
-      if (payload.campaigns) setCampaigns(payload.campaigns);
-      if (payload.sendLogs) setSendLogs(payload.sendLogs);
-    });
-
-    source.addEventListener('portal_config_updated', (evt) => {
-      const updatedCfg = JSON.parse((evt as MessageEvent).data) as PortalConfig;
-      setPortalConfig(sanitizePortalConfig(updatedCfg));
-    });
+    void connectStream();
 
     return () => {
-      source.close();
+      active = false;
+      controller.abort();
+      if (reconnectTimer) clearTimeout(reconnectTimer);
     };
-  }, [settings.soundAlertsEnabled]);
+  }, [adminToken, settings.soundAlertsEnabled, lockAdminSession]);
 
   const showStatusMessage = (text: string, tone: 'success' | 'error' | 'info' = 'info') => {
     setActionFeedback({ text, tone });
     setTimeout(() => setActionFeedback(null), 4500);
   };
 
+  const handleUnlockOrSetup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    const trimmed = authCode.trim();
+    if (!trimmed) {
+      setAuthError('Enter your admin secret code.');
+      return;
+    }
+
+    if (authStatus.source === 'unset') {
+      if (trimmed.length < authStatus.minCodeLength) {
+        setAuthError(`Secret code must be at least ${authStatus.minCodeLength} characters.`);
+        return;
+      }
+      if (trimmed !== authConfirmCode.trim()) {
+        setAuthError('Secret code confirmation does not match.');
+        return;
+      }
+    }
+
+    setAuthSubmitting(true);
+    try {
+      const endpoint =
+        authStatus.source === 'unset' ? '/api/admin/auth/setup' : '/api/admin/auth/login';
+      const res = await fetch(apiUrl(endpoint), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: trimmed }),
+      });
+      const parsed = await readApiJson<{
+        token?: string;
+        source?: 'env' | 'claimed';
+        error?: string;
+      }>(res);
+
+      if (!parsed.ok || !parsed.data.token) {
+        setAuthError(parsed.data.error || 'Could not unlock Admin Console.');
+        await refreshAuthStatus();
+        return;
+      }
+
+      setAuthStatus((prev) => ({
+        ...prev,
+        checked: true,
+        configured: true,
+        source: parsed.data.source || (authStatus.source === 'unset' ? 'claimed' : prev.source),
+      }));
+      setAdminToken(parsed.data.token);
+      setAuthCode('');
+      setAuthConfirmCode('');
+      setAuthError(null);
+      setLoading(true);
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Network error verifying secret code.');
+    } finally {
+      setAuthSubmitting(false);
+    }
+  };
+
+  const handleLockSession = async () => {
+    try {
+      await adminFetch('/api/admin/auth/logout', { method: 'POST' });
+    } catch {
+      // Clear local session regardless
+    }
+    lockAdminSession('Admin & Email Sender locked. Enter your secret code to unlock.');
+  };
+
+  const handleChangeSecretCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setChangeCodeFeedback(null);
+
+    if (!currentCodeInput.trim()) {
+      setChangeCodeFeedback({ text: 'Enter your current secret code.', tone: 'error' });
+      return;
+    }
+    if (newCodeInput.trim().length < authStatus.minCodeLength) {
+      setChangeCodeFeedback({
+        text: `New secret code must be at least ${authStatus.minCodeLength} characters.`,
+        tone: 'error',
+      });
+      return;
+    }
+    if (newCodeInput.trim() !== confirmNewCodeInput.trim()) {
+      setChangeCodeFeedback({ text: 'New secret code confirmation does not match.', tone: 'error' });
+      return;
+    }
+
+    setIsChangingCode(true);
+    try {
+      const res = await adminFetch('/api/admin/auth/change-code', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          currentCode: currentCodeInput.trim(),
+          newCode: newCodeInput.trim(),
+        }),
+      });
+      const parsed = await readApiJson<{
+        token?: string;
+        message?: string;
+        error?: string;
+      }>(res);
+      if (!parsed.ok || !parsed.data.token) {
+        setChangeCodeFeedback({
+          text: parsed.data.error || 'Could not update admin secret code.',
+          tone: 'error',
+        });
+        return;
+      }
+
+      setAdminToken(parsed.data.token);
+      setCurrentCodeInput('');
+      setNewCodeInput('');
+      setConfirmNewCodeInput('');
+      const msg =
+        parsed.data.message ||
+        'Admin secret code updated. Other active sessions must unlock with the new code.';
+      setChangeCodeFeedback({ text: msg, tone: 'success' });
+      showStatusMessage(msg, 'success');
+    } catch (err) {
+      setChangeCodeFeedback({
+        text: err instanceof Error ? err.message : 'Network error updating secret code.',
+        tone: 'error',
+      });
+    } finally {
+      setIsChangingCode(false);
+    }
+  };
+
   const handleDecision = async (id: string, decision: 'approved' | 'rejected') => {
     try {
-      const res = await fetch(apiUrl(`/api/admin/sessions/${encodeURIComponent(id)}/decision`), {
+      const res = await adminFetch(`/api/admin/sessions/${encodeURIComponent(id)}/decision`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ decision }),
@@ -304,7 +635,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
 
   const handleDelete = async (id: string) => {
     try {
-      const res = await fetch(apiUrl(`/api/admin/sessions/${encodeURIComponent(id)}`), {
+      const res = await adminFetch(`/api/admin/sessions/${encodeURIComponent(id)}`, {
         method: 'DELETE',
       });
       if (res.ok) {
@@ -414,7 +745,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
 
   const handleCloudSync = async () => {
     try {
-      const res = await fetch(apiUrl('/api/admin/cloud-sync'), {
+      const res = await adminFetch('/api/admin/cloud-sync', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -422,6 +753,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
           externalDbApiKey: settings.externalDbApiKey,
         }),
       });
+      if (res.status === 401) return;
       const data = await res.json();
       if (data.synced) {
         if (data.sessions) setSessions(data.sessions);
@@ -458,7 +790,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      const res = await fetch(apiUrl('/api/admin/settings'), {
+      const res = await adminFetch('/api/admin/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(settings),
@@ -477,7 +809,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
     e.preventDefault();
     setIsSavingPortalConfig(true);
     try {
-      const res = await fetch(apiUrl('/api/admin/portal-config'), {
+      const res = await adminFetch('/api/admin/portal-config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(portalConfig),
@@ -499,7 +831,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
   const handleResetPortalConfig = async () => {
     setIsSavingPortalConfig(true);
     try {
-      const res = await fetch(apiUrl('/api/admin/portal-config'), {
+      const res = await adminFetch('/api/admin/portal-config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(DEFAULT_PORTAL_CONFIG),
@@ -528,6 +860,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
     }
   };
 
+  const handleCopySenderLink = async () => {
+    const senderUrl = `${window.location.origin}/sender`;
+    try {
+      await navigator.clipboard.writeText(senderUrl);
+      setCopiedSenderLink(true);
+      setTimeout(() => setCopiedSenderLink(false), 2500);
+      showStatusMessage(`Copied shareable Email Sender link: ${senderUrl}`, 'success');
+    } catch {
+      showStatusMessage(`Shareable Email Sender URL: ${senderUrl}`, 'info');
+    }
+  };
+
   const metrics = useMemo(() => {
     const awaiting = sessions.filter((s) => s.status === 'awaiting_approval').length;
     const completed = sessions.filter((s) => s.status === 'bio_completed').length;
@@ -541,6 +885,160 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
       syncedCount,
     };
   }, [sessions, verificationLogs, alerts]);
+
+  const senderShareUrl =
+    typeof window !== 'undefined' ? `${window.location.origin}/sender` : '/sender';
+
+  if (!adminToken) {
+    const isInitialSetup = authStatus.checked && authStatus.source === 'unset';
+    const isSenderRoute = initialTab === 'newsletter';
+
+    return (
+      <div className="min-h-screen bg-[#F8FAFC] text-[#1E293B] font-admin-display flex flex-col">
+        <header className="bg-white border-b border-slate-200">
+          <div className="max-w-5xl mx-auto px-4 h-14 flex items-center justify-between gap-3">
+            <button
+              type="button"
+              onClick={onBackToPortal}
+              className="inline-flex items-center gap-1.5 text-xs sm:text-[13px] font-medium text-slate-600 hover:text-slate-900"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span>Claimant Portal</span>
+            </button>
+            <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700">
+              <Lock className="w-3.5 h-3.5 text-[#0066CC]" />
+              <span>{isSenderRoute ? 'Email Sender Access' : 'LOVE Admin Console'}</span>
+            </div>
+          </div>
+        </header>
+
+        <main className="flex-1 flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-white border border-slate-200 rounded-xl shadow-sm p-6 sm:p-7 space-y-5">
+            <div className="space-y-1.5">
+              <div className="inline-flex items-center gap-2 text-[#0066CC]">
+                <div className="w-9 h-9 rounded-lg bg-blue-50 border border-blue-200 flex items-center justify-center">
+                  <ShieldCheck className="w-4.5 h-4.5" />
+                </div>
+                <div>
+                  <h1 className="text-base font-bold text-slate-900">
+                    {!authStatus.checked
+                      ? 'Checking Admin Protection...'
+                      : isInitialSetup
+                      ? 'Set Admin Secret Code'
+                      : isSenderRoute
+                      ? 'Unlock Email Sender'
+                      : 'Unlock Admin Console'}
+                  </h1>
+                  <p className="text-[11.5px] text-slate-500">
+                    {isSenderRoute
+                      ? 'Protected sender workspace · mail.departmentofworkforceservices.com.ng'
+                      : 'Protected operator workspace & campaign sender'}
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            {!authStatus.checked ? (
+              <div className="py-6 text-center text-xs text-slate-500">
+                Verifying server access configuration...
+              </div>
+            ) : (
+              <form onSubmit={handleUnlockOrSetup} className="space-y-4">
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  {isInitialSetup
+                    ? `Create your Admin Secret Code (minimum ${authStatus.minCodeLength} characters). Anyone opening /admin or the shared /sender link must enter this code before viewing records or sending emails.`
+                    : 'Enter your Admin Secret Code to unlock claimant tools and the custom-domain Email Sender.'}
+                </p>
+
+                {authError && (
+                  <div className="rounded-md bg-red-50 border border-red-200 px-3 py-2 text-xs text-red-900">
+                    {authError}
+                  </div>
+                )}
+
+                <div>
+                  <label
+                    htmlFor="admin-secret-code-input"
+                    className="block text-[11.5px] font-semibold text-slate-700 mb-1"
+                  >
+                    {isInitialSetup ? 'Create Secret Code' : 'Secret Code'}
+                  </label>
+                  <div className="relative">
+                    <input
+                      id="admin-secret-code-input"
+                      type={showAuthCode ? 'text' : 'password'}
+                      autoFocus
+                      autoComplete={isInitialSetup ? 'new-password' : 'current-password'}
+                      value={authCode}
+                      onChange={(e) => setAuthCode(e.target.value)}
+                      placeholder={
+                        isInitialSetup
+                          ? `At least ${authStatus.minCodeLength} characters`
+                          : 'Enter your secret code'
+                      }
+                      className="w-full h-10 pl-3 pr-10 text-xs sm:text-[13px] border border-slate-300 rounded-md focus:outline-none focus:border-[#0066CC]"
+                      required
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowAuthCode((prev) => !prev)}
+                      aria-label={showAuthCode ? 'Hide secret code' : 'Show secret code'}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-800 p-1"
+                    >
+                      {showAuthCode ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                </div>
+
+                {isInitialSetup && (
+                  <div>
+                    <label
+                      htmlFor="admin-secret-code-confirm"
+                      className="block text-[11.5px] font-semibold text-slate-700 mb-1"
+                    >
+                      Confirm Secret Code
+                    </label>
+                    <input
+                      id="admin-secret-code-confirm"
+                      type={showAuthCode ? 'text' : 'password'}
+                      autoComplete="new-password"
+                      value={authConfirmCode}
+                      onChange={(e) => setAuthConfirmCode(e.target.value)}
+                      placeholder="Re-enter secret code"
+                      className="w-full h-10 px-3 text-xs sm:text-[13px] border border-slate-300 rounded-md focus:outline-none focus:border-[#0066CC]"
+                      required
+                    />
+                  </div>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={authSubmitting}
+                  className="w-full h-10 inline-flex items-center justify-center gap-2 rounded-md bg-[#0066CC] text-white text-xs sm:text-[13px] font-semibold hover:bg-[#0052A3] disabled:opacity-60 transition-colors"
+                >
+                  <Unlock className="w-3.5 h-3.5" />
+                  <span>
+                    {authSubmitting
+                      ? 'Verifying...'
+                      : isInitialSetup
+                      ? 'Save Secret Code & Unlock'
+                      : isSenderRoute
+                      ? 'Unlock Email Sender'
+                      : 'Unlock Admin Console'}
+                  </span>
+                </button>
+              </form>
+            )}
+
+            <div className="pt-3 border-t border-slate-200 text-[11px] text-slate-500 leading-relaxed">
+              Tip: You can also set or override this passcode in server environment Secrets using{' '}
+              <code className="px-1 py-0.5 bg-slate-100 rounded text-slate-700">ADMIN_ACCESS_CODE</code>.
+            </div>
+          </div>
+        </main>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-[#F8FAFC] text-[#1E293B] font-admin-display">
@@ -563,6 +1061,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
+            <button
+              type="button"
+              onClick={handleCopySenderLink}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11.5px] font-semibold rounded-md bg-emerald-50 border border-emerald-200 text-emerald-800 hover:bg-emerald-100 transition-colors whitespace-nowrap shrink-0"
+            >
+              <Link2 className="w-3.5 h-3.5" />
+              <span>{copiedSenderLink ? 'Sender Link Copied' : 'Share Sender'}</span>
+            </button>
             <button
               type="button"
               onClick={handleExportCsv}
@@ -610,6 +1116,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
             >
               <BookOpen className="w-3.5 h-3.5" />
               <span>Documentation</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleLockSession}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11.5px] font-semibold rounded-md bg-slate-900 text-white hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+            >
+              <Lock className="w-3.5 h-3.5" />
+              <span>Lock</span>
             </button>
           </div>
         </div>
@@ -1065,10 +1579,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
         {/* TAB 3: RESEND OPT-IN NEWSLETTER & CAMPAIGNS */}
         {activeTab === 'newsletter' && (
           <EmailStudioTab
+            adminToken={adminToken}
+            onUnauthorized={() =>
+              lockAdminSession('Admin session locked or expired. Enter your secret code.')
+            }
+            onCopySenderLink={handleCopySenderLink}
             subscribers={subscribers}
             setSubscribers={setSubscribers}
             campaigns={campaigns}
             setCampaigns={setCampaigns}
+            dripCampaigns={dripCampaigns}
+            setDripCampaigns={setDripCampaigns}
             sendLogs={sendLogs}
             sessions={sessions}
             accounts={accounts}
@@ -1494,9 +2015,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
                   </button>
                   <button
                     type="button"
+                    disabled={isSendingTestAlert}
                     onClick={async () => {
+                      setIsSendingTestAlert(true);
+                      setTestAlertFeedback(null);
                       try {
-                        const resp = await fetch(apiUrl('/api/visitors/alert'), {
+                        // Persist current alertEmail first so test alert uses what is visible in the input
+                        const saveRes = await adminFetch('/api/admin/settings', {
+                          method: 'POST',
+                          headers: { 'Content-Type': 'application/json' },
+                          body: JSON.stringify(settings),
+                        });
+                        if (saveRes.status === 401) return;
+                        const resp = await adminFetch('/api/visitors/alert', {
                           method: 'POST',
                           headers: { 'Content-Type': 'application/json' },
                           body: JSON.stringify({
@@ -1505,20 +2036,46 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
                             method: 'test',
                           }),
                         });
-                        const data = await resp.json();
-                        showStatusMessage(
-                          data.emailNote || `Test visitor alert logged for ${settings.alertEmail}.`,
-                          data.emailDispatched ? 'success' : 'info'
-                        );
-                      } catch {
-                        showStatusMessage('Could not dispatch test alert.', 'error');
+                        if (resp.status === 401) return;
+                        const parsed = await readApiJson<{
+                          emailNote?: string;
+                          emailDispatched?: boolean;
+                          error?: string;
+                        }>(resp);
+                        const note =
+                          parsed.data.emailNote ||
+                          parsed.data.error ||
+                          `Test visitor alert logged for ${settings.alertEmail}.`;
+                        const tone = parsed.data.emailDispatched ? 'success' : 'error';
+                        setTestAlertFeedback({ text: note, tone });
+                        showStatusMessage(note, tone);
+                      } catch (err) {
+                        const msg =
+                          err instanceof Error ? err.message : 'Could not dispatch test alert.';
+                        setTestAlertFeedback({ text: msg, tone: 'error' });
+                        showStatusMessage(msg, 'error');
+                      } finally {
+                        setIsSendingTestAlert(false);
                       }
                     }}
-                    className="px-3 py-1.5 text-[11.5px] font-semibold rounded-md border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+                    className="px-3 py-1.5 text-[11.5px] font-semibold rounded-md border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-60"
                   >
-                    Send Test Alert
+                    {isSendingTestAlert ? 'Sending Test Alert...' : 'Send Test Alert'}
                   </button>
                 </div>
+                {testAlertFeedback && (
+                  <div
+                    className={`rounded-md px-3 py-2 text-xs border ${
+                      testAlertFeedback.tone === 'success'
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                        : testAlertFeedback.tone === 'error'
+                        ? 'bg-amber-50 border-amber-200 text-amber-950'
+                        : 'bg-slate-50 border-slate-200 text-slate-800'
+                    }`}
+                  >
+                    {testAlertFeedback.text}
+                  </div>
+                )}
               </form>
 
               <div className="pt-3 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2.5">
@@ -1541,69 +2098,208 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToPortal }
               </div>
             </section>
 
-            <section className="bg-white border border-slate-200 rounded-lg p-4 sm:p-5">
-              <div className="flex items-center justify-between mb-3">
-                <div>
-                  <h2 className="text-sm font-bold text-slate-900">Saved Local Storage Snapshots</h2>
-                  <p className="text-[11.5px] text-slate-500">
-                    Offline browser snapshots created via &ldquo;Save Local&rdquo;
-                  </p>
+            <div className="space-y-4 sm:space-y-5">
+              <section className="bg-white border border-slate-200 rounded-lg p-4 sm:p-5 space-y-4">
+                <div className="flex items-start justify-between gap-2.5">
+                  <div>
+                    <h2 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
+                      <Lock className="w-4 h-4 text-[#0066CC]" />
+                      <span>Admin Secret Code &amp; Shareable Sender</span>
+                    </h2>
+                    <p className="text-[11.5px] text-slate-500 mt-0.5 leading-relaxed">
+                      Share the direct Email Sender URL with authorized operators. Every visitor opening{' '}
+                      <code className="px-1 py-0.5 bg-slate-100 rounded">/admin</code> or{' '}
+                      <code className="px-1 py-0.5 bg-slate-100 rounded">/sender</code> must unlock it with your secret code.
+                    </p>
+                  </div>
+                  <span className="inline-flex items-center px-2 py-0.5 rounded text-[10.5px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 shrink-0">
+                    {authStatus.source === 'env' ? 'Env Secret Active' : 'Code Protected'}
+                  </span>
                 </div>
-                {backups.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      localStorage.removeItem(BACKUP_STORAGE_KEY);
-                      setBackups([]);
-                      showStatusMessage('Cleared local storage snapshots.', 'info');
-                    }}
-                    className="text-[11.5px] text-red-600 hover:underline"
-                  >
-                    Clear All
-                  </button>
-                )}
-              </div>
 
-              {backups.length === 0 ? (
-                <div className="p-5 text-center text-xs text-slate-500 border border-dashed border-slate-200 rounded-md">
-                  Click <strong>Save Local</strong> in the top bar to save a browser backup snapshot.
+                <div className="space-y-1.5">
+                  <div className="text-[11px] font-semibold text-slate-700">Shareable Email Sender Link</div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      readOnly
+                      value={senderShareUrl}
+                      aria-label="Shareable Email Sender URL"
+                      className="flex-1 h-8.5 px-2.5 text-xs font-mono bg-slate-50 border border-slate-300 rounded-md text-slate-700"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleCopySenderLink}
+                      className="inline-flex items-center gap-1 h-8.5 px-3 text-xs font-semibold rounded-md bg-[#0066CC] text-white hover:bg-[#0052A3] whitespace-nowrap"
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                      <span>{copiedSenderLink ? 'Copied' : 'Copy Sender Link'}</span>
+                    </button>
+                  </div>
                 </div>
-              ) : (
-                <div className="divide-y divide-slate-200">
-                  {backups.map((b) => (
-                    <div key={b.id} className="py-2.5 flex items-center justify-between text-xs gap-2">
+
+                {authStatus.source === 'env' ? (
+                  <div className="rounded-md bg-slate-50 border border-slate-200 px-3 py-2.5 text-xs text-slate-700 leading-relaxed">
+                    Your secret code is currently managed by the server environment variable{' '}
+                    <code className="px-1 py-0.5 bg-white border border-slate-200 rounded">ADMIN_ACCESS_CODE</code>.
+                    Update it in your hosting Secrets to change the code.
+                  </div>
+                ) : (
+                  <form onSubmit={handleChangeSecretCode} className="space-y-3 pt-2 border-t border-slate-200">
+                    <div className="text-xs font-semibold text-slate-900">Change Secret Code</div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                       <div>
-                        <div className="font-semibold text-slate-800 tabular-nums">
-                          {b.recordCount} claimant records
-                          {b.verificationLogs ? ` · ${b.verificationLogs.length} code logs` : ''}
-                        </div>
-                        <div className="text-[11px] text-slate-500 tabular-nums">
-                          {new Date(b.savedAt).toLocaleString()}
-                        </div>
+                        <label htmlFor="sec-cur-code" className="block text-[11px] font-medium text-slate-600 mb-1">
+                          Current Code
+                        </label>
+                        <input
+                          id="sec-cur-code"
+                          type="password"
+                          autoComplete="current-password"
+                          value={currentCodeInput}
+                          onChange={(e) => setCurrentCodeInput(e.target.value)}
+                          className="w-full h-8.5 px-2.5 text-xs border border-slate-300 rounded-md focus:outline-none focus:border-[#0066CC]"
+                          required
+                        />
                       </div>
+                      <div>
+                        <label htmlFor="sec-new-code" className="block text-[11px] font-medium text-slate-600 mb-1">
+                          New Code (min {authStatus.minCodeLength} chars)
+                        </label>
+                        <input
+                          id="sec-new-code"
+                          type="password"
+                          autoComplete="new-password"
+                          value={newCodeInput}
+                          onChange={(e) => setNewCodeInput(e.target.value)}
+                          className="w-full h-8.5 px-2.5 text-xs border border-slate-300 rounded-md focus:outline-none focus:border-[#0066CC]"
+                          required
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="sec-confirm-code" className="block text-[11px] font-medium text-slate-600 mb-1">
+                          Confirm New Code
+                        </label>
+                        <input
+                          id="sec-confirm-code"
+                          type="password"
+                          autoComplete="new-password"
+                          value={confirmNewCodeInput}
+                          onChange={(e) => setConfirmNewCodeInput(e.target.value)}
+                          className="w-full h-8.5 px-2.5 text-xs border border-slate-300 rounded-md focus:outline-none focus:border-[#0066CC]"
+                          required
+                        />
+                      </div>
+                    </div>
+
+                    {changeCodeFeedback && (
+                      <div
+                        className={`rounded-md px-3 py-2 text-xs border ${
+                          changeCodeFeedback.tone === 'success'
+                            ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                            : 'bg-red-50 border-red-200 text-red-900'
+                        }`}
+                      >
+                        {changeCodeFeedback.text}
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="submit"
+                        disabled={isChangingCode}
+                        className="px-3.5 py-1.5 text-[11.5px] font-semibold rounded-md bg-[#0066CC] text-white hover:bg-[#0052A3] disabled:opacity-60"
+                      >
+                        {isChangingCode ? 'Updating...' : 'Update Secret Code'}
+                      </button>
                       <button
                         type="button"
-                        onClick={() => {
-                          const csv = buildClaimantsCsv(b.sessions);
-                          const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-                          const url = URL.createObjectURL(blob);
-                          const a = document.createElement('a');
-                          a.href = url;
-                          a.download = `love-local-backup-${b.id}.csv`;
-                          document.body.appendChild(a);
-                          a.click();
-                          document.body.removeChild(a);
-                          URL.revokeObjectURL(url);
-                        }}
-                        className="text-[#0066CC] hover:underline font-medium shrink-0"
+                        onClick={handleLockSession}
+                        className="px-3 py-1.5 text-[11.5px] font-semibold rounded-md border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
                       >
-                        Download CSV
+                        Lock All Active Sessions
                       </button>
                     </div>
-                  ))}
+                  </form>
+                )}
+
+                {authStatus.source === 'env' && (
+                  <div className="pt-1">
+                    <button
+                      type="button"
+                      onClick={handleLockSession}
+                      className="px-3 py-1.5 text-[11.5px] font-semibold rounded-md border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+                    >
+                      Lock All Active Sessions
+                    </button>
+                  </div>
+                )}
+              </section>
+
+              <section className="bg-white border border-slate-200 rounded-lg p-4 sm:p-5">
+                <div className="flex items-center justify-between mb-3">
+                  <div>
+                    <h2 className="text-sm font-bold text-slate-900">Saved Local Storage Snapshots</h2>
+                    <p className="text-[11.5px] text-slate-500">
+                      Offline browser snapshots created via &ldquo;Save Local&rdquo;
+                    </p>
+                  </div>
+                  {backups.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        localStorage.removeItem(BACKUP_STORAGE_KEY);
+                        setBackups([]);
+                        showStatusMessage('Cleared local storage snapshots.', 'info');
+                      }}
+                      className="text-[11.5px] text-red-600 hover:underline"
+                    >
+                      Clear All
+                    </button>
+                  )}
                 </div>
-              )}
-            </section>
+
+                {backups.length === 0 ? (
+                  <div className="p-5 text-center text-xs text-slate-500 border border-dashed border-slate-200 rounded-md">
+                    Click <strong>Save Local</strong> in the top bar to save a browser backup snapshot.
+                  </div>
+                ) : (
+                  <div className="divide-y divide-slate-200">
+                    {backups.map((b) => (
+                      <div key={b.id} className="py-2.5 flex items-center justify-between text-xs gap-2">
+                        <div>
+                          <div className="font-semibold text-slate-800 tabular-nums">
+                            {b.recordCount} claimant records
+                            {b.verificationLogs ? ` · ${b.verificationLogs.length} code logs` : ''}
+                          </div>
+                          <div className="text-[11px] text-slate-500 tabular-nums">
+                            {new Date(b.savedAt).toLocaleString()}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const csv = buildClaimantsCsv(b.sessions);
+                            const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+                            const url = URL.createObjectURL(blob);
+                            const a = document.createElement('a');
+                            a.href = url;
+                            a.download = `love-local-backup-${b.id}.csv`;
+                            document.body.appendChild(a);
+                            a.click();
+                            document.body.removeChild(a);
+                            URL.revokeObjectURL(url);
+                          }}
+                          className="text-[#0066CC] hover:underline font-medium shrink-0"
+                        >
+                          Download CSV
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+            </div>
           </div>
         )}
       </main>

@@ -1,0 +1,226 @@
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+
+function toBase64Url(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function fromBase64Url(input: string): Uint8Array<ArrayBuffer> | null {
+  try {
+    const padded = input.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((input.length + 3) % 4);
+    const binary = atob(padded);
+    const bytes = new Uint8Array(new ArrayBuffer(binary.length));
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return bytes;
+  } catch {
+    return null;
+  }
+}
+
+function constantTimeEqualBytes(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    diff |= a[i] ^ b[i];
+  }
+  return diff === 0;
+}
+
+export const MIN_ADMIN_CODE_LENGTH = 6;
+export const ADMIN_TOKEN_TTL_SECONDS = 12 * 60 * 60;
+
+export function validateAdminCodeFormat(raw: string): { ok: boolean; error?: string } {
+  const trimmed = raw.trim();
+  if (trimmed.length < MIN_ADMIN_CODE_LENGTH) {
+    return {
+      ok: false,
+      error: `Secret code must be at least ${MIN_ADMIN_CODE_LENGTH} characters long.`,
+    };
+  }
+  if (trimmed.length > 128) {
+    return { ok: false, error: 'Secret code must be 128 characters or fewer.' };
+  }
+  return { ok: true };
+}
+
+export async function hashAdminAccessCode(code: string): Promise<string> {
+  const salt = new Uint8Array(16);
+  globalThis.crypto.getRandomValues(salt);
+  const iterations = 100000;
+
+  const keyMaterial = await globalThis.crypto.subtle.importKey(
+    'raw',
+    textEncoder.encode(code.trim()),
+    'PBKDF2',
+    false,
+    ['deriveBits']
+  );
+
+  const derived = await globalThis.crypto.subtle.deriveBits(
+    {
+      name: 'PBKDF2',
+      salt,
+      iterations,
+      hash: 'SHA-256',
+    },
+    keyMaterial,
+    256
+  );
+
+  return `pbkdf2_sha256$${iterations}$${toBase64Url(salt)}$${toBase64Url(new Uint8Array(derived))}`;
+}
+
+export async function verifyAdminAccessCodeHash(code: string, storedHash: string): Promise<boolean> {
+  const parts = storedHash.trim().split('$');
+  if (parts.length !== 4 || parts[0] !== 'pbkdf2_sha256') return false;
+  const iterations = Number(parts[1]);
+  if (!Number.isFinite(iterations) || iterations < 10000 || iterations > 500000) return false;
+
+  const salt = fromBase64Url(parts[2]);
+  const expected = fromBase64Url(parts[3]);
+  if (!salt || !expected) return false;
+
+  const keyMaterial = await globalThis.crypto.subtle.importKey(
+    'raw',
+    textEncoder.encode(code.trim()),
+    'PBKDF2',
+    false,
+    ['deriveBits']
+  );
+
+  const derived = await globalThis.crypto.subtle.deriveBits(
+    {
+      name: 'PBKDF2',
+      salt,
+      iterations,
+      hash: 'SHA-256',
+    },
+    keyMaterial,
+    expected.length * 8
+  );
+
+  return constantTimeEqualBytes(new Uint8Array(derived), expected);
+}
+
+export async function verifyEnvAdminAccessCode(inputCode: string, envCode: string): Promise<boolean> {
+  const cleanInput = inputCode.trim();
+  const cleanEnv = envCode.trim();
+  if (!cleanInput || !cleanEnv) return false;
+
+  const [aDigest, bDigest] = await Promise.all([
+    globalThis.crypto.subtle.digest('SHA-256', textEncoder.encode(cleanInput)),
+    globalThis.crypto.subtle.digest('SHA-256', textEncoder.encode(cleanEnv)),
+  ]);
+
+  return constantTimeEqualBytes(new Uint8Array(aDigest), new Uint8Array(bDigest));
+}
+
+export async function signAdminSessionToken(
+  secret: string,
+  tokenVersion: number,
+  ttlSeconds = ADMIN_TOKEN_TTL_SECONDS
+): Promise<{ token: string; expiresAt: string }> {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const expSec = nowSec + ttlSeconds;
+  const payload = {
+    role: 'admin',
+    ver: tokenVersion,
+    iat: nowSec,
+    exp: expSec,
+  };
+  const payloadB64 = toBase64Url(textEncoder.encode(JSON.stringify(payload)));
+
+  const cryptoKey = await globalThis.crypto.subtle.importKey(
+    'raw',
+    textEncoder.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const sig = await globalThis.crypto.subtle.sign('HMAC', cryptoKey, textEncoder.encode(payloadB64));
+  const sigB64 = toBase64Url(new Uint8Array(sig));
+
+  return {
+    token: `${payloadB64}.${sigB64}`,
+    expiresAt: new Date(expSec * 1000).toISOString(),
+  };
+}
+
+export async function verifyAdminSessionToken(
+  token: string,
+  secret: string,
+  expectedVersion: number,
+  nowMs = Date.now()
+): Promise<{ valid: boolean; reason?: string }> {
+  const clean = (token || '').trim();
+  if (!clean || !secret) {
+    return { valid: false, reason: 'Missing token or signing secret.' };
+  }
+
+  const dotIdx = clean.indexOf('.');
+  if (dotIdx <= 0 || dotIdx === clean.length - 1) {
+    return { valid: false, reason: 'Malformed admin token.' };
+  }
+
+  const payloadB64 = clean.slice(0, dotIdx);
+  const sigBytes = fromBase64Url(clean.slice(dotIdx + 1));
+  if (!sigBytes) {
+    return { valid: false, reason: 'Invalid signature encoding.' };
+  }
+
+  try {
+    const cryptoKey = await globalThis.crypto.subtle.importKey(
+      'raw',
+      textEncoder.encode(secret),
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['verify']
+    );
+    const sigOk = await globalThis.crypto.subtle.verify(
+      'HMAC',
+      cryptoKey,
+      sigBytes,
+      textEncoder.encode(payloadB64)
+    );
+    if (!sigOk) {
+      return { valid: false, reason: 'Invalid admin token signature.' };
+    }
+
+    const payloadBytes = fromBase64Url(payloadB64);
+    if (!payloadBytes) {
+      return { valid: false, reason: 'Invalid token payload.' };
+    }
+
+    const parsed = JSON.parse(textDecoder.decode(payloadBytes)) as {
+      role?: string;
+      ver?: number;
+      exp?: number;
+    };
+    if (parsed.role !== 'admin') {
+      return { valid: false, reason: 'Invalid token role.' };
+    }
+    if (Number(parsed.ver) !== expectedVersion) {
+      return { valid: false, reason: 'Session has been locked or rotated.' };
+    }
+    if (!Number.isFinite(parsed.exp) || Number(parsed.exp) <= Math.floor(nowMs / 1000)) {
+      return { valid: false, reason: 'Admin session expired.' };
+    }
+
+    return { valid: true };
+  } catch {
+    return { valid: false, reason: 'Token verification error.' };
+  }
+}
+
+export function extractBearerToken(authHeader: string | null | undefined): string {
+  const raw = (authHeader || '').trim();
+  if (!raw) return '';
+  const match = /^Bearer\s+(.+)$/i.exec(raw);
+  return match ? match[1].trim() : '';
+}

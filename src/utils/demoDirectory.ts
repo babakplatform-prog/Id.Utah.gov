@@ -122,18 +122,18 @@ export function maskChannelPhone(phone: string): string {
   return `(***) ***-${last4}`;
 }
 
-export function userToBioData(user: MemberProfile): BioDataPayload {
-  const toTitle = (s: string) =>
-    s
-      .toLowerCase()
-      .replace(/\b\w/g, (c) => c.toUpperCase());
+export function createBlankBioData(signedInIdentifier = ''): BioDataPayload {
+  const trimmed = signedInIdentifier.trim();
+  const isRealEmail = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(trimmed);
+  const isRealPhone =
+    !isRealEmail && /^[+\d\s().-]+$/.test(trimmed) && trimmed.replace(/\D/g, '').length >= 7;
 
   return {
-    firstName: user.firstName === 'MEMBER' ? '' : toTitle(user.firstName),
-    lastName: user.lastName === 'ACCOUNT' ? '' : toTitle(user.lastName),
-    dateOfBirth: user.dateOfBirth,
-    email: user.email,
-    phone: user.phone,
+    firstName: '',
+    lastName: '',
+    dateOfBirth: '',
+    email: isRealEmail ? trimmed : '',
+    phone: isRealPhone ? trimmed : '',
     streetAddress: '',
     city: '',
     stateRegion: '',
@@ -143,4 +143,10 @@ export function userToBioData(user: MemberProfile): BioDataPayload {
     emergencyContactName: '',
     emergencyContactPhone: '',
   };
+}
+
+export function userToBioData(user: MemberProfile): BioDataPayload {
+  const isEmail = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(user.email || '');
+  const looksSynthesizedWorkspaceEmail = (user.email || '').endsWith('@workspace.org');
+  return createBlankBioData(isEmail && !looksSynthesizedWorkspaceEmail ? user.email : '');
 }

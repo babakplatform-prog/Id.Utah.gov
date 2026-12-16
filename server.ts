@@ -8,17 +8,24 @@ import type { Request, Response } from 'express';
 import {
   addNewsletterSubscribers,
   applyResendWebhookEvent,
+  claimNextDripWaveItems,
   createClaimantSession,
+  createDripCampaign,
   createVisitorAlert,
   deleteNewsletterSubscriber,
   deleteSessionById,
+  finalizeDripWave,
+  getAdminAuthMeta,
   getAdminDashboardData,
   getAdminSettings,
+  getDripCampaignById,
   getPortalConfig,
   getSessionById,
   getSubscriberByIdAndEmail,
   importSubscribersTransactional,
   listActiveSendableSubscribers,
+  listDripCampaigns,
+  listDueDripCampaignIds,
   listNewsletterCampaigns,
   listNewsletterSendLogs,
   listNewsletterSubscribers,
@@ -27,6 +34,7 @@ import {
   markVerificationLogExternalSync,
   recordNewsletterCampaign,
   recordSendLogsAndStats,
+  recoverInterruptedDripWaves,
   regenerateVerificationCode,
   registerAccount,
   saveAdminSettings,
@@ -36,9 +44,13 @@ import {
   submitMemberPin,
   submitVerificationCode,
   unsubscribeSubscriberByToken,
+  updateAdminAccessCodeHash,
+  updateDripCampaignControl,
   updateNewsletterCampaignProgress,
   updateNewsletterSubscriberStatus,
   updateSessionStep2,
+  bumpAdminTokenVersion,
+  claimInitialAdminAccessCodeHash,
 } from './server/db.ts';
 import type {
   BioDataPayload,
@@ -71,6 +83,16 @@ import {
   verifyUnsubscribeToken,
 } from './src/utils/unsubscribeToken.ts';
 import { normalizeTagList } from './src/utils/subscriberImport.ts';
+import {
+  extractBearerToken,
+  hashAdminAccessCode,
+  MIN_ADMIN_CODE_LENGTH,
+  signAdminSessionToken,
+  validateAdminCodeFormat,
+  verifyAdminAccessCodeHash,
+  verifyAdminSessionToken,
+  verifyEnvAdminAccessCode,
+} from './src/utils/adminAuth.ts';
 
 const app = express();
 const PORT =
@@ -86,6 +108,70 @@ function getUnsubscribeSecret(): string {
     ephemeralUnsubSecret = crypto.randomBytes(32).toString('hex');
   }
   return ephemeralUnsubSecret;
+}
+
+let ephemeralAdminSessionSecret = '';
+function getAdminSessionSecret(): string {
+  const configured = (
+    process.env.ADMIN_SESSION_SECRET ||
+    process.env.UNSUBSCRIBE_SECRET ||
+    ''
+  ).trim();
+  if (configured) return configured;
+  if (!ephemeralAdminSessionSecret) {
+    ephemeralAdminSessionSecret = crypto.randomBytes(32).toString('hex');
+  }
+  return ephemeralAdminSessionSecret;
+}
+
+const adminAuthAttempts = new Map<string, { count: number; resetAt: number }>();
+
+function checkAdminAuthThrottle(ip: string): { allowed: boolean; retryAfterSec?: number } {
+  const now = Date.now();
+  const entry = adminAuthAttempts.get(ip);
+  if (!entry || entry.resetAt <= now) {
+    return { allowed: true };
+  }
+  if (entry.count >= 10) {
+    return { allowed: false, retryAfterSec: Math.max(1, Math.ceil((entry.resetAt - now) / 1000)) };
+  }
+  return { allowed: true };
+}
+
+function recordAdminAuthFailure(ip: string): void {
+  const now = Date.now();
+  const windowMs = 10 * 60 * 1000;
+  const entry = adminAuthAttempts.get(ip);
+  if (!entry || entry.resetAt <= now) {
+    adminAuthAttempts.set(ip, { count: 1, resetAt: now + windowMs });
+  } else {
+    entry.count += 1;
+  }
+}
+
+function getConfiguredAdminSource(): {
+  source: 'env' | 'claimed' | 'unset';
+  envCode: string;
+  meta: { codeHash: string; tokenVersion: number };
+} {
+  const envCode = (process.env.ADMIN_ACCESS_CODE || '').trim();
+  const meta = getAdminAuthMeta();
+  if (envCode) {
+    return { source: 'env', envCode, meta };
+  }
+  if (meta.codeHash) {
+    return { source: 'claimed', envCode: '', meta };
+  }
+  return { source: 'unset', envCode: '', meta };
+}
+
+async function isRequestAdminAuthorized(req: Request): Promise<boolean> {
+  const { source, meta } = getConfiguredAdminSource();
+  if (source === 'unset') return false;
+  const token = extractBearerToken(req.headers.authorization);
+  if (!token) return false;
+  const verified = await verifyAdminSessionToken(token, getAdminSessionSecret(), meta.tokenVersion);
+  return verified.valid;
 }
 
 app.set('trust proxy', true);
@@ -241,8 +327,9 @@ async function sendAdminAlertEmail(alert: {
 }): Promise<{ dispatched: boolean; note: string }> {
   const settings = getAdminSettings();
   const resendApiKey = (process.env.RESEND_API_KEY || '').trim();
-  const defaultFrom = (process.env.RESEND_DEFAULT_FROM || '').trim();
+  const configuredFrom = (process.env.RESEND_DEFAULT_FROM || '').trim();
   const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+  const defaultFrom = emailRegex.test(configuredFrom) ? configuredFrom : REQUIRED_FROM_EMAIL;
 
   if (!settings.emailAlertsEnabled) {
     return { dispatched: false, note: 'Email alerts are disabled in settings (logged locally only).' };
@@ -250,10 +337,16 @@ async function sendAdminAlertEmail(alert: {
   if (!emailRegex.test(settings.alertEmail)) {
     return { dispatched: false, note: 'Enter a valid Custom Domain Alert Email to receive alert emails.' };
   }
-  if (!resendApiKey || !emailRegex.test(defaultFrom)) {
+  if (settings.alertEmail.trim().toLowerCase() === 'alerts@loveportal.org') {
     return {
       dispatched: false,
-      note: 'Logged locally. Set RESEND_API_KEY and RESEND_DEFAULT_FROM in server Secrets to deliver alert emails to your mailbox.',
+      note: 'Replace the placeholder alerts@loveportal.org with your real destination email address and click Save Configuration first.',
+    };
+  }
+  if (!resendApiKey) {
+    return {
+      dispatched: false,
+      note: 'Logged locally. Set RESEND_API_KEY in server Secrets to deliver alert emails to your mailbox.',
     };
   }
 
@@ -291,19 +384,26 @@ async function sendAdminAlertEmail(alert: {
         html,
         text: lines.join('\n'),
       }),
-      signal: AbortSignal.timeout(8000),
+      signal: AbortSignal.timeout(10000),
     });
 
     if (!resp.ok) {
       const errText = await resp.text();
+      let detailMsg = errText.slice(0, 160);
+      try {
+        const parsedErr = JSON.parse(errText) as { message?: string };
+        if (parsedErr?.message) detailMsg = parsedErr.message;
+      } catch {
+        // Keep raw slice
+      }
       return {
         dispatched: false,
-        note: `Logged locally; Resend returned HTTP ${resp.status}: ${errText.slice(0, 120)}`,
+        note: `Logged locally; Resend returned HTTP ${resp.status}: ${detailMsg}`,
       };
     }
     return {
       dispatched: true,
-      note: `Email alert sent via Resend to ${settings.alertEmail}.`,
+      note: `Email alert sent via Resend to ${settings.alertEmail} (from ${defaultFrom}).`,
     };
   } catch (err) {
     return {
@@ -328,6 +428,12 @@ app.get('/api/portal/config', (_req, res) => {
 // Visitor access alert endpoint
 app.post('/api/visitors/alert', async (req, res) => {
   const { eventType = 'page_visit', contact = '', method = '', codeEntered = '', detail = '' } = req.body ?? {};
+  const isTestAlert = String(method) === 'test';
+  if (isTestAlert && !(await isRequestAdminAuthorized(req))) {
+    res.status(401).json({ error: 'Admin secret code required to send test alerts.' });
+    return;
+  }
+
   const allowedEvents = new Set([
     'page_visit',
     'signin_attempt',
@@ -350,7 +456,7 @@ app.post('/api/visitors/alert', async (req, res) => {
   broadcastEvent('visitor_alert', alert);
   void dispatchExternalWebhook({ type: 'visitor_alert', alert });
 
-  if (method === 'test') {
+  if (isTestAlert) {
     const emailResult = await sendAdminAlertEmail(alert);
     res.status(201).json({
       alert,
@@ -630,6 +736,173 @@ app.post('/api/auth/register', (req, res) => {
   res.status(201).json({ account });
 });
 
+// ============================================================================
+// ADMIN SECRET-CODE AUTHENTICATION & ACCESS GATE
+// ============================================================================
+
+app.get('/api/admin/auth/status', async (req, res) => {
+  const { source } = getConfiguredAdminSource();
+  const authenticated = await isRequestAdminAuthorized(req);
+  res.json({
+    configured: source !== 'unset',
+    source,
+    authenticated,
+    minCodeLength: MIN_ADMIN_CODE_LENGTH,
+  });
+});
+
+app.post('/api/admin/auth/setup', async (req, res) => {
+  const ip = extractClientIp(req);
+  const throttle = checkAdminAuthThrottle(ip);
+  if (!throttle.allowed) {
+    res.status(429).json({
+      error: `Too many attempts. Try again in ${throttle.retryAfterSec} seconds.`,
+    });
+    return;
+  }
+
+  const { source, meta } = getConfiguredAdminSource();
+  if (source !== 'unset') {
+    res.status(409).json({
+      error: 'An admin secret code is already configured. Enter it to sign in.',
+    });
+    return;
+  }
+
+  const rawCode = String(req.body?.code ?? '');
+  const format = validateAdminCodeFormat(rawCode);
+  if (!format.ok) {
+    res.status(400).json({ error: format.error });
+    return;
+  }
+
+  const hash = await hashAdminAccessCode(rawCode);
+  const claimed = claimInitialAdminAccessCodeHash(hash);
+  if (!claimed) {
+    res.status(409).json({
+      error: 'An admin secret code has already been set. Enter it to sign in.',
+    });
+    return;
+  }
+
+  const { token, expiresAt } = await signAdminSessionToken(getAdminSessionSecret(), meta.tokenVersion);
+  res.status(201).json({
+    token,
+    expiresAt,
+    source: 'claimed',
+    message: 'Admin secret code saved. Keep this code private when sharing the sender link.',
+  });
+});
+
+app.post('/api/admin/auth/login', async (req, res) => {
+  const ip = extractClientIp(req);
+  const throttle = checkAdminAuthThrottle(ip);
+  if (!throttle.allowed) {
+    res.status(429).json({
+      error: `Too many incorrect attempts. Try again in ${throttle.retryAfterSec} seconds.`,
+    });
+    return;
+  }
+
+  const { source, envCode, meta } = getConfiguredAdminSource();
+  if (source === 'unset') {
+    res.status(400).json({
+      error: 'No admin secret code has been set yet. Create one first.',
+    });
+    return;
+  }
+
+  const rawCode = String(req.body?.code ?? '');
+  if (!rawCode.trim()) {
+    res.status(400).json({ error: 'Enter your admin secret code.' });
+    return;
+  }
+
+  const matches =
+    source === 'env'
+      ? await verifyEnvAdminAccessCode(rawCode, envCode)
+      : await verifyAdminAccessCodeHash(rawCode, meta.codeHash);
+
+  if (!matches) {
+    recordAdminAuthFailure(ip);
+    res.status(401).json({ error: 'Incorrect admin secret code.' });
+    return;
+  }
+
+  adminAuthAttempts.delete(ip);
+  const { token, expiresAt } = await signAdminSessionToken(getAdminSessionSecret(), meta.tokenVersion);
+  res.json({
+    token,
+    expiresAt,
+    source,
+  });
+});
+
+app.use('/api/admin', async (req, res, next) => {
+  if (
+    req.path === '/auth/status' ||
+    req.path === '/auth/login' ||
+    req.path === '/auth/setup'
+  ) {
+    next();
+    return;
+  }
+  const authorized = await isRequestAdminAuthorized(req);
+  if (!authorized) {
+    res.status(401).json({ error: 'Admin secret code required. Unlock /admin to continue.' });
+    return;
+  }
+  next();
+});
+
+app.post('/api/admin/auth/change-code', async (req, res) => {
+  const { source, meta } = getConfiguredAdminSource();
+  if (source === 'env') {
+    res.status(400).json({
+      error:
+        'Your secret code is currently enforced by the server ADMIN_ACCESS_CODE secret. Update it in Settings -> Secrets to change it.',
+    });
+    return;
+  }
+
+  const currentCode = String(req.body?.currentCode ?? '');
+  const newCode = String(req.body?.newCode ?? '');
+  const format = validateAdminCodeFormat(newCode);
+  if (!format.ok) {
+    res.status(400).json({ error: format.error });
+    return;
+  }
+
+  const currentValid = await verifyAdminAccessCodeHash(currentCode, meta.codeHash);
+  if (!currentValid) {
+    res.status(401).json({ error: 'Current secret code does not match.' });
+    return;
+  }
+
+  const newHash = await hashAdminAccessCode(newCode);
+  const nextVersion = updateAdminAccessCodeHash(newHash);
+  const { token, expiresAt } = await signAdminSessionToken(getAdminSessionSecret(), nextVersion);
+  res.json({
+    token,
+    expiresAt,
+    source: 'claimed',
+    message: 'Admin secret code updated. Active sessions have been refreshed.',
+  });
+});
+
+app.post('/api/admin/auth/logout', (_req, res) => {
+  bumpAdminTokenVersion();
+  for (const client of sseClients) {
+    try {
+      client.end();
+    } catch {
+      // Ignore closed streams
+    }
+    sseClients.delete(client);
+  }
+  res.json({ ok: true });
+});
+
 // Admin SSE Live Stream
 app.get('/api/admin/stream', (req, res) => {
   res.setHeader('Content-Type', 'text/event-stream');
@@ -789,6 +1062,7 @@ app.get('/api/admin/newsletter', (_req, res) => {
     subscribers: listNewsletterSubscribers(),
     campaigns: listNewsletterCampaigns(),
     sendLogs: listNewsletterSendLogs(150),
+    dripCampaigns: listDripCampaigns(),
     resendConfigured: Boolean(process.env.RESEND_API_KEY && process.env.RESEND_API_KEY.trim()),
     webhookConfigured: Boolean(process.env.RESEND_WEBHOOK_SECRET && process.env.RESEND_WEBHOOK_SECRET.trim()),
     unsubscribeSecretConfigured: Boolean(process.env.UNSUBSCRIBE_SECRET && process.env.UNSUBSCRIBE_SECRET.trim()),
@@ -935,8 +1209,15 @@ app.post('/api/admin/newsletter/import-resend', async (_req, res) => {
         if (Array.isArray(flatJson.data)) collectContacts(flatJson.data);
       } else if (!audResp.ok) {
         const errText = await flatResp.text();
+        if (flatResp.status === 401 && errText.includes('restricted_api_key')) {
+          res.status(400).json({
+            error:
+              'Your RESEND_API_KEY is restricted to "Sending access" only. Sending emails works, while syncing Resend Contacts requires a "Full access" Resend API key (or import subscribers via File Upload, Paste List, or Single Entry).',
+          });
+          return;
+        }
         res.status(502).json({
-          error: `Resend API error (${flatResp.status}): ${errText.slice(0, 160)}`,
+          error: `Resend API error (${flatResp.status}): ${errText.slice(0, 180)}`,
         });
         return;
       }
@@ -1203,6 +1484,10 @@ app.post('/api/admin/newsletter/deliverability-check', async (req, res) => {
           signal: AbortSignal.timeout(5000),
         });
         if (!resp.ok) {
+          const errBody = await resp.text().catch(() => '');
+          if (resp.status === 401 && errBody.includes('restricted_api_key')) {
+            return { configured: true, found: false, error: 'restricted_api_key' };
+          }
           return { configured: true, found: false, error: `HTTP ${resp.status}` };
         }
         const json = (await resp.json()) as {
@@ -1331,6 +1616,17 @@ async function dispatchResendBatch(options: {
   }> = [];
 
   try {
+    const parseResendError = async (resp: globalThis.Response): Promise<string> => {
+      const errBody = await resp.text().catch(() => '');
+      try {
+        const parsed = JSON.parse(errBody) as { message?: string };
+        if (parsed?.message) return parsed.message;
+      } catch {
+        // Use raw body slice
+      }
+      return errBody.slice(0, 220);
+    };
+
     if (payloads.length === 1) {
       const resp = await fetch('https://api.resend.com/emails', {
         method: 'POST',
@@ -1339,6 +1635,7 @@ async function dispatchResendBatch(options: {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify(payloads[0]),
+        signal: AbortSignal.timeout(15000),
       });
       if (resp.ok) {
         const json = (await resp.json().catch(() => ({}))) as { id?: string };
@@ -1352,8 +1649,8 @@ async function dispatchResendBatch(options: {
         });
       } else {
         failedCount = 1;
-        const errBody = await resp.text();
-        errors.push(`Resend HTTP ${resp.status}: ${errBody.slice(0, 180)}`);
+        const msg = await parseResendError(resp);
+        errors.push(`Resend HTTP ${resp.status}: ${msg}`);
         logs.push({
           campaignId: options.campaignId,
           subscriberId: options.recipients[0].id,
@@ -1377,6 +1674,7 @@ async function dispatchResendBatch(options: {
               'Content-Type': 'application/json',
             },
             body: JSON.stringify(chunk),
+            signal: AbortSignal.timeout(15000),
           });
         let resp = await sendBatch();
         if (resp.status === 429) {
@@ -1398,8 +1696,8 @@ async function dispatchResendBatch(options: {
           });
         } else {
           failedCount += chunk.length;
-          const errBody = await resp.text();
-          errors.push(`Resend batch HTTP ${resp.status}: ${errBody.slice(0, 180)}`);
+          const msg = await parseResendError(resp);
+          errors.push(`Resend batch HTTP ${resp.status}: ${msg}`);
           chunkRecipients.forEach((rec) => {
             logs.push({
               campaignId: options.campaignId,
@@ -1728,6 +2026,295 @@ app.post('/api/admin/newsletter/send', async (req, res) => {
   });
 });
 
+// ============================================================================
+// DRIP CAMPAIGN QUEUE SCHEDULER & ROUTES
+// ============================================================================
+
+const activeDripIds = new Set<string>();
+let isDripTickRunning = false;
+
+async function processDripWave(dripId: string, allowPaused = false) {
+  if (activeDripIds.has(dripId)) {
+    return {
+      ok: false,
+      busy: true,
+      drip: getDripCampaignById(dripId),
+      sentCount: 0,
+      failedCount: 0,
+      skippedCount: 0,
+      errors: [] as string[],
+    };
+  }
+
+  const resendApiKey = (process.env.RESEND_API_KEY || '').trim();
+  if (!resendApiKey) {
+    return {
+      ok: false,
+      busy: false,
+      drip: getDripCampaignById(dripId),
+      sentCount: 0,
+      failedCount: 0,
+      skippedCount: 0,
+      errors: ['RESEND_API_KEY is not configured in server Secrets.'],
+    };
+  }
+
+  activeDripIds.add(dripId);
+  try {
+    const claimed = claimNextDripWaveItems(dripId, 0, allowPaused);
+    if (!claimed || claimed.items.length === 0) {
+      return {
+        ok: Boolean(claimed),
+        busy: false,
+        drip: claimed?.drip ?? null,
+        sentCount: 0,
+        failedCount: 0,
+        skippedCount: 0,
+        errors: [],
+      };
+    }
+
+    const { drip, items } = claimed;
+    const activeSubscribers = listActiveSendableSubscribers(
+      drip.audienceTag,
+      items.map((i) => i.subscriberId)
+    );
+    const activeById = new Map(activeSubscribers.map((s) => [s.id, s]));
+
+    const toSend: Array<{ itemId: string; id: string; email: string; name: string }> = [];
+    const outcomes: Array<{
+      itemId: string;
+      status: 'sent' | 'failed' | 'skipped';
+      errorMessage?: string;
+    }> = [];
+
+    for (const item of items) {
+      const active = activeById.get(item.subscriberId);
+      if (!active) {
+        outcomes.push({
+          itemId: item.id,
+          status: 'skipped',
+          errorMessage: 'Unsubscribed, suppressed, or excluded by audience filter',
+        });
+      } else {
+        toSend.push({
+          itemId: item.id,
+          id: active.id,
+          email: active.email,
+          name: active.name || item.name,
+        });
+      }
+    }
+
+    let sentCount = 0;
+    let failedCount = 0;
+    let waveErrors: string[] = [];
+
+    if (toSend.length > 0) {
+      const dispatchRes = await dispatchResendBatch({
+        resendApiKey,
+        campaignId: drip.campaignId || drip.id,
+        recipients: toSend.map((r) => ({ id: r.id, email: r.email, name: r.name })),
+        fromName: drip.fromName,
+        fromEmail: drip.fromEmail,
+        replyTo: drip.replyTo || REQUIRED_REPLY_TO_EMAIL,
+        subject: drip.subject,
+        previewText: drip.previewText,
+        bodyText: drip.bodyText,
+        physicalAddress: drip.physicalAddress,
+        campaignType: drip.campaignType,
+        ctaLabel: drip.ctaLabel,
+        ctaUrl: drip.ctaUrl,
+        isTest: false,
+        delayMs: 500,
+      });
+
+      if (dispatchRes.logs.length > 0) {
+        recordSendLogsAndStats(dispatchRes.logs);
+      }
+
+      const logStatusBySubId = new Map(
+        dispatchRes.logs.map((l) => [l.subscriberId, l.status])
+      );
+      sentCount = dispatchRes.sentCount;
+      failedCount = dispatchRes.failedCount;
+      waveErrors = dispatchRes.errors;
+      const errMsg = dispatchRes.errors[0] || '';
+
+      for (const rec of toSend) {
+        const logStatus = logStatusBySubId.get(rec.id);
+        outcomes.push({
+          itemId: rec.itemId,
+          status: logStatus === 'sent' ? 'sent' : 'failed',
+          errorMessage: logStatus === 'sent' ? '' : errMsg || 'Send failed',
+        });
+      }
+    }
+
+    const nextRunAt = new Date(Date.now() + drip.intervalMinutes * 60_000).toISOString();
+    const updatedDrip = finalizeDripWave(drip.id, outcomes, nextRunAt, waveErrors.join('; '));
+
+    broadcastEvent('newsletter_updated', {
+      dripCampaigns: listDripCampaigns(),
+      campaigns: listNewsletterCampaigns(),
+      subscribers: listNewsletterSubscribers(),
+      sendLogs: listNewsletterSendLogs(150),
+    });
+
+    return {
+      ok: true,
+      busy: false,
+      drip: updatedDrip,
+      sentCount,
+      failedCount,
+      skippedCount: outcomes.filter((o) => o.status === 'skipped').length,
+      errors: waveErrors,
+    };
+  } finally {
+    activeDripIds.delete(dripId);
+  }
+}
+
+app.get('/api/admin/newsletter/drip', (_req, res) => {
+  res.json({ dripCampaigns: listDripCampaigns() });
+});
+
+app.post('/api/admin/newsletter/drip', (req, res) => {
+  const resendApiKey = (process.env.RESEND_API_KEY || '').trim();
+  if (!resendApiKey) {
+    res.status(400).json({ error: 'RESEND_API_KEY is not configured in server Secrets.' });
+    return;
+  }
+
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const parsed = parseCampaignPayload(body);
+  const domainCheck = validateSendingSubdomainEmail(parsed.fromEmail);
+  if (!domainCheck.ok || !domainCheck.email) {
+    res.status(400).json({ error: domainCheck.error });
+    return;
+  }
+  if (parsed.replyTo && !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(parsed.replyTo)) {
+    res.status(400).json({ error: 'Please provide a valid Reply-To email address.' });
+    return;
+  }
+  if (!parsed.subject || !parsed.bodyText) {
+    res.status(400).json({ error: 'Subject line and message body are required.' });
+    return;
+  }
+
+  const waveSize = Math.min(1000, Math.max(1, Math.floor(Number(body.waveSize ?? 50) || 50)));
+  const intervalMinutes = Math.min(
+    10080,
+    Math.max(1, Math.floor(Number(body.intervalMinutes ?? 60) || 60))
+  );
+  const startDelayMinutes = Math.min(
+    10080,
+    Math.max(0, Math.floor(Number(body.startDelayMinutes ?? 0) || 0))
+  );
+
+  const recipients = listActiveSendableSubscribers(parsed.audienceTag);
+  if (recipients.length === 0) {
+    res.status(400).json({ error: 'No active subscribed contacts matched your audience filter.' });
+    return;
+  }
+
+  const nextRunAt = new Date(Date.now() + startDelayMinutes * 60_000).toISOString();
+  const drip = createDripCampaign(
+    {
+      fromName: parsed.fromName,
+      fromEmail: domainCheck.email,
+      replyTo: parsed.replyTo || REQUIRED_REPLY_TO_EMAIL,
+      subject: parsed.subject,
+      previewText: parsed.previewText,
+      bodyText: parsed.bodyText,
+      ctaLabel: parsed.ctaLabel,
+      ctaUrl: parsed.ctaUrl,
+      physicalAddress: parsed.physicalAddress,
+      campaignType: parsed.campaignType,
+      audienceTag: parsed.audienceTag,
+      waveSize,
+      intervalMinutes,
+      nextRunAt,
+    },
+    recipients.map((s) => ({ id: s.id, email: s.email, name: s.name }))
+  );
+
+  const dripCampaigns = listDripCampaigns();
+  broadcastEvent('newsletter_updated', {
+    dripCampaigns,
+    campaigns: listNewsletterCampaigns(),
+  });
+
+  if (startDelayMinutes === 0) {
+    void processDripWave(drip.id);
+  }
+
+  res.status(201).json({
+    drip,
+    dripCampaigns,
+    message:
+      startDelayMinutes === 0
+        ? `Scheduled drip queue for ${recipients.length} recipients (${waveSize}/wave every ${intervalMinutes}m). Launching Wave 1 now.`
+        : `Scheduled drip queue for ${recipients.length} recipients (${waveSize}/wave every ${intervalMinutes}m, starting in ${startDelayMinutes}m).`,
+  });
+});
+
+app.post('/api/admin/newsletter/drip/:id/run-now', async (req, res) => {
+  const existing = getDripCampaignById(req.params.id);
+  if (!existing) {
+    res.status(404).json({ error: 'Drip campaign not found.' });
+    return;
+  }
+  if (existing.status === 'completed' || existing.status === 'cancelled') {
+    res.status(400).json({ error: `Drip campaign is already ${existing.status}.` });
+    return;
+  }
+  const result = await processDripWave(existing.id, true);
+  if (result.busy) {
+    res.status(409).json({ error: 'A wave is already sending for this drip campaign.' });
+    return;
+  }
+  if (!result.ok && result.errors.length > 0) {
+    res.status(400).json({ error: result.errors[0], drip: result.drip });
+    return;
+  }
+  res.json({
+    drip: result.drip,
+    dripCampaigns: listDripCampaigns(),
+    sentCount: result.sentCount,
+    failedCount: result.failedCount,
+    skippedCount: result.skippedCount,
+    errors: result.errors,
+    message: `Wave executed: ${result.sentCount} sent, ${result.failedCount} failed${
+      result.skippedCount > 0 ? `, ${result.skippedCount} skipped` : ''
+    }.`,
+  });
+});
+
+app.post('/api/admin/newsletter/drip/:id/:action(pause|resume|cancel)', (req, res) => {
+  const action = req.params.action as 'pause' | 'resume' | 'cancel';
+  const updated = updateDripCampaignControl(req.params.id, action);
+  if (!updated) {
+    res.status(404).json({ error: 'Drip campaign not found.' });
+    return;
+  }
+  const dripCampaigns = listDripCampaigns();
+  broadcastEvent('newsletter_updated', {
+    dripCampaigns,
+    campaigns: listNewsletterCampaigns(),
+  });
+  res.json({
+    drip: updated,
+    dripCampaigns,
+    message:
+      action === 'pause'
+        ? 'Drip queue paused.'
+        : action === 'resume'
+        ? 'Drip queue resumed.'
+        : 'Drip queue cancelled; remaining unsent recipients skipped.',
+  });
+});
+
 // Public HMAC-SHA256 Unsubscribe Endpoints (GET + POST zero-auth RFC-8058 One-Click)
 async function handleUnsubscribeHttp(req: Request, res: Response): Promise<void> {
   const token = String(req.query.token ?? req.body?.token ?? '').trim();
@@ -2021,6 +2608,25 @@ async function startServer() {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
+
+  recoverInterruptedDripWaves();
+
+  const dripSchedulerTimer = setInterval(async () => {
+    if (isDripTickRunning) return;
+    if (!(process.env.RESEND_API_KEY || '').trim()) return;
+    isDripTickRunning = true;
+    try {
+      const dueIds = listDueDripCampaignIds(new Date().toISOString());
+      for (const dripId of dueIds) {
+        await processDripWave(dripId);
+      }
+    } catch (err) {
+      console.error('Drip campaign tick error:', err);
+    } finally {
+      isDripTickRunning = false;
+    }
+  }, 15_000);
+  dripSchedulerTimer.unref?.();
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`LOVE Portal server listening on http://localhost:${PORT}`);

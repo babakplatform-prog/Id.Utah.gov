@@ -11,6 +11,7 @@ interface ServiceProviderShellProps {
   brandName: string;
   orgName: string;
   user: MemberProfile;
+  signedInIdentifier: string;
   spView: SpView;
   sessionId: string;
   bioData: BioDataPayload;
@@ -32,6 +33,7 @@ export const ServiceProviderShell: React.FC<ServiceProviderShellProps> = ({
   brandName,
   orgName,
   user,
+  signedInIdentifier,
   spView,
   sessionId,
   bioData,
@@ -58,6 +60,10 @@ export const ServiceProviderShell: React.FC<ServiceProviderShellProps> = ({
   const displayBrand = brandName.trim() || 'LOVE';
   const domainSlug = displayBrand.toLowerCase().replace(/[^a-z0-9]/g, '') || 'brand';
   const displayOrg = orgName.trim() || `${displayBrand} Organization`;
+  const cleanIdentifier = signedInIdentifier.trim() || user.username || user.email;
+  const identifierIsEmail = cleanIdentifier.includes('@') && cleanIdentifier.includes('.');
+  const identifierLabel = identifierIsEmail ? 'Email' : 'Username';
+  const welcomeDisplay = bioData.firstName.trim() || cleanIdentifier;
 
   const handleVerifySubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -249,11 +255,11 @@ export const ServiceProviderShell: React.FC<ServiceProviderShellProps> = ({
           </div>
         )}
 
-        {/* Right-Aligned Welcome [FIRSTNAME] Strip */}
+        {/* Right-Aligned Welcome Strip */}
         <div className="border-t border-gray-200 bg-white">
           <div className="max-w-4xl mx-auto px-4 sm:px-6 py-1.5 flex justify-end">
             <span className="text-[13px] font-bold text-[#595959]">
-              Welcome <span>{user.firstName}</span>
+              Welcome <span>{welcomeDisplay}</span>
             </span>
           </div>
         </div>
@@ -265,24 +271,14 @@ export const ServiceProviderShell: React.FC<ServiceProviderShellProps> = ({
         {spView === 'verify' && (
           <section className="max-w-[540px] fade-in">
             <h1 className="text-[24px] sm:text-[26px] font-normal text-[#2B2B2B] pb-2 mb-5 border-b border-gray-300">
-              Verify Member
+              Claim Verify
             </h1>
 
-            {/* Member Profile Summary */}
+            {/* Signed-In Identifier Only (Name & Phone are updated on Bio Data page after PIN verification) */}
             <div className="space-y-3 text-[14px] text-[#2B2B2B] mb-6 pl-2">
               <div>
-                <div className="font-bold">Name</div>
-                <div className="uppercase">{user.fullName}</div>
-              </div>
-
-              <div>
-                <div className="font-bold">Email</div>
-                <div>{user.email}</div>
-              </div>
-
-              <div>
-                <div className="font-bold">Phone</div>
-                <div className="tabular-nums">{user.phone}</div>
+                <div className="font-bold">{identifierLabel}</div>
+                <div className="break-all">{cleanIdentifier}</div>
               </div>
             </div>
 

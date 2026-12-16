@@ -1,4 +1,6 @@
 import type {
+  DripCampaignRecord,
+  DripCampaignStatus,
   NewsletterCampaignRecord,
   NewsletterSendLogRecord,
   NewsletterSubscriberRecord,
@@ -58,6 +60,8 @@ export interface PagesEnv {
   EXTERNAL_DB_API_KEY?: string;
   APP_URL?: string;
   CLOUDFLARE_PAGES_ORIGIN?: string;
+  ADMIN_ACCESS_CODE?: string;
+  ADMIN_SESSION_SECRET?: string;
 }
 
 let isolateEphemeralUnsubSecret = '';
@@ -170,6 +174,53 @@ export async function ensureComplianceTablesD1(db: D1Database): Promise<void> {
         status TEXT NOT NULL DEFAULT 'sent',
         sent_at TEXT NOT NULL
       )
+    `),
+    db.prepare(`
+      CREATE TABLE IF NOT EXISTS drip_campaigns (
+        id TEXT PRIMARY KEY,
+        campaign_id TEXT NOT NULL DEFAULT '',
+        from_name TEXT NOT NULL,
+        from_email TEXT NOT NULL,
+        reply_to TEXT NOT NULL DEFAULT '',
+        subject TEXT NOT NULL,
+        preview_text TEXT NOT NULL DEFAULT '',
+        body_text TEXT NOT NULL,
+        cta_label TEXT NOT NULL DEFAULT '',
+        cta_url TEXT NOT NULL DEFAULT '',
+        physical_address TEXT NOT NULL DEFAULT '',
+        campaign_type TEXT NOT NULL DEFAULT 'newsletter',
+        audience_tag TEXT NOT NULL DEFAULT '',
+        wave_size INTEGER NOT NULL DEFAULT 50,
+        interval_minutes INTEGER NOT NULL DEFAULT 60,
+        total_recipients INTEGER NOT NULL DEFAULT 0,
+        queued_count INTEGER NOT NULL DEFAULT 0,
+        sent_count INTEGER NOT NULL DEFAULT 0,
+        failed_count INTEGER NOT NULL DEFAULT 0,
+        skipped_count INTEGER NOT NULL DEFAULT 0,
+        waves_completed INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'scheduled',
+        next_run_at TEXT NOT NULL DEFAULT '',
+        last_run_at TEXT NOT NULL DEFAULT '',
+        last_error TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )
+    `),
+    db.prepare(`
+      CREATE TABLE IF NOT EXISTS drip_queue_items (
+        id TEXT PRIMARY KEY,
+        drip_id TEXT NOT NULL,
+        subscriber_id TEXT NOT NULL,
+        email TEXT NOT NULL,
+        name TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'queued',
+        error_message TEXT NOT NULL DEFAULT '',
+        sent_at TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL
+      )
+    `),
+    db.prepare(`
+      CREATE INDEX IF NOT EXISTS idx_drip_queue_drip_status ON drip_queue_items (drip_id, status)
     `),
   ]);
 
@@ -546,6 +597,17 @@ export async function dispatchResendBatchD1(options: {
   }> = [];
 
   try {
+    const parseResendError = async (resp: Response): Promise<string> => {
+      const errBody = await resp.text().catch(() => '');
+      try {
+        const parsed = JSON.parse(errBody) as { message?: string };
+        if (parsed?.message) return parsed.message;
+      } catch {
+        // Use raw body slice
+      }
+      return errBody.slice(0, 220);
+    };
+
     if (payloads.length === 1) {
       const resp = await fetch('https://api.resend.com/emails', {
         method: 'POST',
@@ -554,6 +616,7 @@ export async function dispatchResendBatchD1(options: {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify(payloads[0]),
+        signal: AbortSignal.timeout(15000),
       });
       if (resp.ok) {
         const json = (await resp.json().catch(() => ({}))) as { id?: string };
@@ -567,8 +630,8 @@ export async function dispatchResendBatchD1(options: {
         });
       } else {
         failedCount = 1;
-        const errBody = await resp.text();
-        errors.push(`Resend HTTP ${resp.status}: ${errBody.slice(0, 180)}`);
+        const msg = await parseResendError(resp);
+        errors.push(`Resend HTTP ${resp.status}: ${msg}`);
         logs.push({
           campaignId: options.campaignId,
           subscriberId: options.recipients[0].id,
@@ -592,6 +655,7 @@ export async function dispatchResendBatchD1(options: {
               'Content-Type': 'application/json',
             },
             body: JSON.stringify(chunk),
+            signal: AbortSignal.timeout(15000),
           });
         let resp = await sendBatch();
         if (resp.status === 429) {
@@ -613,8 +677,8 @@ export async function dispatchResendBatchD1(options: {
           });
         } else {
           failedCount += chunk.length;
-          const errBody = await resp.text();
-          errors.push(`Resend batch HTTP ${resp.status}: ${errBody.slice(0, 180)}`);
+          const msg = await parseResendError(resp);
+          errors.push(`Resend batch HTTP ${resp.status}: ${msg}`);
           chunkRecipients.forEach((rec) => {
             logs.push({
               campaignId: options.campaignId,
@@ -980,6 +1044,464 @@ export async function handleResendWebhookRequestD1(
   }
 
   return jsonResponseD1({ ok: true, eventType, action, updatedCount }, 200);
+}
+
+export function mapDripCampaignRowD1(row: Record<string, unknown>): DripCampaignRecord {
+  const rawStatus = String(row.status ?? 'scheduled');
+  const status: DripCampaignStatus =
+    rawStatus === 'sending' ||
+    rawStatus === 'paused' ||
+    rawStatus === 'completed' ||
+    rawStatus === 'cancelled'
+      ? rawStatus
+      : 'scheduled';
+  return {
+    id: String(row.id),
+    campaignId: String(row.campaign_id ?? ''),
+    fromName: String(row.from_name ?? ''),
+    fromEmail: String(row.from_email ?? ''),
+    replyTo: String(row.reply_to ?? ''),
+    subject: String(row.subject ?? ''),
+    previewText: String(row.preview_text ?? ''),
+    bodyText: String(row.body_text ?? ''),
+    ctaLabel: String(row.cta_label ?? ''),
+    ctaUrl: String(row.cta_url ?? ''),
+    physicalAddress: String(row.physical_address ?? ''),
+    campaignType: row.campaign_type === 'promotion' ? 'promotion' : 'newsletter',
+    audienceTag: String(row.audience_tag ?? ''),
+    waveSize: Number(row.wave_size ?? 50),
+    intervalMinutes: Number(row.interval_minutes ?? 60),
+    totalRecipients: Number(row.total_recipients ?? 0),
+    queuedCount: Number(row.queued_count ?? 0),
+    sentCount: Number(row.sent_count ?? 0),
+    failedCount: Number(row.failed_count ?? 0),
+    skippedCount: Number(row.skipped_count ?? 0),
+    wavesCompleted: Number(row.waves_completed ?? 0),
+    status,
+    nextRunAt: String(row.next_run_at ?? ''),
+    lastRunAt: String(row.last_run_at ?? ''),
+    lastError: String(row.last_error ?? ''),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+export async function listDripCampaignsD1(db: D1Database): Promise<DripCampaignRecord[]> {
+  const res = await db
+    .prepare('SELECT * FROM drip_campaigns ORDER BY created_at DESC LIMIT 60')
+    .all();
+  return res.results.map(mapDripCampaignRowD1);
+}
+
+export async function createDripCampaignD1(
+  db: D1Database,
+  input: {
+    fromName: string;
+    fromEmail: string;
+    replyTo: string;
+    subject: string;
+    previewText: string;
+    bodyText: string;
+    ctaLabel: string;
+    ctaUrl: string;
+    physicalAddress: string;
+    campaignType: 'newsletter' | 'promotion';
+    audienceTag: string;
+    waveSize: number;
+    intervalMinutes: number;
+    nextRunAt: string;
+  },
+  recipients: Array<{ id: string; email: string; name: string }>
+): Promise<DripCampaignRecord> {
+  const now = new Date().toISOString();
+  const dripId = generateIdD1('drip');
+  const campaignId = generateIdD1('cmp');
+
+  await db.batch([
+    db
+      .prepare(
+        `INSERT INTO newsletter_campaigns (id, from_name, from_email, reply_to, subject, preview_text, body_text, physical_address, audience_tag, recipient_count, sent_count, failed_count, provider, status, error_summary, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 'resend', 'sending', '', ?)`
+      )
+      .bind(
+        campaignId,
+        input.fromName,
+        input.fromEmail,
+        input.replyTo,
+        input.subject,
+        input.previewText,
+        input.bodyText,
+        input.physicalAddress,
+        input.audienceTag,
+        recipients.length,
+        now
+      ),
+    db
+      .prepare(
+        `INSERT INTO drip_campaigns (
+           id, campaign_id, from_name, from_email, reply_to, subject, preview_text, body_text,
+           cta_label, cta_url, physical_address, campaign_type, audience_tag,
+           wave_size, interval_minutes, total_recipients, queued_count, sent_count, failed_count, skipped_count,
+           waves_completed, status, next_run_at, last_run_at, last_error, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 'scheduled', ?, '', '', ?, ?)`
+      )
+      .bind(
+        dripId,
+        campaignId,
+        input.fromName,
+        input.fromEmail,
+        input.replyTo,
+        input.subject,
+        input.previewText,
+        input.bodyText,
+        input.ctaLabel,
+        input.ctaUrl,
+        input.physicalAddress,
+        input.campaignType,
+        input.audienceTag,
+        input.waveSize,
+        input.intervalMinutes,
+        recipients.length,
+        recipients.length,
+        input.nextRunAt,
+        now,
+        now
+      ),
+  ]);
+
+  const itemStmt = db.prepare(
+    `INSERT INTO drip_queue_items (id, drip_id, subscriber_id, email, name, status, error_message, sent_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, 'queued', '', '', ?)`
+  );
+  for (let i = 0; i < recipients.length; i += 50) {
+    const chunk = recipients.slice(i, i + 50).map((r) =>
+      itemStmt.bind(
+        generateIdD1('dqi'),
+        dripId,
+        r.id,
+        r.email.trim().toLowerCase(),
+        r.name.trim(),
+        now
+      )
+    );
+    if (chunk.length > 0) {
+      await db.batch(chunk);
+    }
+  }
+
+  const row = await db.prepare('SELECT * FROM drip_campaigns WHERE id = ?').bind(dripId).first();
+  return mapDripCampaignRowD1(row!);
+}
+
+export async function runDripWaveD1(
+  db: D1Database,
+  env: PagesEnv,
+  dripId: string,
+  allowPaused = true
+): Promise<{
+  ok: boolean;
+  drip: DripCampaignRecord | null;
+  sentCount: number;
+  failedCount: number;
+  skippedCount: number;
+  errors: string[];
+}> {
+  const resendApiKey = (env.RESEND_API_KEY || '').trim();
+  const existingRow = await db.prepare('SELECT * FROM drip_campaigns WHERE id = ?').bind(dripId).first();
+  if (!existingRow) {
+    return { ok: false, drip: null, sentCount: 0, failedCount: 0, skippedCount: 0, errors: ['Drip campaign not found.'] };
+  }
+  const drip = mapDripCampaignRowD1(existingRow);
+  if (!resendApiKey) {
+    return {
+      ok: false,
+      drip,
+      sentCount: 0,
+      failedCount: 0,
+      skippedCount: 0,
+      errors: ['RESEND_API_KEY is not configured in Cloudflare Pages variables.'],
+    };
+  }
+  if (drip.status === 'completed' || drip.status === 'cancelled') {
+    return { ok: true, drip, sentCount: 0, failedCount: 0, skippedCount: 0, errors: [] };
+  }
+  if (!allowPaused && drip.status === 'paused') {
+    return { ok: true, drip, sentCount: 0, failedCount: 0, skippedCount: 0, errors: [] };
+  }
+
+  const itemRes = await db
+    .prepare(
+      `SELECT id, subscriber_id, email, name
+       FROM drip_queue_items
+       WHERE drip_id = ? AND status = 'queued'
+       ORDER BY rowid ASC
+       LIMIT ?`
+    )
+    .bind(dripId, Math.min(1000, Math.max(1, drip.waveSize)))
+    .all();
+
+  const items = itemRes.results;
+  const now = new Date().toISOString();
+  if (items.length === 0) {
+    await db
+      .prepare(
+        `UPDATE drip_campaigns SET queued_count = 0, status = 'completed', next_run_at = '', updated_at = ? WHERE id = ?`
+      )
+      .bind(now, dripId)
+      .run();
+    const doneRow = await db.prepare('SELECT * FROM drip_campaigns WHERE id = ?').bind(dripId).first();
+    return {
+      ok: true,
+      drip: doneRow ? mapDripCampaignRowD1(doneRow) : drip,
+      sentCount: 0,
+      failedCount: 0,
+      skippedCount: 0,
+      errors: [],
+    };
+  }
+
+  await db
+    .prepare(`UPDATE drip_campaigns SET status = 'sending', updated_at = ? WHERE id = ?`)
+    .bind(now, dripId)
+    .run();
+
+  const subIds = items.map((i) => String(i.subscriber_id));
+  const activeSubs = await listActiveSendableSubscribersD1(db, drip.audienceTag, subIds);
+  const activeById = new Map(activeSubs.map((s) => [s.id, s]));
+
+  const toSend: Array<{ itemId: string; id: string; email: string; name: string }> = [];
+  const outcomes: Array<{ itemId: string; status: 'sent' | 'failed' | 'skipped'; errorMessage: string }> = [];
+
+  for (const item of items) {
+    const itemId = String(item.id);
+    const subId = String(item.subscriber_id);
+    const active = activeById.get(subId);
+    if (!active) {
+      outcomes.push({
+        itemId,
+        status: 'skipped',
+        errorMessage: 'Unsubscribed, suppressed, or excluded by audience filter',
+      });
+    } else {
+      toSend.push({
+        itemId,
+        id: active.id,
+        email: active.email,
+        name: active.name || String(item.name ?? ''),
+      });
+    }
+  }
+
+  let sentCount = 0;
+  let failedCount = 0;
+  let waveErrors: string[] = [];
+
+  if (toSend.length > 0) {
+    const dispatchRes = await dispatchResendBatchD1({
+      resendApiKey,
+      unsubSecret: getUnsubscribeSecretD1(env),
+      campaignId: drip.campaignId || drip.id,
+      recipients: toSend.map((r) => ({ id: r.id, email: r.email, name: r.name })),
+      fromName: drip.fromName,
+      fromEmail: drip.fromEmail,
+      replyTo: drip.replyTo || REQUIRED_REPLY_TO_EMAIL,
+      subject: drip.subject,
+      previewText: drip.previewText,
+      bodyText: drip.bodyText,
+      physicalAddress: drip.physicalAddress,
+      campaignType: drip.campaignType,
+      ctaLabel: drip.ctaLabel,
+      ctaUrl: drip.ctaUrl,
+      isTest: false,
+      delayMs: 500,
+    });
+
+    if (dispatchRes.logs.length > 0) {
+      await recordSendLogsAndStatsD1(db, dispatchRes.logs);
+    }
+
+    const logStatusBySubId = new Map(dispatchRes.logs.map((l) => [l.subscriberId, l.status]));
+    sentCount = dispatchRes.sentCount;
+    failedCount = dispatchRes.failedCount;
+    waveErrors = dispatchRes.errors;
+    const errMsg = dispatchRes.errors[0] || '';
+
+    for (const rec of toSend) {
+      const logStatus = logStatusBySubId.get(rec.id);
+      outcomes.push({
+        itemId: rec.itemId,
+        status: logStatus === 'sent' ? 'sent' : 'failed',
+        errorMessage: logStatus === 'sent' ? '' : errMsg || 'Send failed',
+      });
+    }
+  }
+
+  const updateNow = new Date().toISOString();
+  const updStmt = db.prepare(
+    `UPDATE drip_queue_items
+     SET status = ?, error_message = ?, sent_at = CASE WHEN ? = 'sent' THEN ? ELSE sent_at END, updated_at = ?
+     WHERE id = ?`
+  );
+  for (let i = 0; i < outcomes.length; i += 50) {
+    const chunk = outcomes.slice(i, i + 50).map((o) =>
+      updStmt.bind(o.status, o.errorMessage.slice(0, 240), o.status, updateNow, updateNow, o.itemId)
+    );
+    if (chunk.length > 0) {
+      await db.batch(chunk);
+    }
+  }
+
+  const countsRes = await db
+    .prepare('SELECT status, COUNT(*) as cnt FROM drip_queue_items WHERE drip_id = ? GROUP BY status')
+    .bind(dripId)
+    .all<{ status: string; cnt: number }>();
+  const counts = new Map(countsRes.results.map((r) => [String(r.status), Number(r.cnt)]));
+  const queuedCount = (counts.get('queued') ?? 0) + (counts.get('processing') ?? 0);
+  const totalSent = counts.get('sent') ?? 0;
+  const totalFailed = counts.get('failed') ?? 0;
+  const totalSkipped = counts.get('skipped') ?? 0;
+
+  const latestDripRow = await db.prepare('SELECT status FROM drip_campaigns WHERE id = ?').bind(dripId).first();
+  const curStatus = String(latestDripRow?.status ?? drip.status);
+  const nextStatus: DripCampaignStatus =
+    curStatus === 'cancelled'
+      ? 'cancelled'
+      : queuedCount === 0
+      ? 'completed'
+      : curStatus === 'paused'
+      ? 'paused'
+      : 'scheduled';
+  const nextRunAt =
+    nextStatus === 'scheduled'
+      ? new Date(Date.now() + drip.intervalMinutes * 60_000).toISOString()
+      : '';
+
+  const parentStatus: NewsletterCampaignRecord['status'] =
+    queuedCount > 0 && nextStatus !== 'cancelled'
+      ? 'sending'
+      : totalFailed === 0 && totalSent > 0
+      ? 'sent'
+      : totalSent > 0
+      ? 'partial'
+      : 'failed';
+
+  const summaryStmts: D1PreparedStatement[] = [
+    db
+      .prepare(
+        `UPDATE drip_campaigns
+         SET queued_count = ?, sent_count = ?, failed_count = ?, skipped_count = ?,
+             waves_completed = waves_completed + 1, status = ?, next_run_at = ?,
+             last_run_at = ?, last_error = ?, updated_at = ?
+         WHERE id = ?`
+      )
+      .bind(
+        queuedCount,
+        totalSent,
+        totalFailed,
+        totalSkipped,
+        nextStatus,
+        nextRunAt,
+        updateNow,
+        waveErrors.join('; ').slice(0, 300),
+        updateNow,
+        dripId
+      ),
+  ];
+
+  if (drip.campaignId) {
+    summaryStmts.push(
+      db
+        .prepare(
+          `UPDATE newsletter_campaigns SET sent_count = ?, failed_count = ?, status = ?, error_summary = ? WHERE id = ?`
+        )
+        .bind(totalSent, totalFailed, parentStatus, waveErrors.join('; ').slice(0, 300), drip.campaignId)
+    );
+  }
+  await db.batch(summaryStmts);
+
+  const finalRow = await db.prepare('SELECT * FROM drip_campaigns WHERE id = ?').bind(dripId).first();
+  return {
+    ok: true,
+    drip: finalRow ? mapDripCampaignRowD1(finalRow) : null,
+    sentCount,
+    failedCount,
+    skippedCount: outcomes.filter((o) => o.status === 'skipped').length,
+    errors: waveErrors,
+  };
+}
+
+export async function updateDripCampaignControlD1(
+  db: D1Database,
+  dripId: string,
+  action: 'pause' | 'resume' | 'cancel'
+): Promise<DripCampaignRecord | null> {
+  const existing = await db.prepare('SELECT * FROM drip_campaigns WHERE id = ?').bind(dripId).first();
+  if (!existing) return null;
+  const now = new Date().toISOString();
+
+  if (action === 'pause') {
+    await db
+      .prepare(
+        `UPDATE drip_campaigns
+         SET status = CASE WHEN status IN ('completed', 'cancelled') THEN status ELSE 'paused' END,
+             updated_at = ?
+         WHERE id = ?`
+      )
+      .bind(now, dripId)
+      .run();
+  } else if (action === 'resume') {
+    const queued = Number(existing.queued_count ?? 0);
+    await db
+      .prepare(
+        `UPDATE drip_campaigns
+         SET status = ?, next_run_at = ?, updated_at = ?
+         WHERE id = ? AND status IN ('paused', 'scheduled')`
+      )
+      .bind(queued > 0 ? 'scheduled' : 'completed', queued > 0 ? now : '', now, dripId)
+      .run();
+  } else if (action === 'cancel') {
+    await db
+      .prepare(
+        `UPDATE drip_queue_items
+         SET status = 'skipped', error_message = 'Cancelled by administrator', updated_at = ?
+         WHERE drip_id = ? AND status IN ('queued', 'processing')`
+      )
+      .bind(now, dripId)
+      .run();
+
+    const countsRes = await db
+      .prepare('SELECT status, COUNT(*) as cnt FROM drip_queue_items WHERE drip_id = ? GROUP BY status')
+      .bind(dripId)
+      .all<{ status: string; cnt: number }>();
+    const counts = new Map(countsRes.results.map((r) => [String(r.status), Number(r.cnt)]));
+    const sentCount = counts.get('sent') ?? 0;
+    const failedCount = counts.get('failed') ?? 0;
+    const skippedCount = counts.get('skipped') ?? 0;
+
+    const stmts: D1PreparedStatement[] = [
+      db
+        .prepare(
+          `UPDATE drip_campaigns
+           SET queued_count = 0, sent_count = ?, failed_count = ?, skipped_count = ?, status = 'cancelled', next_run_at = '', updated_at = ?
+           WHERE id = ?`
+        )
+        .bind(sentCount, failedCount, skippedCount, now, dripId),
+    ];
+    const parentId = String(existing.campaign_id ?? '');
+    if (parentId) {
+      const parentStatus: NewsletterCampaignRecord['status'] =
+        sentCount > 0 ? (failedCount > 0 ? 'partial' : 'sent') : 'failed';
+      stmts.push(
+        db
+          .prepare(`UPDATE newsletter_campaigns SET sent_count = ?, failed_count = ?, status = ? WHERE id = ?`)
+          .bind(sentCount, failedCount, parentStatus, parentId)
+      );
+    }
+    await db.batch(stmts);
+  }
+
+  const row = await db.prepare('SELECT * FROM drip_campaigns WHERE id = ?').bind(dripId).first();
+  return row ? mapDripCampaignRowD1(row) : null;
 }
 
 export { REQUIRED_FROM_EMAIL, REQUIRED_FROM_NAME, REQUIRED_REPLY_TO_EMAIL };

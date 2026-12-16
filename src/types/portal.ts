@@ -171,6 +171,44 @@ export interface NewsletterSendLogRecord {
   sentAt: string;
 }
 
+export type DripCampaignStatus =
+  | 'scheduled'
+  | 'sending'
+  | 'paused'
+  | 'completed'
+  | 'cancelled';
+
+export interface DripCampaignRecord {
+  id: string;
+  campaignId: string;
+  campaignType: 'newsletter' | 'promotion';
+  fromName: string;
+  fromEmail: string;
+  replyTo: string;
+  subject: string;
+  previewText: string;
+  bodyText: string;
+  ctaLabel: string;
+  ctaUrl: string;
+  physicalAddress: string;
+  audienceTag: string;
+  waveSize: number;
+  intervalMinutes: number;
+  batchDelayMs?: number;
+  totalRecipients: number;
+  queuedCount: number;
+  sentCount: number;
+  failedCount: number;
+  skippedCount: number;
+  wavesCompleted: number;
+  status: DripCampaignStatus;
+  nextRunAt: string;
+  lastRunAt: string;
+  lastError: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface RejectedImportRow {
   rowNumber: number;
   email: string;

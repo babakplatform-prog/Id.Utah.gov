@@ -32,6 +32,7 @@ import { normalizeTagList } from '../../src/utils/subscriberImport';
 import {
   type D1Database,
   type PagesEnv,
+  createDripCampaignD1,
   dispatchResendBatchD1,
   ensureComplianceTablesD1,
   generateIdD1,
@@ -41,13 +42,27 @@ import {
   importSubscribersBatchD1,
   listActiveSendableSubscribersD1,
   listCampaignsD1,
+  listDripCampaignsD1,
   listSendLogsD1,
   listSubscribersD1,
   mapCampaignRowD1,
+  mapDripCampaignRowD1,
   mapSubscriberRowD1,
   recordSendLogsAndStatsD1,
+  runDripWaveD1,
+  updateDripCampaignControlD1,
   updateSubscriberStatusD1,
 } from '../_compliance';
+import {
+  extractBearerToken,
+  hashAdminAccessCode,
+  MIN_ADMIN_CODE_LENGTH,
+  signAdminSessionToken,
+  validateAdminCodeFormat,
+  verifyAdminAccessCodeHash,
+  verifyAdminSessionToken,
+  verifyEnvAdminAccessCode,
+} from '../../src/utils/adminAuth';
 
 interface PagesEventContext {
   request: Request;
@@ -238,6 +253,9 @@ async function ensureSchema(db: D1Database, env: PagesEnv): Promise<void> {
     portalContactPlaceholder: DEFAULT_PORTAL_CONFIG.contactPlaceholder,
     portalShowDemoCodeHint: String(DEFAULT_PORTAL_CONFIG.showDemoCodeHint),
     portalShowAdminLinkInMenu: String(DEFAULT_PORTAL_CONFIG.showAdminLinkInMenu),
+    adminAccessCodeHash: '',
+    adminTokenVersion: '1',
+    adminSigningKey: generateHexToken(32),
   };
 
   const insertStmts = Object.entries(defaults).map(([k, v]) =>
@@ -453,6 +471,7 @@ async function getAdminDashboardDataD1(db: D1Database, env: PagesEnv) {
     subscribers,
     campaigns,
     sendLogs,
+    dripCampaigns,
     settings,
     portalConfig,
   ] = await Promise.all([
@@ -463,6 +482,7 @@ async function getAdminDashboardDataD1(db: D1Database, env: PagesEnv) {
     listSubscribersD1(db),
     listCampaignsD1(db),
     listSendLogsD1(db, 150),
+    listDripCampaignsD1(db),
     getAdminSettingsD1(db),
     getPortalConfigD1(db),
   ]);
@@ -489,6 +509,7 @@ async function getAdminDashboardDataD1(db: D1Database, env: PagesEnv) {
     newsletterSubscribers: subscribers,
     newsletterCampaigns: campaigns,
     newsletterSendLogs: sendLogs,
+    dripCampaigns,
     resendConfigured: Boolean(env.RESEND_API_KEY && env.RESEND_API_KEY.trim()),
     defaultFromEmail: REQUIRED_FROM_EMAIL,
     settings,
@@ -577,8 +598,9 @@ async function sendAdminAlertEmailD1(
 ): Promise<{ dispatched: boolean; note: string }> {
   const settings = await getAdminSettingsD1(db);
   const resendApiKey = (env.RESEND_API_KEY || '').trim();
-  const defaultFrom = (env.RESEND_DEFAULT_FROM || '').trim();
+  const configuredFrom = (env.RESEND_DEFAULT_FROM || '').trim();
   const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+  const defaultFrom = emailRegex.test(configuredFrom) ? configuredFrom : REQUIRED_FROM_EMAIL;
 
   if (!settings.emailAlertsEnabled) {
     return { dispatched: false, note: 'Email alerts are disabled in settings (logged locally only).' };
@@ -586,10 +608,16 @@ async function sendAdminAlertEmailD1(
   if (!emailRegex.test(settings.alertEmail)) {
     return { dispatched: false, note: 'Enter a valid Custom Domain Alert Email to receive alert emails.' };
   }
-  if (!resendApiKey || !emailRegex.test(defaultFrom)) {
+  if (settings.alertEmail.trim().toLowerCase() === 'alerts@loveportal.org') {
     return {
       dispatched: false,
-      note: 'Logged in D1. Set RESEND_API_KEY and RESEND_DEFAULT_FROM in Cloudflare Pages variables to deliver alert emails to your mailbox.',
+      note: 'Replace the placeholder alerts@loveportal.org with your real destination email address and click Save Configuration first.',
+    };
+  }
+  if (!resendApiKey) {
+    return {
+      dispatched: false,
+      note: 'Logged in D1. Set RESEND_API_KEY in Cloudflare Pages variables to deliver alert emails to your mailbox.',
     };
   }
 
@@ -627,19 +655,26 @@ async function sendAdminAlertEmailD1(
         html,
         text: lines.join('\n'),
       }),
-      signal: AbortSignal.timeout(8000),
+      signal: AbortSignal.timeout(10000),
     });
 
     if (!resp.ok) {
       const errText = await resp.text();
+      let detailMsg = errText.slice(0, 160);
+      try {
+        const parsedErr = JSON.parse(errText) as { message?: string };
+        if (parsedErr?.message) detailMsg = parsedErr.message;
+      } catch {
+        // Keep raw slice
+      }
       return {
         dispatched: false,
-        note: `Logged in D1; Resend returned HTTP ${resp.status}: ${errText.slice(0, 120)}`,
+        note: `Logged in D1; Resend returned HTTP ${resp.status}: ${detailMsg}`,
       };
     }
     return {
       dispatched: true,
-      note: `Email alert sent via Resend to ${settings.alertEmail}.`,
+      note: `Email alert sent via Resend to ${settings.alertEmail} (from ${defaultFrom}).`,
     };
   } catch (err) {
     return {
@@ -656,6 +691,61 @@ async function readJsonBody(request: Request): Promise<Record<string, unknown>> 
   } catch {
     return {};
   }
+}
+
+async function getAdminAuthStateD1(
+  db: D1Database,
+  env: PagesEnv
+): Promise<{
+  source: 'env' | 'claimed' | 'unset';
+  envCode: string;
+  codeHash: string;
+  tokenVersion: number;
+  signingSecret: string;
+}> {
+  const rows = await db
+    .prepare(
+      "SELECT key, value FROM admin_settings WHERE key IN ('adminAccessCodeHash', 'adminTokenVersion', 'adminSigningKey')"
+    )
+    .all<{ key: string; value: string }>();
+  const map = new Map(rows.results.map((r) => [r.key, r.value]));
+  const envCode = (env.ADMIN_ACCESS_CODE || '').trim();
+  const codeHash = (map.get('adminAccessCodeHash') || '').trim();
+  const verNum = Number(map.get('adminTokenVersion') || '1');
+  const tokenVersion = Number.isFinite(verNum) && verNum >= 1 ? verNum : 1;
+
+  let signingSecret = (env.ADMIN_SESSION_SECRET || env.UNSUBSCRIBE_SECRET || '').trim();
+  if (!signingSecret) {
+    signingSecret = (map.get('adminSigningKey') || '').trim();
+    if (!signingSecret) {
+      signingSecret = generateHexToken(32);
+      await db
+        .prepare("INSERT OR IGNORE INTO admin_settings (key, value) VALUES ('adminSigningKey', ?)")
+        .bind(signingSecret)
+        .run();
+    }
+  }
+
+  return {
+    source: envCode ? 'env' : codeHash ? 'claimed' : 'unset',
+    envCode,
+    codeHash,
+    tokenVersion,
+    signingSecret,
+  };
+}
+
+async function isRequestAdminAuthorizedD1(
+  request: Request,
+  db: D1Database,
+  env: PagesEnv
+): Promise<boolean> {
+  const state = await getAdminAuthStateD1(db, env);
+  if (state.source === 'unset') return false;
+  const token = extractBearerToken(request.headers.get('Authorization'));
+  if (!token) return false;
+  const verified = await verifyAdminSessionToken(token, state.signingSecret, state.tokenVersion);
+  return verified.valid;
 }
 
 export async function onRequest(context: PagesEventContext): Promise<Response> {
@@ -676,16 +766,6 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
     });
   }
 
-  if (method === 'GET' && subPath === 'admin/stream') {
-    return new Response(`event: connected\ndata: ${JSON.stringify({ ok: true, mode: 'cloudflare' })}\n\n`, {
-      status: 200,
-      headers: {
-        'Content-Type': 'text/event-stream; charset=utf-8',
-        'Cache-Control': 'no-cache',
-      },
-    });
-  }
-
   if (!env.DB) {
     if (method === 'GET' && subPath === 'portal/config') {
       return jsonResponse({ portalConfig: DEFAULT_PORTAL_CONFIG, databaseBound: false });
@@ -702,6 +782,144 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
   const db = env.DB;
   await ensureSchema(db, env);
 
+  // Admin Secret-Code Auth endpoints
+  if (method === 'GET' && subPath === 'admin/auth/status') {
+    const state = await getAdminAuthStateD1(db, env);
+    const authenticated = await isRequestAdminAuthorizedD1(request, db, env);
+    return jsonResponse({
+      configured: state.source !== 'unset',
+      source: state.source,
+      authenticated,
+      minCodeLength: MIN_ADMIN_CODE_LENGTH,
+    });
+  }
+
+  if (method === 'POST' && subPath === 'admin/auth/setup') {
+    const state = await getAdminAuthStateD1(db, env);
+    if (state.source !== 'unset') {
+      return jsonResponse({ error: 'An admin secret code is already configured. Enter it to sign in.' }, 409);
+    }
+    const body = await readJsonBody(request);
+    const rawCode = String(body.code ?? '');
+    const format = validateAdminCodeFormat(rawCode);
+    if (!format.ok) {
+      return jsonResponse({ error: format.error }, 400);
+    }
+    const hash = await hashAdminAccessCode(rawCode);
+    const updateRes = await db
+      .prepare("UPDATE admin_settings SET value = ? WHERE key = 'adminAccessCodeHash' AND value = ''")
+      .bind(hash)
+      .run();
+    if (!updateRes.meta.changes) {
+      return jsonResponse({ error: 'An admin secret code has already been set. Enter it to sign in.' }, 409);
+    }
+    const { token, expiresAt } = await signAdminSessionToken(state.signingSecret, state.tokenVersion);
+    return jsonResponse(
+      {
+        token,
+        expiresAt,
+        source: 'claimed',
+        message: 'Admin secret code saved. Keep this code private when sharing the sender link.',
+      },
+      201
+    );
+  }
+
+  if (method === 'POST' && subPath === 'admin/auth/login') {
+    const state = await getAdminAuthStateD1(db, env);
+    if (state.source === 'unset') {
+      return jsonResponse({ error: 'No admin secret code has been set yet. Create one first.' }, 400);
+    }
+    const body = await readJsonBody(request);
+    const rawCode = String(body.code ?? '');
+    if (!rawCode.trim()) {
+      return jsonResponse({ error: 'Enter your admin secret code.' }, 400);
+    }
+    const matches =
+      state.source === 'env'
+        ? await verifyEnvAdminAccessCode(rawCode, state.envCode)
+        : await verifyAdminAccessCodeHash(rawCode, state.codeHash);
+    if (!matches) {
+      return jsonResponse({ error: 'Incorrect admin secret code.' }, 401);
+    }
+    const { token, expiresAt } = await signAdminSessionToken(state.signingSecret, state.tokenVersion);
+    return jsonResponse({
+      token,
+      expiresAt,
+      source: state.source,
+    });
+  }
+
+  // Require verified admin Bearer token on all remaining admin/* routes
+  if (subPath === 'admin' || subPath.startsWith('admin/')) {
+    const authorized = await isRequestAdminAuthorizedD1(request, db, env);
+    if (!authorized) {
+      return jsonResponse({ error: 'Admin secret code required. Unlock /admin to continue.' }, 401);
+    }
+  }
+
+  if (method === 'POST' && subPath === 'admin/auth/change-code') {
+    const state = await getAdminAuthStateD1(db, env);
+    if (state.source === 'env') {
+      return jsonResponse(
+        {
+          error:
+            'Your secret code is controlled by the ADMIN_ACCESS_CODE environment variable. Update it in Cloudflare Pages Settings -> Environment variables.',
+        },
+        400
+      );
+    }
+    const body = await readJsonBody(request);
+    const currentCode = String(body.currentCode ?? '');
+    const newCode = String(body.newCode ?? '');
+    const format = validateAdminCodeFormat(newCode);
+    if (!format.ok) {
+      return jsonResponse({ error: format.error }, 400);
+    }
+    const currentValid = await verifyAdminAccessCodeHash(currentCode, state.codeHash);
+    if (!currentValid) {
+      return jsonResponse({ error: 'Current secret code does not match.' }, 401);
+    }
+    const newHash = await hashAdminAccessCode(newCode);
+    const nextVersion = state.tokenVersion + 1;
+    const upsert = db.prepare(
+      'INSERT INTO admin_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
+    );
+    await db.batch([
+      upsert.bind('adminAccessCodeHash', newHash),
+      upsert.bind('adminTokenVersion', String(nextVersion)),
+    ]);
+    const { token, expiresAt } = await signAdminSessionToken(state.signingSecret, nextVersion);
+    return jsonResponse({
+      token,
+      expiresAt,
+      source: 'claimed',
+      message: 'Admin secret code updated. Active sessions have been refreshed.',
+    });
+  }
+
+  if (method === 'POST' && subPath === 'admin/auth/logout') {
+    const state = await getAdminAuthStateD1(db, env);
+    const nextVersion = state.tokenVersion + 1;
+    await db
+      .prepare(
+        "INSERT INTO admin_settings (key, value) VALUES ('adminTokenVersion', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+      )
+      .bind(String(nextVersion))
+      .run();
+    return jsonResponse({ ok: true });
+  }
+
+  if (method === 'GET' && subPath === 'admin/stream') {
+    return new Response(`event: connected\ndata: ${JSON.stringify({ ok: true, mode: 'cloudflare' })}\n\n`, {
+      status: 200,
+      headers: {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache',
+      },
+    });
+  }
+
   // GET /api/portal/config
   if (method === 'GET' && subPath === 'portal/config') {
     return jsonResponse({ portalConfig: await getPortalConfigD1(db) });
@@ -710,6 +928,11 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
   // POST /api/visitors/alert
   if (method === 'POST' && subPath === 'visitors/alert') {
     const body = await readJsonBody(request);
+    const isTestAlert = String(body.method ?? '') === 'test';
+    if (isTestAlert && !(await isRequestAdminAuthorizedD1(request, db, env))) {
+      return jsonResponse({ error: 'Admin secret code required to send test alerts.' }, 401);
+    }
+
     const allowedEvents = new Set([
       'page_visit',
       'signin_attempt',
@@ -730,7 +953,7 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
       userAgent: (request.headers.get('user-agent') || '').slice(0, 220),
     });
     context.waitUntil(dispatchExternalWebhookD1(db, { type: 'visitor_alert', alert }));
-    if (String(body.method ?? '') === 'test') {
+    if (isTestAlert) {
       const emailResult = await sendAdminAlertEmailD1(db, env, alert);
       return jsonResponse(
         {
@@ -1285,6 +1508,7 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
       subscribers: await listSubscribersD1(db),
       campaigns: await listCampaignsD1(db),
       sendLogs: await listSendLogsD1(db, 150),
+      dripCampaigns: await listDripCampaignsD1(db),
       resendConfigured: Boolean(env.RESEND_API_KEY && env.RESEND_API_KEY.trim()),
       webhookConfigured: Boolean(env.RESEND_WEBHOOK_SECRET && env.RESEND_WEBHOOK_SECRET.trim()),
       unsubscribeSecretConfigured: Boolean(env.UNSUBSCRIBE_SECRET && env.UNSUBSCRIBE_SECRET.trim()),
@@ -1442,7 +1666,16 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
           if (Array.isArray(flatJson.data)) collectContacts(flatJson.data);
         } else if (!audResp.ok) {
           const errText = await flatResp.text();
-          return jsonResponse({ error: `Resend API error (${flatResp.status}): ${errText.slice(0, 160)}` }, 502);
+          if (flatResp.status === 401 && errText.includes('restricted_api_key')) {
+            return jsonResponse(
+              {
+                error:
+                  'Your RESEND_API_KEY is restricted to "Sending access" only. Sending emails works, while syncing Resend Contacts requires a "Full access" Resend API key (or import subscribers via File Upload, Paste List, or Single Entry).',
+              },
+              400
+            );
+          }
+          return jsonResponse({ error: `Resend API error (${flatResp.status}): ${errText.slice(0, 180)}` }, 502);
         }
       }
 
@@ -1689,7 +1922,13 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
             headers: { Authorization: `Bearer ${resendApiKey}` },
             signal: AbortSignal.timeout(5000),
           });
-          if (!resp.ok) return { configured: true, found: false, error: `HTTP ${resp.status}` };
+          if (!resp.ok) {
+            const errBody = await resp.text().catch(() => '');
+            if (resp.status === 401 && errBody.includes('restricted_api_key')) {
+              return { configured: true, found: false, error: 'restricted_api_key' };
+            }
+            return { configured: true, found: false, error: `HTTP ${resp.status}` };
+          }
           const json = (await resp.json()) as {
             data?: Array<{ name?: string; status?: string; region?: string }>;
           };
@@ -2072,6 +2311,126 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
           ? `Sent inbox placement test to ${parsedSeeds.valid.join(', ')} via Resend.`
           : `Campaign sent via Resend: ${result.sentCount} delivered, ${result.failedCount} failed.`,
     });
+  }
+
+  // GET /api/admin/newsletter/drip
+  if (method === 'GET' && subPath === 'admin/newsletter/drip') {
+    return jsonResponse({ dripCampaigns: await listDripCampaignsD1(db) });
+  }
+
+  // POST /api/admin/newsletter/drip
+  if (method === 'POST' && subPath === 'admin/newsletter/drip') {
+    const resendApiKey = (env.RESEND_API_KEY || '').trim();
+    if (!resendApiKey) {
+      return jsonResponse({ error: 'RESEND_API_KEY is not configured in Cloudflare Pages variables.' }, 400);
+    }
+
+    const body = await readJsonBody(request);
+    const parsed = parseCampaignBodyD1(body);
+    const domainCheck = validateSendingSubdomainEmail(parsed.fromEmail);
+    if (!domainCheck.ok || !domainCheck.email) {
+      return jsonResponse({ error: domainCheck.error }, 400);
+    }
+    if (parsed.replyTo && !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(parsed.replyTo)) {
+      return jsonResponse({ error: 'Please provide a valid Reply-To email address.' }, 400);
+    }
+    if (!parsed.subject || !parsed.bodyText) {
+      return jsonResponse({ error: 'Subject line and message body are required.' }, 400);
+    }
+
+    const waveSize = Math.min(1000, Math.max(1, Math.floor(Number(body.waveSize ?? 50) || 50)));
+    const intervalMinutes = Math.min(10080, Math.max(1, Math.floor(Number(body.intervalMinutes ?? 60) || 60)));
+    const startDelayMinutes = Math.min(10080, Math.max(0, Math.floor(Number(body.startDelayMinutes ?? 0) || 0)));
+
+    const recipients = await listActiveSendableSubscribersD1(db, parsed.audienceTag);
+    if (recipients.length === 0) {
+      return jsonResponse({ error: 'No active subscribed contacts matched your audience filter.' }, 400);
+    }
+
+    const nextRunAt = new Date(Date.now() + startDelayMinutes * 60_000).toISOString();
+    const created = await createDripCampaignD1(
+      db,
+      {
+        fromName: parsed.fromName,
+        fromEmail: domainCheck.email,
+        replyTo: parsed.replyTo || REQUIRED_REPLY_TO_EMAIL,
+        subject: parsed.subject,
+        previewText: parsed.previewText,
+        bodyText: parsed.bodyText,
+        ctaLabel: parsed.ctaLabel,
+        ctaUrl: parsed.ctaUrl,
+        physicalAddress: parsed.physicalAddress,
+        campaignType: parsed.campaignType,
+        audienceTag: parsed.audienceTag,
+        waveSize,
+        intervalMinutes,
+        nextRunAt,
+      },
+      recipients.map((s) => ({ id: s.id, email: s.email, name: s.name }))
+    );
+
+    let finalDrip = created;
+    if (startDelayMinutes === 0) {
+      const waveRes = await runDripWaveD1(db, env, created.id, true);
+      if (waveRes.drip) finalDrip = waveRes.drip;
+    }
+
+    return jsonResponse(
+      {
+        drip: finalDrip,
+        dripCampaigns: await listDripCampaignsD1(db),
+        message:
+          startDelayMinutes === 0
+            ? `Scheduled drip queue for ${recipients.length} recipients (${waveSize}/wave). Wave 1 dispatched.`
+            : `Scheduled drip queue for ${recipients.length} recipients (${waveSize}/wave every ${intervalMinutes}m).`,
+      },
+      201
+    );
+  }
+
+  // POST /api/admin/newsletter/drip/:id/(run-now|pause|resume|cancel)
+  if (method === 'POST' && subPath.startsWith('admin/newsletter/drip/')) {
+    const rest = subPath.slice('admin/newsletter/drip/'.length);
+    const parts = rest.split('/');
+    const dripId = decodeURIComponent(parts[0] || '');
+    const action = parts[1] || '';
+
+    if (!dripId || !action) {
+      return jsonResponse({ error: 'Invalid drip route.' }, 400);
+    }
+
+    if (action === 'run-now') {
+      const waveRes = await runDripWaveD1(db, env, dripId, true);
+      if (!waveRes.ok && waveRes.errors.length > 0) {
+        return jsonResponse({ error: waveRes.errors[0], drip: waveRes.drip }, 400);
+      }
+      return jsonResponse({
+        drip: waveRes.drip,
+        dripCampaigns: await listDripCampaignsD1(db),
+        sentCount: waveRes.sentCount,
+        failedCount: waveRes.failedCount,
+        skippedCount: waveRes.skippedCount,
+        errors: waveRes.errors,
+        message: `Wave executed: ${waveRes.sentCount} sent, ${waveRes.failedCount} failed.`,
+      });
+    }
+
+    if (action === 'pause' || action === 'resume' || action === 'cancel') {
+      const updated = await updateDripCampaignControlD1(db, dripId, action);
+      if (!updated) {
+        return jsonResponse({ error: 'Drip campaign not found.' }, 404);
+      }
+      return jsonResponse({
+        drip: updated,
+        dripCampaigns: await listDripCampaignsD1(db),
+        message:
+          action === 'pause'
+            ? 'Drip queue paused.'
+            : action === 'resume'
+            ? 'Drip queue resumed.'
+            : 'Drip queue cancelled.',
+      });
+    }
   }
 
   // POST / GET /api/newsletter/unsubscribe

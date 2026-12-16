@@ -16,12 +16,12 @@ import {
   validateUsernameOrEmail,
 } from '../utils/portalLogic';
 import {
+  createBlankBioData,
   createInitialMemberProfile,
   maskChannelEmail,
   maskChannelPhone,
   registerMemberProfile,
   resolveMemberProfile,
-  userToBioData,
 } from '../utils/demoDirectory';
 import { apiUrl, readApiJson } from '../utils/apiClient';
 import { InfoModal, type ModalInfoKey } from './InfoModal';
@@ -76,10 +76,8 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
   const [regEmail, setRegEmail] = useState('');
   const [forgotEmail, setForgotEmail] = useState('');
 
-  // Bio Data state
-  const [bioData, setBioData] = useState<BioDataPayload>(() =>
-    userToBioData(createInitialMemberProfile())
-  );
+  // Bio Data state (starts blank so claimant enters full details after PIN verification)
+  const [bioData, setBioData] = useState<BioDataPayload>(() => createBlankBioData());
   const [isSubmittingBio, setIsSubmittingBio] = useState(false);
   const [bioError, setBioError] = useState('');
 
@@ -186,7 +184,8 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
 
   const transitionToServiceProvider = (userOverride?: MemberProfile) => {
     const resolved = userOverride || currentUser;
-    setBioData(userToBioData(resolved));
+    const signedIdentifier = usernameInput.trim() || resolved.username || resolved.email;
+    setBioData(createBlankBioData(signedIdentifier));
     setBioError('');
     setShell('sp');
     setSpView('verify');
@@ -415,8 +414,11 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
       setIsVerifyingPin(false);
     }
 
-    setBioData(userToBioData(currentUser));
-    setSpView('complete');
+    const signedIdentifier = usernameInput.trim() || currentUser.username || currentUser.email;
+    setBioData(createBlankBioData(signedIdentifier));
+    setBioError('');
+    setSpView('bio-data');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
   const handleReportNotMe = () => {
@@ -466,6 +468,16 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
           }),
         });
       }
+      setCurrentUser((prev) => ({
+        ...prev,
+        firstName: bioData.firstName.trim().toUpperCase(),
+        lastName: bioData.lastName.trim().toUpperCase(),
+        fullName: `${bioData.firstName.trim()} ${bioData.lastName.trim()}`.trim().toUpperCase(),
+        email: bioData.email.trim() || prev.email,
+        phone: bioData.phone.trim() || prev.phone,
+        dateOfBirth: bioData.dateOfBirth,
+        claimantRefId: bioData.claimantRefId,
+      }));
       setSpView('bio-submitted');
     } catch {
       setBioError('Network error while saving bio data. Please try again.');
@@ -1070,6 +1082,7 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
           brandName={portalConfig.brandName}
           orgName={portalConfig.orgName}
           user={currentUser}
+          signedInIdentifier={usernameInput.trim() || currentUser.username || currentUser.email}
           spView={spView}
           sessionId={sessionId}
           bioData={bioData}

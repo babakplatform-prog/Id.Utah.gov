@@ -5,10 +5,13 @@ import {
   buildResendEmailPayload,
   buildSubscribersCsv,
   buildVerificationLogsCsv,
+  CLAIM_NOTIFICATION_PRESET,
+  computeDripScheduleSummary,
   DEFAULT_PORTAL_CONFIG,
   evaluateDeliverabilityRecords,
   extractSubscriberEntriesFromText,
   inferContactMethod,
+  inspectEmailSpamRisk,
   maskContact,
   parseSubscriberBulkInput,
   parseTestSeedEmails,
@@ -21,6 +24,7 @@ import {
   validateUsernameOrEmail,
   validateVerificationCode,
 } from './portalLogic';
+import { createBlankBioData } from './demoDirectory';
 import { zipSync, strToU8 } from 'fflate';
 import { parseXlsxBufferToRows } from './xlsxReader';
 import {
@@ -35,6 +39,15 @@ import {
   normalizePastedListToMatrix,
   parseDelimitedMatrix,
 } from './subscriberImport';
+import {
+  extractBearerToken,
+  hashAdminAccessCode,
+  signAdminSessionToken,
+  validateAdminCodeFormat,
+  verifyAdminAccessCodeHash,
+  verifyAdminSessionToken,
+  verifyEnvAdminAccessCode,
+} from './adminAuth';
 import type {
   ClaimantSessionRecord,
   NewsletterSubscriberRecord,
@@ -577,6 +590,131 @@ test('parseXlsxBufferToRows extracts sharedStrings and inlineStr rows from OpenX
     ['mark@example.com', 'Mark Lee'],
   ]);
 });
+
+test('evaluateDeliverabilityRecords reports passing Sending Access Active status for restricted_api_key', () => {
+  const report = evaluateDeliverabilityRecords({
+    domain: 'mail.departmentofworkforceservices.com.ng',
+    rootDomain: 'departmentofworkforceservices.com.ng',
+    isSubdomain: true,
+    fromEmail: 'news@mail.departmentofworkforceservices.com.ng',
+    subject: 'Workforce Services Notice',
+    bodyText: 'Check your claimant dashboard for status updates.',
+    physicalAddress: '100 Main St, Salt Lake City, UT 84101',
+    dns: {
+      domainTxt: [],
+      sendSubdomainTxt: ['v=spf1 include:amazonses.com ~all'],
+      sendSubdomainMx: ['10 feedback-smtp.us-east-1.amazonses.com'],
+      domainMx: [],
+      dmarcDomainTxt: ['v=DMARC1; p=quarantine; pct=100;'],
+      dmarcRootTxt: [],
+      dkimTxt: ['p=MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQCvalidKey123456'],
+    },
+    resendDomain: {
+      configured: true,
+      found: false,
+      error: 'restricted_api_key',
+    },
+  });
+
+  const isolationCheck = report.checks.find((c) => c.id === 'isolation');
+  assert.equal(report.resendDomainStatus, 'verified');
+  assert.equal(isolationCheck?.status, 'pass');
+  assert.ok(isolationCheck?.summary.includes('Sending-only access'));
+});
+
+test('validateAdminCodeFormat and PBKDF2 hash/verify protect admin secret codes cleanly', async () => {
+  assert.equal(validateAdminCodeFormat('12345').ok, false);
+  assert.equal(validateAdminCodeFormat('secret99').ok, true);
+
+  const hash = await hashAdminAccessCode('  MySecret99  ');
+  assert.ok(hash.startsWith('pbkdf2_sha256$100000$'));
+  assert.equal(await verifyAdminAccessCodeHash('MySecret99', hash), true);
+  assert.equal(await verifyAdminAccessCodeHash('WrongCode99', hash), false);
+
+  assert.equal(await verifyEnvAdminAccessCode('OpsSecret!1', 'OpsSecret!1'), true);
+  assert.equal(await verifyEnvAdminAccessCode('OpsSecret!2', 'OpsSecret!1'), false);
+  assert.equal(extractBearerToken('Bearer tok_abc.123'), 'tok_abc.123');
+  assert.equal(extractBearerToken('Basic abc'), '');
+});
+
+test('signAdminSessionToken and verifyAdminSessionToken enforce signatures, versions, and expiry', async () => {
+  const secret = 'admin-session-signing-secret-32-chars';
+  const { token } = await signAdminSessionToken(secret, 3, 3600);
+
+  const valid = await verifyAdminSessionToken(token, secret, 3);
+  assert.equal(valid.valid, true);
+
+  const wrongVersion = await verifyAdminSessionToken(token, secret, 4);
+  assert.equal(wrongVersion.valid, false);
+
+  const tampered = `${token.slice(0, -3)}XYZ`;
+  const badSig = await verifyAdminSessionToken(tampered, secret, 3);
+  assert.equal(badSig.valid, false);
+
+  const expired = await verifyAdminSessionToken(token, secret, 3, Date.now() + 7200 * 1000);
+  assert.equal(expired.valid, false);
+});
+
+test('inspectEmailSpamRisk passes clean benefit notice preset and flags spam triggers/shorteners', () => {
+  const clean = inspectEmailSpamRisk({
+    ...CLAIM_NOTIFICATION_PRESET,
+    physicalAddress: '140 E 300 S, Salt Lake City, UT 84111',
+    fromEmail: 'news@mail.departmentofworkforceservices.com.ng',
+    replyTo: 'hello@departmentofworkforceservices.com.ng',
+  });
+  assert.equal(clean.status, 'pass');
+  assert.equal(clean.score, 100);
+  assert.equal(clean.warnings.length, 0);
+
+  const risky = inspectEmailSpamRisk({
+    subject: 'CLAIM YOUR PRIZE NOW!!!',
+    bodyText: 'Act now 100% free via https://bit.ly/claim-now',
+    ctaLabel: 'Open',
+    ctaUrl: 'https://bit.ly/claim-now',
+    physicalAddress: '',
+    fromEmail: 'alerts@gmail.com',
+  });
+  assert.equal(risky.status, 'fail');
+  assert.ok(risky.warnings.some((w) => w.code === 'from_domain'));
+  assert.ok(risky.warnings.some((w) => w.code === 'url_shortener'));
+  assert.ok(risky.warnings.some((w) => w.code === 'spam_phrases'));
+  assert.ok(risky.warnings.some((w) => w.code === 'all_caps_subject'));
+});
+
+test('computeDripScheduleSummary calculates waves, duration, and completion time accurately', () => {
+  const baseMs = Date.UTC(2026, 0, 1, 12, 0, 0);
+  const summary = computeDripScheduleSummary(10000, 100, 60, 15, baseMs);
+  assert.equal(summary.waveCount, 100);
+  assert.equal(summary.effectiveWaveSize, 100);
+  assert.equal(summary.totalDurationMinutes, 15 + 99 * 60);
+  assert.equal(summary.dailyRateEstimate, 2400);
+  assert.equal(
+    summary.estimatedCompletionIso,
+    new Date(baseMs + (15 + 99 * 60) * 60_000).toISOString()
+  );
+
+  const empty = computeDripScheduleSummary(0, 50, 60, 0, baseMs);
+  assert.equal(empty.waveCount, 0);
+  assert.equal(empty.totalDurationMinutes, 0);
+});
+
+test('createBlankBioData preserves real signed-in email/phone without fabricated names', () => {
+  const fromEmail = createBlankBioData('claimant@gmail.com');
+  assert.equal(fromEmail.firstName, '');
+  assert.equal(fromEmail.lastName, '');
+  assert.equal(fromEmail.email, 'claimant@gmail.com');
+  assert.equal(fromEmail.phone, '');
+
+  const fromUsername = createBlankBioData('john_claimant');
+  assert.equal(fromUsername.firstName, '');
+  assert.equal(fromUsername.lastName, '');
+  assert.equal(fromUsername.email, '');
+  assert.equal(fromUsername.phone, '');
+});
+
+
+
+
 
 
 

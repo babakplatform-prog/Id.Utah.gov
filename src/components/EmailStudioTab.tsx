@@ -1,9 +1,10 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { parseXlsxBufferToRows } from '../utils/xlsxReader';
 import {
   AlertTriangle,
   Check,
   CheckCircle2,
+  Clock,
   Copy,
   Download,
   Eye,
@@ -11,6 +12,8 @@ import {
   Link2,
   Mail,
   Monitor,
+  Pause,
+  Play,
   RefreshCw,
   Search,
   Send,
@@ -24,6 +27,7 @@ import {
 import type {
   ClaimantSessionRecord,
   DeliverabilityReport,
+  DripCampaignRecord,
   NewsletterCampaignRecord,
   NewsletterSendLogRecord,
   NewsletterSubscriberRecord,
@@ -35,6 +39,9 @@ import {
   buildResendEmailPayload,
   buildSubscribersCsv,
   CANONICAL_SITE_URL,
+  CLAIM_NOTIFICATION_PRESET,
+  computeDripScheduleSummary,
+  inspectEmailSpamRisk,
   REQUIRED_FROM_EMAIL,
   REQUIRED_FROM_NAME,
   REQUIRED_REPLY_TO_EMAIL,
@@ -46,6 +53,7 @@ import {
   cleanEmailCandidate,
   type ColumnMappingConfig,
   detectColumnMapping,
+  type ImportDelimiter,
   isValidSubscriberEmail,
   normalizePastedListToMatrix,
   normalizeTagList,
@@ -53,13 +61,18 @@ import {
   type ParsedImportPreviewRow,
   SUPPRESSED_SUBSCRIBER_STATUSES,
 } from '../utils/subscriberImport';
-import { apiUrl } from '../utils/apiClient';
+import { apiUrl, readApiJson } from '../utils/apiClient';
 
 interface EmailStudioTabProps {
+  adminToken: string;
+  onUnauthorized: () => void;
+  onCopySenderLink?: () => void;
   subscribers: NewsletterSubscriberRecord[];
   setSubscribers: React.Dispatch<React.SetStateAction<NewsletterSubscriberRecord[]>>;
   campaigns: NewsletterCampaignRecord[];
   setCampaigns: React.Dispatch<React.SetStateAction<NewsletterCampaignRecord[]>>;
+  dripCampaigns: DripCampaignRecord[];
+  setDripCampaigns: React.Dispatch<React.SetStateAction<DripCampaignRecord[]>>;
   sendLogs: NewsletterSendLogRecord[];
   sessions: ClaimantSessionRecord[];
   accounts: RegisteredAccountRecord[];
@@ -99,10 +112,15 @@ function triggerCsvDownload(filename: string, csvText: string) {
 }
 
 export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
+  adminToken,
+  onUnauthorized,
+  onCopySenderLink,
   subscribers,
   setSubscribers,
   campaigns,
   setCampaigns,
+  dripCampaigns,
+  setDripCampaigns,
   sendLogs,
   sessions,
   accounts,
@@ -112,6 +130,17 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
   showStatusMessage,
   onRefreshDashboard,
 }) => {
+  const authedFetch = async (path: string, init: RequestInit = {}): Promise<Response> => {
+    const headers = new Headers(init.headers);
+    if (adminToken) {
+      headers.set('Authorization', `Bearer ${adminToken}`);
+    }
+    const res = await fetch(apiUrl(path), { ...init, headers });
+    if (res.status === 401) {
+      onUnauthorized();
+    }
+    return res;
+  };
   // KPI counts
   const kpiStats = useMemo(() => {
     let active = 0;
@@ -168,9 +197,11 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
     rejectedRows: RejectedImportRow[];
   } | null>(null);
 
-  // Path A: File upload + column mapping
+  // Path A: Bulk CSV / Spreadsheet upload + column mapping
   const [isDraggingFile, setIsDraggingFile] = useState(false);
   const [uploadedFileName, setUploadedFileName] = useState('');
+  const [uploadedRawText, setUploadedRawText] = useState('');
+  const [csvDelimiter, setCsvDelimiter] = useState<'auto' | ImportDelimiter>('auto');
   const [fileRows, setFileRows] = useState<string[][]>([]);
   const [fileMapping, setFileMapping] = useState<ColumnMappingConfig>({
     emailCol: 0,
@@ -220,13 +251,28 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
   );
   const [audienceTag, setAudienceTag] = useState('');
   const [batchDelayMs, setBatchDelayMs] = useState(600);
+  const [deliveryMode, setDeliveryMode] = useState<'instant' | 'drip'>('instant');
+  const [dripWaveSize, setDripWaveSize] = useState(50);
+  const [dripIntervalMinutes, setDripIntervalMinutes] = useState(60);
+  const [dripStartDelayMinutes, setDripStartDelayMinutes] = useState(0);
+  const [dripActionBusyId, setDripActionBusyId] = useState<string | null>(null);
   const [testEmailInput, setTestEmailInput] = useState(
     adminAlertEmail && adminAlertEmail.includes('@') && adminAlertEmail !== 'alerts@loveportal.org'
       ? adminAlertEmail
       : REQUIRED_REPLY_TO_EMAIL
   );
+  const [testEmailTouched, setTestEmailTouched] = useState(false);
   const [largeSendConfirmText, setLargeSendConfirmText] = useState('');
   const [isSending, setIsSending] = useState(false);
+  const [sendingMode, setSendingMode] = useState<'test' | 'broadcast' | 'drip' | null>(null);
+  const [composerStatus, setComposerStatus] = useState<{
+    text: string;
+    tone: 'success' | 'error' | 'info';
+  } | null>(null);
+  const [importActionStatus, setImportActionStatus] = useState<{
+    text: string;
+    tone: 'success' | 'error' | 'info';
+  } | null>(null);
   const [sendProgress, setSendProgress] = useState<{
     total: number;
     processed: number;
@@ -234,6 +280,27 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
     failed: number;
     suppressedSkipped: number;
   } | null>(null);
+
+  useEffect(() => {
+    if (
+      !testEmailTouched &&
+      adminAlertEmail &&
+      adminAlertEmail.includes('@') &&
+      adminAlertEmail !== 'alerts@loveportal.org'
+    ) {
+      setTestEmailInput(adminAlertEmail);
+    }
+  }, [adminAlertEmail, testEmailTouched]);
+
+  const reportImportFeedback = (text: string, tone: 'success' | 'error' | 'info' = 'info') => {
+    setImportActionStatus({ text, tone });
+    showStatusMessage(text, tone);
+  };
+
+  const reportComposerFeedback = (text: string, tone: 'success' | 'error' | 'info' = 'info') => {
+    setComposerStatus({ text, tone });
+    showStatusMessage(text, tone);
+  };
 
   // Live Email Preview controls
   const [previewViewport, setPreviewViewport] = useState<'desktop' | 'mobile'>('desktop');
@@ -288,6 +355,17 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
     }).length;
   }, [subscribers, audienceTag]);
 
+  const dripScheduleSummary = useMemo(
+    () =>
+      computeDripScheduleSummary(
+        targetAudienceCount,
+        dripWaveSize,
+        dripIntervalMinutes,
+        dripStartDelayMinutes
+      ),
+    [targetAudienceCount, dripWaveSize, dripIntervalMinutes, dripStartDelayMinutes]
+  );
+
   const subdomainCheck = useMemo(() => validateSendingSubdomainEmail(campFromEmail), [campFromEmail]);
 
   // Live Email HTML + Plain Text Preview
@@ -321,6 +399,43 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
     campCtaUrl,
   ]);
 
+  const liveSpamInspection = useMemo(
+    () =>
+      inspectEmailSpamRisk({
+        subject: campSubject,
+        previewText: campPreviewText,
+        bodyText: campBodyText,
+        ctaLabel: campCtaLabel,
+        ctaUrl: campCtaUrl,
+        physicalAddress: campPhysicalAddress,
+        fromEmail: campFromEmail,
+        replyTo: campReplyTo,
+      }),
+    [
+      campSubject,
+      campPreviewText,
+      campBodyText,
+      campCtaLabel,
+      campCtaUrl,
+      campPhysicalAddress,
+      campFromEmail,
+      campReplyTo,
+    ]
+  );
+
+  const handleLoadClaimTemplate = () => {
+    setCampType(CLAIM_NOTIFICATION_PRESET.campaignType);
+    setCampSubject(CLAIM_NOTIFICATION_PRESET.subject);
+    setCampPreviewText(CLAIM_NOTIFICATION_PRESET.previewText);
+    setCampBodyText(CLAIM_NOTIFICATION_PRESET.bodyText);
+    setCampCtaLabel(CLAIM_NOTIFICATION_PRESET.ctaLabel);
+    setCampCtaUrl(CLAIM_NOTIFICATION_PRESET.ctaUrl);
+    reportComposerFeedback(
+      'Loaded spam-safe Claimant Benefit Notice template. Review the Live Preview and Send Test (up to 5) before broadcasting.',
+      'info'
+    );
+  };
+
   // Filtered subscriber directory
   const filteredSubscribers = useMemo(() => {
     const q = subSearch.trim().toLowerCase();
@@ -339,9 +454,41 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
   // ---------------------------------------------------------------------------
   // Import Handlers
   // ---------------------------------------------------------------------------
+  const handleClearUploadedFile = () => {
+    setUploadedFileName('');
+    setUploadedRawText('');
+    setCsvDelimiter('auto');
+    setFileRows([]);
+    setImportSummary(null);
+  };
+
+  const handleDownloadSampleCsv = () => {
+    const sampleCsv = [
+      '"Email","Full Name","Tags"',
+      '"claimant.one@example.com","Jordan Taylor","wave-1"',
+      '"claimant.two@example.com","Morgan Lee","wave-1"',
+    ].join('\r\n');
+    triggerCsvDownload('dws-subscriber-import-template.csv', sampleCsv);
+    reportImportFeedback('Downloaded sample CSV template (Email, Full Name, Tags).', 'info');
+  };
+
+  const handleCsvDelimiterChange = (nextDelim: 'auto' | ImportDelimiter) => {
+    setCsvDelimiter(nextDelim);
+    if (!uploadedRawText) return;
+    const { rows } = parseDelimitedMatrix(
+      uploadedRawText,
+      nextDelim === 'auto' ? undefined : nextDelim
+    );
+    setFileRows(rows);
+    if (rows.length > 0) {
+      setFileMapping(detectColumnMapping(rows));
+    }
+  };
+
   const processUploadedFile = async (file: File) => {
     const lowerName = file.name.toLowerCase();
     setImportSummary(null);
+    setImportActionStatus(null);
     try {
       if (lowerName.endsWith('.xlsx')) {
         const buffer = await file.arrayBuffer();
@@ -351,18 +498,22 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
           return;
         }
         setUploadedFileName(file.name);
+        setUploadedRawText('');
+        setCsvDelimiter('auto');
         setFileRows(rows);
         setFileMapping(detectColumnMapping(rows));
         return;
       }
 
       const text = await file.text();
-      const { rows } = parseDelimitedMatrix(text);
+      const { delimiter, rows } = parseDelimitedMatrix(text);
       if (rows.length === 0) {
-        showStatusMessage('The uploaded file contains no readable rows.', 'error');
+        showStatusMessage('The uploaded CSV/text file contains no readable rows.', 'error');
         return;
       }
       setUploadedFileName(file.name);
+      setUploadedRawText(text);
+      setCsvDelimiter(delimiter);
       setFileRows(rows);
       setFileMapping(detectColumnMapping(rows));
     } catch {
@@ -390,12 +541,12 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
     }
 
     setIsImporting(true);
+    setImportActionStatus(null);
     setImportProgressText('');
     const CHUNK_SIZE = 1000;
     let totalAdded = 0;
     let serverDuplicates = 0;
     let serverSuppressed = 0;
-    let serverRejected = 0;
     const allRejected = [...rejectedPreCheck];
     let latestSubscribers = subscribers;
 
@@ -405,7 +556,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
         setImportProgressText(
           `Importing chunk ${Math.floor(i / CHUNK_SIZE) + 1} of ${Math.ceil(entries.length / CHUNK_SIZE)}...`
         );
-        const res = await fetch(apiUrl('/api/admin/newsletter/import-batch'), {
+        const res = await authedFetch('/api/admin/newsletter/import-batch', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -414,15 +565,22 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
             batchTags: parsedBatchTags,
           }),
         });
-        const data = await res.json();
-        if (!res.ok) {
-          showStatusMessage(data.error || 'Batch import failed and rolled back.', 'error');
+        const { ok, data } = await readApiJson<{
+          error?: string;
+          added?: number;
+          skippedDuplicate?: number;
+          skippedSuppressed?: number;
+          rejectedInvalid?: number;
+          rejectedRows?: RejectedImportRow[];
+          subscribers?: NewsletterSubscriberRecord[];
+        }>(res);
+        if (!ok) {
+          reportImportFeedback(data.error || 'Batch import failed and rolled back.', 'error');
           return;
         }
         totalAdded += Number(data.added ?? 0);
         serverDuplicates += Number(data.skippedDuplicate ?? 0);
         serverSuppressed += Number(data.skippedSuppressed ?? 0);
-        serverRejected += Number(data.rejectedInvalid ?? 0);
         if (Array.isArray(data.rejectedRows)) {
           allRejected.push(...data.rejectedRows);
         }
@@ -436,22 +594,26 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
         added: totalAdded,
         skippedDuplicate: skippedDuplicatePreCheck + serverDuplicates,
         skippedSuppressed: skippedSuppressedPreCheck + serverSuppressed,
-        rejectedInvalid: allRejected.length + serverRejected - rejectedPreCheck.length,
+        rejectedInvalid: allRejected.length,
         rejectedRows: allRejected,
       };
       setImportSummary(summary);
-      showStatusMessage(
+      reportImportFeedback(
         `Import complete: ${summary.added} added, ${summary.skippedDuplicate} duplicates, ${summary.skippedSuppressed} suppressed preserved, ${summary.rejectedInvalid} invalid.`,
         summary.added > 0 ? 'success' : 'info'
       );
       if (importPath === 'file') {
         setFileRows([]);
         setUploadedFileName('');
+        setUploadedRawText('');
       } else if (importPath === 'paste') {
         setPasteText('');
       }
-    } catch {
-      showStatusMessage('Network error during transactional subscriber import.', 'error');
+    } catch (err) {
+      reportImportFeedback(
+        err instanceof Error ? err.message : 'Network error during transactional subscriber import.',
+        'error'
+      );
     } finally {
       setIsImporting(false);
       setImportProgressText('');
@@ -460,20 +622,21 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
 
   const handleManualSingleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setImportActionStatus(null);
     if (!singleSyntaxValid) {
-      showStatusMessage('Enter a valid email address before adding.', 'error');
+      reportImportFeedback('Enter a valid email address before adding.', 'error');
       singleEmailRef.current?.focus();
       return;
     }
 
     if (singleExistingStatus) {
       if (SUPPRESSED_SUBSCRIBER_STATUSES.has(singleExistingStatus)) {
-        showStatusMessage(
+        reportImportFeedback(
           `${singleNormalized} is marked "${singleExistingStatus}" and cannot be silently re-subscribed.`,
           'error'
         );
       } else {
-        showStatusMessage(`${singleNormalized} is already in your subscriber database.`, 'info');
+        reportImportFeedback(`${singleNormalized} is already in your subscriber database.`, 'info');
       }
       singleEmailRef.current?.focus();
       return;
@@ -482,7 +645,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
     const rowTags = normalizeTagList([...parsedBatchTags, ...normalizeTagList(singleTag)]);
     setIsImporting(true);
     try {
-      const res = await fetch(apiUrl('/api/admin/newsletter/subscribers'), {
+      const res = await authedFetch('/api/admin/newsletter/subscribers', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -492,9 +655,14 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
           source: batchSource.trim() || 'Manual Single Entry',
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        showStatusMessage(data.error || 'Could not save subscriber.', 'error');
+      const { ok, data } = await readApiJson<{
+        error?: string;
+        added?: number;
+        skippedSuppressed?: number;
+        subscribers?: NewsletterSubscriberRecord[];
+      }>(res);
+      if (!ok) {
+        reportImportFeedback(data.error || 'Could not save subscriber.', 'error');
         return;
       }
       if (Array.isArray(data.subscribers)) {
@@ -505,16 +673,16 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
           { email: singleNormalized, name: singleName.trim(), tags: rowTags },
           ...prev,
         ]);
-        showStatusMessage(`Added ${singleNormalized}`, 'success');
+        reportImportFeedback(`Added ${singleNormalized}`, 'success');
       } else if (Number(data.skippedSuppressed ?? 0) > 0) {
-        showStatusMessage(`${singleNormalized} is suppressed and was preserved.`, 'error');
+        reportImportFeedback(`${singleNormalized} is suppressed and was preserved.`, 'error');
       } else {
-        showStatusMessage(`${singleNormalized} already exists.`, 'info');
+        reportImportFeedback(`${singleNormalized} already exists.`, 'info');
       }
       setSingleEmail('');
       setSingleName('');
-    } catch {
-      showStatusMessage('Network error saving subscriber.', 'error');
+    } catch (err) {
+      reportImportFeedback(err instanceof Error ? err.message : 'Network error saving subscriber.', 'error');
     } finally {
       setIsImporting(false);
       requestAnimationFrame(() => singleEmailRef.current?.focus());
@@ -525,8 +693,9 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
     e.preventDefault();
     if (!importUrl.trim()) return;
     setIsImporting(true);
+    setImportActionStatus(null);
     try {
-      const res = await fetch(apiUrl('/api/admin/newsletter/import-url'), {
+      const res = await authedFetch('/api/admin/newsletter/import-url', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -534,16 +703,21 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
           consentSource: batchSource.trim() || 'Google Drive / Sheets Import',
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        showStatusMessage(data.error || 'Could not import from URL.', 'error');
+      const { ok, data } = await readApiJson<{
+        error?: string;
+        message?: string;
+        added?: number;
+        subscribers?: NewsletterSubscriberRecord[];
+      }>(res);
+      if (!ok) {
+        reportImportFeedback(data.error || 'Could not import from URL.', 'error');
         return;
       }
       setSubscribers(data.subscribers || []);
       setImportUrl('');
-      showStatusMessage(data.message || `Imported ${data.added} subscribers.`, 'success');
-    } catch {
-      showStatusMessage('Network error fetching subscriber URL.', 'error');
+      reportImportFeedback(data.message || `Imported ${data.added ?? 0} subscribers.`, 'success');
+    } catch (err) {
+      reportImportFeedback(err instanceof Error ? err.message : 'Network error fetching subscriber URL.', 'error');
     } finally {
       setIsImporting(false);
     }
@@ -551,17 +725,25 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
 
   const handleSyncResendContacts = async () => {
     setIsSyncingResend(true);
+    setImportActionStatus(null);
     try {
-      const res = await fetch(apiUrl('/api/admin/newsletter/import-resend'), { method: 'POST' });
-      const data = await res.json();
-      if (!res.ok) {
-        showStatusMessage(data.error || 'Could not sync contacts from Resend.', 'error');
+      const res = await authedFetch('/api/admin/newsletter/import-resend', { method: 'POST' });
+      const { ok, data } = await readApiJson<{
+        error?: string;
+        message?: string;
+        subscribers?: NewsletterSubscriberRecord[];
+      }>(res);
+      if (!ok) {
+        reportImportFeedback(data.error || 'Could not sync contacts from Resend.', 'error');
         return;
       }
       setSubscribers(data.subscribers || []);
-      showStatusMessage(data.message || 'Synced subscribers from Resend.', 'success');
-    } catch {
-      showStatusMessage('Network error contacting Resend Contacts API.', 'error');
+      reportImportFeedback(data.message || 'Synced subscribers from Resend.', 'success');
+    } catch (err) {
+      reportImportFeedback(
+        err instanceof Error ? err.message : 'Network error contacting Resend Contacts API.',
+        'error'
+      );
     } finally {
       setIsSyncingResend(false);
     }
@@ -585,13 +767,14 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
       }
     }
     if (emailMap.size === 0) {
-      showStatusMessage('No portal or registered account emails available yet.', 'info');
+      reportImportFeedback('No portal or registered account emails available yet.', 'info');
       return;
     }
     setIsImportingPortal(true);
+    setImportActionStatus(null);
     try {
       const entries = Array.from(emailMap.entries()).map(([email, name]) => ({ email, name }));
-      const res = await fetch(apiUrl('/api/admin/newsletter/import-batch'), {
+      const res = await authedFetch('/api/admin/newsletter/import-batch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -600,15 +783,22 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
           batchTags: parsedBatchTags,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        showStatusMessage(data.error || 'Failed to import portal emails.', 'error');
+      const { ok, data } = await readApiJson<{
+        error?: string;
+        message?: string;
+        subscribers?: NewsletterSubscriberRecord[];
+      }>(res);
+      if (!ok) {
+        reportImportFeedback(data.error || 'Failed to import portal emails.', 'error');
         return;
       }
       setSubscribers(data.subscribers || []);
-      showStatusMessage(data.message || 'Imported portal emails.', 'success');
-    } catch {
-      showStatusMessage('Network error importing portal emails.', 'error');
+      reportImportFeedback(data.message || 'Imported portal emails.', 'success');
+    } catch (err) {
+      reportImportFeedback(
+        err instanceof Error ? err.message : 'Network error importing portal emails.',
+        'error'
+      );
     } finally {
       setIsImportingPortal(false);
     }
@@ -617,7 +807,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
   const handleToggleSubscriberStatus = async (sub: NewsletterSubscriberRecord) => {
     const nextStatus: SubscriberStatus = sub.status === 'subscribed' ? 'unsubscribed' : 'subscribed';
     try {
-      const res = await fetch(apiUrl(`/api/admin/newsletter/subscribers/${encodeURIComponent(sub.id)}`), {
+      const res = await authedFetch(`/api/admin/newsletter/subscribers/${encodeURIComponent(sub.id)}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -625,28 +815,41 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
           reason: nextStatus === 'unsubscribed' ? 'Manual admin suppression' : '',
         }),
       });
-      if (res.ok) {
-        const data = await res.json();
+      const { ok, data } = await readApiJson<{
+        error?: string;
+        subscribers?: NewsletterSubscriberRecord[];
+      }>(res);
+      if (ok) {
         setSubscribers(data.subscribers || []);
-        showStatusMessage(`${sub.email} updated to ${nextStatus}.`, 'info');
+        reportImportFeedback(`${sub.email} updated to ${nextStatus}.`, 'info');
+      } else {
+        reportImportFeedback(data.error || 'Failed to update subscriber status.', 'error');
       }
-    } catch {
-      showStatusMessage('Failed to update subscriber status.', 'error');
+    } catch (err) {
+      reportImportFeedback(
+        err instanceof Error ? err.message : 'Failed to update subscriber status.',
+        'error'
+      );
     }
   };
 
   const handleDeleteSubscriber = async (id: string) => {
     try {
-      const res = await fetch(apiUrl(`/api/admin/newsletter/subscribers/${encodeURIComponent(id)}`), {
+      const res = await authedFetch(`/api/admin/newsletter/subscribers/${encodeURIComponent(id)}`, {
         method: 'DELETE',
       });
-      if (res.ok) {
-        const data = await res.json();
+      const { ok, data } = await readApiJson<{
+        error?: string;
+        subscribers?: NewsletterSubscriberRecord[];
+      }>(res);
+      if (ok) {
         setSubscribers(data.subscribers || []);
-        showStatusMessage('Subscriber deleted.', 'info');
+        reportImportFeedback('Subscriber deleted.', 'info');
+      } else {
+        reportImportFeedback(data.error || 'Failed to delete subscriber.', 'error');
       }
-    } catch {
-      showStatusMessage('Failed to delete subscriber.', 'error');
+    } catch (err) {
+      reportImportFeedback(err instanceof Error ? err.message : 'Failed to delete subscriber.', 'error');
     }
   };
 
@@ -654,13 +857,23 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
   // Campaign Send & Progress Loop
   // ---------------------------------------------------------------------------
   const handleSendTest = async () => {
+    setComposerStatus(null);
     if (!subdomainCheck.ok) {
-      showStatusMessage(subdomainCheck.error || 'Invalid sending subdomain.', 'error');
+      reportComposerFeedback(subdomainCheck.error || 'Invalid sending subdomain.', 'error');
+      return;
+    }
+    if (!testEmailInput.trim()) {
+      reportComposerFeedback('Enter at least one destination email in Test Inbox Address(es).', 'error');
+      return;
+    }
+    if (!campSubject.trim() || !campBodyText.trim()) {
+      reportComposerFeedback('Subject line and email body are required before sending a test.', 'error');
       return;
     }
     setIsSending(true);
+    setSendingMode('test');
     try {
-      const res = await fetch(apiUrl('/api/admin/newsletter/send'), {
+      const res = await authedFetch('/api/admin/newsletter/send', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -678,33 +891,46 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
           testEmails: testEmailInput,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        showStatusMessage(data.error || 'Test send failed.', 'error');
+      const { ok, data } = await readApiJson<{
+        error?: string;
+        message?: string;
+        testedAddresses?: string[];
+      }>(res);
+      if (!ok) {
+        reportComposerFeedback(data.error || 'Test send failed.', 'error');
         return;
       }
       if (Array.isArray(data.testedAddresses)) {
         setLastTestedSeeds(data.testedAddresses);
       }
-      showStatusMessage(data.message || 'Test email sent via Resend.', 'success');
-    } catch {
-      showStatusMessage('Network error sending test email.', 'error');
+      reportComposerFeedback(data.message || 'Test email sent via Resend.', 'success');
+    } catch (err) {
+      reportComposerFeedback(err instanceof Error ? err.message : 'Network error sending test email.', 'error');
     } finally {
       setIsSending(false);
+      setSendingMode(null);
     }
   };
 
   const handleBulkBroadcast = async () => {
+    setComposerStatus(null);
     if (!subdomainCheck.ok) {
-      showStatusMessage(subdomainCheck.error || 'Invalid sending subdomain.', 'error');
+      reportComposerFeedback(subdomainCheck.error || 'Invalid sending subdomain.', 'error');
+      return;
+    }
+    if (!campSubject.trim() || !campBodyText.trim()) {
+      reportComposerFeedback('Subject line and email body are required before sending.', 'error');
       return;
     }
     if (targetAudienceCount === 0) {
-      showStatusMessage('No active subscribed recipients match the selected audience.', 'error');
+      reportComposerFeedback(
+        'No active subscribed recipients match the selected audience. Add or import subscribers first, or use Send Test (up to 5).',
+        'error'
+      );
       return;
     }
     if (targetAudienceCount > 500 && largeSendConfirmText.trim().toUpperCase() !== `SEND ${targetAudienceCount}`) {
-      showStatusMessage(
+      reportComposerFeedback(
         `Safety confirmation required: type "SEND ${targetAudienceCount}" before broadcasting to more than 500 subscribers.`,
         'error'
       );
@@ -712,9 +938,10 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
     }
 
     setIsSending(true);
+    setSendingMode('broadcast');
     setSendProgress({ total: targetAudienceCount, processed: 0, sent: 0, failed: 0, suppressedSkipped: 0 });
     try {
-      const prepRes = await fetch(apiUrl('/api/admin/newsletter/campaigns/prepare'), {
+      const prepRes = await authedFetch('/api/admin/newsletter/campaigns/prepare', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -732,9 +959,13 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
           batchDelayMs,
         }),
       });
-      const prepData = await prepRes.json();
-      if (!prepRes.ok) {
-        showStatusMessage(prepData.error || 'Could not initialize campaign.', 'error');
+      const { ok: prepOk, data: prepData } = await readApiJson<{
+        error?: string;
+        campaignId?: string;
+        recipientIds?: string[];
+      }>(prepRes);
+      if (!prepOk) {
+        reportComposerFeedback(prepData.error || 'Could not initialize campaign.', 'error');
         setSendProgress(null);
         return;
       }
@@ -746,13 +977,14 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
       let sent = 0;
       let failed = 0;
       let suppressedSkipped = 0;
+      let firstBatchError = '';
 
       for (let i = 0; i < recipientIds.length; i += 100) {
         if (i > 0) {
           await new Promise((r) => setTimeout(r, batchDelayMs));
         }
         const chunkIds = recipientIds.slice(i, i + 100);
-        const batchRes = await fetch(apiUrl('/api/admin/newsletter/campaigns/send-batch'), {
+        const batchRes = await authedFetch('/api/admin/newsletter/campaigns/send-batch', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -772,39 +1004,173 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
             batchDelayMs,
           }),
         });
-        const batchData = await batchRes.json();
+        const { ok: batchOk, data: batchData } = await readApiJson<{
+          error?: string;
+          errors?: string[];
+          sentCount?: number;
+          failedCount?: number;
+          suppressedSkipped?: number;
+        }>(batchRes);
         processed += chunkIds.length;
-        if (batchRes.ok) {
+        if (batchOk) {
           sent += Number(batchData.sentCount ?? 0);
           failed += Number(batchData.failedCount ?? 0);
           suppressedSkipped += Number(batchData.suppressedSkipped ?? 0);
+          if (!firstBatchError && Array.isArray(batchData.errors) && batchData.errors[0]) {
+            firstBatchError = batchData.errors[0];
+          }
         } else {
           failed += chunkIds.length;
+          if (!firstBatchError && batchData.error) {
+            firstBatchError = batchData.error;
+          }
         }
         setSendProgress({ total, processed, sent, failed, suppressedSkipped });
       }
 
-      const doneRes = await fetch(apiUrl('/api/admin/newsletter/campaigns/complete'), {
+      const doneRes = await authedFetch('/api/admin/newsletter/campaigns/complete', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ campaignId }),
       });
-      const doneData = await doneRes.json();
-      if (doneRes.ok && doneData.campaign) {
-        setCampaigns((prev) => [doneData.campaign, ...prev.filter((c) => c.id !== doneData.campaign.id)]);
+      const { ok: doneOk, data: doneData } = await readApiJson<{
+        campaign?: NewsletterCampaignRecord;
+      }>(doneRes);
+      if (doneOk && doneData.campaign) {
+        const completedCampaign = doneData.campaign;
+        setCampaigns((prev) => [completedCampaign, ...prev.filter((c) => c.id !== completedCampaign.id)]);
       }
       setLargeSendConfirmText('');
       await onRefreshDashboard();
-      showStatusMessage(
-        `Broadcast complete: ${sent} sent${failed > 0 ? `, ${failed} failed` : ''}${
-          suppressedSkipped > 0 ? `, ${suppressedSkipped} skipped via suppression check` : ''
-        }.`,
-        sent > 0 ? 'success' : 'error'
+      const summaryMsg =
+        sent === 0 && firstBatchError
+          ? `Broadcast failed: ${firstBatchError}`
+          : `Broadcast complete: ${sent} sent${failed > 0 ? `, ${failed} failed` : ''}${
+              suppressedSkipped > 0 ? `, ${suppressedSkipped} skipped via suppression check` : ''
+            }.${firstBatchError ? ` (${firstBatchError})` : ''}`;
+      reportComposerFeedback(summaryMsg, sent > 0 ? 'success' : 'error');
+    } catch (err) {
+      reportComposerFeedback(
+        err instanceof Error ? err.message : 'Network error during batch broadcast.',
+        'error'
       );
-    } catch {
-      showStatusMessage('Network error during batch broadcast.', 'error');
     } finally {
       setIsSending(false);
+      setSendingMode(null);
+    }
+  };
+
+  const handleScheduleDrip = async () => {
+    setComposerStatus(null);
+    if (!subdomainCheck.ok) {
+      reportComposerFeedback(subdomainCheck.error || 'Invalid sending subdomain.', 'error');
+      return;
+    }
+    if (!campSubject.trim() || !campBodyText.trim()) {
+      reportComposerFeedback('Subject line and email body are required before scheduling a drip queue.', 'error');
+      return;
+    }
+    if (targetAudienceCount === 0) {
+      reportComposerFeedback(
+        'No active subscribed recipients match the selected audience. Add or import subscribers first.',
+        'error'
+      );
+      return;
+    }
+    if (
+      targetAudienceCount > 500 &&
+      largeSendConfirmText.trim().toUpperCase() !== `SEND ${targetAudienceCount}`
+    ) {
+      reportComposerFeedback(
+        `Safety confirmation required: type "SEND ${targetAudienceCount}" before queuing more than 500 subscribers.`,
+        'error'
+      );
+      return;
+    }
+
+    setIsSending(true);
+    setSendingMode('drip');
+    try {
+      const res = await authedFetch('/api/admin/newsletter/drip', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          campaignType: campType,
+          fromName: campFromName,
+          fromEmail: campFromEmail,
+          replyTo: campReplyTo,
+          subject: campSubject,
+          previewText: campPreviewText,
+          bodyText: campBodyText,
+          ctaLabel: campCtaLabel,
+          ctaUrl: campCtaUrl,
+          physicalAddress: campPhysicalAddress,
+          audienceTag,
+          waveSize: dripWaveSize,
+          intervalMinutes: dripIntervalMinutes,
+          startDelayMinutes: dripStartDelayMinutes,
+        }),
+      });
+      const { ok, data } = await readApiJson<{
+        error?: string;
+        message?: string;
+        dripCampaigns?: DripCampaignRecord[];
+      }>(res);
+      if (!ok) {
+        reportComposerFeedback(data.error || 'Could not schedule drip campaign.', 'error');
+        return;
+      }
+      if (Array.isArray(data.dripCampaigns)) {
+        setDripCampaigns(data.dripCampaigns);
+      }
+      setLargeSendConfirmText('');
+      await onRefreshDashboard();
+      reportComposerFeedback(
+        data.message || 'Drip campaign scheduled.',
+        'success'
+      );
+    } catch (err) {
+      reportComposerFeedback(
+        err instanceof Error ? err.message : 'Network error scheduling drip campaign.',
+        'error'
+      );
+    } finally {
+      setIsSending(false);
+      setSendingMode(null);
+    }
+  };
+
+  const handleDripControlAction = async (
+    dripId: string,
+    action: 'run-now' | 'pause' | 'resume' | 'cancel'
+  ) => {
+    setDripActionBusyId(dripId);
+    try {
+      const res = await authedFetch(
+        `/api/admin/newsletter/drip/${encodeURIComponent(dripId)}/${action}`,
+        { method: 'POST' }
+      );
+      const { ok, data } = await readApiJson<{
+        error?: string;
+        message?: string;
+        dripCampaigns?: DripCampaignRecord[];
+      }>(res);
+      if (!ok) {
+        reportComposerFeedback(data.error || `Failed to ${action} drip queue.`, 'error');
+        return;
+      }
+      if (Array.isArray(data.dripCampaigns)) {
+        setDripCampaigns(data.dripCampaigns);
+      }
+      await onRefreshDashboard();
+      reportComposerFeedback(data.message || 'Drip queue updated.', 'info');
+    } catch (err) {
+      reportComposerFeedback(
+        err instanceof Error ? err.message : 'Network error updating drip queue.',
+        'error'
+      );
+    } finally {
+      setDripActionBusyId(null);
     }
   };
 
@@ -816,7 +1182,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
     if (!target) return;
     setIsCheckingDeliverability(true);
     try {
-      const res = await fetch(apiUrl('/api/admin/newsletter/deliverability-check'), {
+      const res = await authedFetch('/api/admin/newsletter/deliverability-check', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -828,15 +1194,18 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
           physicalAddress: campPhysicalAddress,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        showStatusMessage(data.error || 'Could not run DNS check.', 'error');
+      const { ok, data } = await readApiJson<{
+        error?: string;
+        report?: DeliverabilityReport;
+      }>(res);
+      if (!ok || !data.report) {
+        reportComposerFeedback(data.error || 'Could not run DNS check.', 'error');
         return;
       }
       setDeliverabilityReport(data.report);
-      showStatusMessage(`Deliverability audit complete: ${data.report.score}/100.`, 'success');
-    } catch {
-      showStatusMessage('Network error auditing DNS records.', 'error');
+      reportComposerFeedback(`Deliverability audit complete: ${data.report.score}/100.`, 'success');
+    } catch (err) {
+      reportComposerFeedback(err instanceof Error ? err.message : 'Network error auditing DNS records.', 'error');
     } finally {
       setIsCheckingDeliverability(false);
     }
@@ -880,10 +1249,10 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
               <div>
                 <h2 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
                   <UserPlus className="w-4 h-4 text-[#0F2A44]" />
-                  <span>Subscriber Import &amp; List Hygiene</span>
+                  <span>Bulk CSV &amp; Subscriber Import</span>
                 </h2>
                 <p className="text-[11px] text-slate-500 mt-0.5">
-                  Suppressed contacts (unsubscribed, bounced, complained) are never overwritten or mailed.
+                  Only an <strong>Email</strong> column is required (Name, Last Name &amp; Tags are optional — claimants enter full Bio Data after sign-in).
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
@@ -908,10 +1277,24 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
             </div>
 
             <div className="p-4 space-y-3.5 bg-slate-50/50 border-b border-slate-200">
+              {importActionStatus && (
+                <div
+                  role="status"
+                  className={`px-3 py-2 rounded-md border text-[11.5px] font-medium ${
+                    importActionStatus.tone === 'success'
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                      : importActionStatus.tone === 'error'
+                      ? 'bg-red-50 border-red-200 text-red-700'
+                      : 'bg-blue-50 border-blue-200 text-[#0F2A44]'
+                  }`}
+                >
+                  {importActionStatus.text}
+                </div>
+              )}
               {/* Entry Method Switcher */}
               <div className="grid grid-cols-4 gap-1 p-1 bg-slate-200/70 rounded-md text-[11px] font-semibold">
                 {[
-                  { id: 'file', label: 'File Upload' },
+                  { id: 'file', label: 'Bulk CSV' },
                   { id: 'manual', label: 'Single Entry' },
                   { id: 'paste', label: 'Paste List' },
                   { id: 'url', label: 'Drive / URL' },
@@ -956,13 +1339,13 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                     type="text"
                     value={batchTagsInput}
                     onChange={(e) => setBatchTagsInput(e.target.value)}
-                    placeholder="claimants, december-2026"
+                    placeholder="wave-1, december-2026"
                     className="w-full h-8 px-2.5 text-xs bg-white border border-slate-300 rounded focus:outline-none focus:border-[#0F2A44]"
                   />
                 </div>
               </div>
 
-              {/* PATH 4a: FILE UPLOAD (.csv, .tsv, .txt, .xlsx) */}
+              {/* PATH 4a: BULK CSV / SPREADSHEET UPLOAD (.csv, .tsv, .txt, .xlsx) */}
               {importPath === 'file' && (
                 <div className="space-y-3">
                   <div
@@ -985,46 +1368,84 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                   >
                     <FileSpreadsheet className="w-6 h-6 text-[#0F2A44] mx-auto mb-1.5" />
                     <p className="text-xs font-semibold text-slate-800">
-                      Drag &amp; drop a spreadsheet or choose a file
+                      Drag &amp; drop a CSV or spreadsheet to validate &amp; deduplicate
                     </p>
                     <p className="text-[11px] text-slate-500 mt-0.5">
-                      Supports <code>.csv</code>, <code>.tsv</code>, <code>.txt</code>, and <code>.xlsx</code> (Excel, Google Sheets, Mailchimp)
+                      Supports <code>.csv</code>, <code>.tsv</code>, <code>.txt</code>, and <code>.xlsx</code> (10,000+ rows processed in 1,000-row batches)
                     </p>
-                    <label className="mt-2.5 inline-flex items-center gap-1.5 px-3 py-1.5 text-[11.5px] font-semibold rounded bg-[#0F2A44] text-white hover:bg-[#163b5f] cursor-pointer">
-                      <Upload className="w-3.5 h-3.5" />
-                      <span>{uploadedFileName ? `Replace (${uploadedFileName})` : 'Select File'}</span>
-                      <input
-                        type="file"
-                        accept=".csv,.tsv,.txt,.xlsx,.xls,text/csv,text/tab-separated-values,text/plain,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-                        onChange={(e) => {
-                          const f = e.target.files?.[0];
-                          e.target.value = '';
-                          if (f) void processUploadedFile(f);
-                        }}
-                        className="sr-only"
-                      />
-                    </label>
+                    <div className="mt-2.5 flex flex-wrap items-center justify-center gap-2">
+                      <label className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11.5px] font-semibold rounded bg-[#0F2A44] text-white hover:bg-[#163b5f] cursor-pointer">
+                        <Upload className="w-3.5 h-3.5" />
+                        <span>{uploadedFileName ? `Replace (${uploadedFileName})` : 'Select CSV File'}</span>
+                        <input
+                          type="file"
+                          accept=".csv,.tsv,.txt,.xlsx,.xls,text/csv,text/tab-separated-values,text/plain,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                          onChange={(e) => {
+                            const f = e.target.files?.[0];
+                            e.target.value = '';
+                            if (f) void processUploadedFile(f);
+                          }}
+                          className="sr-only"
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        onClick={handleDownloadSampleCsv}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11.5px] font-semibold rounded border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>Sample CSV</span>
+                      </button>
+                    </div>
                   </div>
 
                   {fileRows.length > 0 && (
                     <div className="bg-white border border-slate-200 rounded-md p-3 space-y-2.5">
-                      <div className="flex items-center justify-between text-[11px]">
-                        <span className="font-bold text-slate-800">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                        <span className="font-bold text-slate-800 truncate max-w-[200px]" title={uploadedFileName}>
                           Column Mapping ({uploadedFileName})
                         </span>
-                        <label className="inline-flex items-center gap-1.5 text-slate-600 cursor-pointer">
-                          <input
-                            type="checkbox"
-                            checked={fileMapping.hasHeader}
-                            onChange={(e) =>
-                              setFileMapping((m) => ({ ...m, hasHeader: e.target.checked }))
-                            }
-                          />
-                          <span>First row is header</span>
-                        </label>
+                        <div className="flex flex-wrap items-center gap-2.5">
+                          {uploadedRawText && (
+                            <label className="inline-flex items-center gap-1 text-slate-600">
+                              <span>Delimiter</span>
+                              <select
+                                value={csvDelimiter}
+                                onChange={(e) =>
+                                  handleCsvDelimiterChange(e.target.value as 'auto' | ImportDelimiter)
+                                }
+                                aria-label="CSV delimiter"
+                                className="h-6 px-1 text-[10.5px] border border-slate-300 rounded bg-white"
+                              >
+                                <option value="auto">Auto</option>
+                                <option value=",">Comma (,)</option>
+                                <option value=";">Semicolon (;)</option>
+                                <option value="&#9;">Tab</option>
+                                <option value="|">Pipe (|)</option>
+                              </select>
+                            </label>
+                          )}
+                          <label className="inline-flex items-center gap-1 text-slate-600 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={fileMapping.hasHeader}
+                              onChange={(e) =>
+                                setFileMapping((m) => ({ ...m, hasHeader: e.target.checked }))
+                              }
+                            />
+                            <span>Header row</span>
+                          </label>
+                          <button
+                            type="button"
+                            onClick={handleClearUploadedFile}
+                            className="text-red-600 hover:underline font-medium"
+                          >
+                            Clear
+                          </button>
+                        </div>
                       </div>
 
-                      <div className="grid grid-cols-3 gap-2">
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                         <div>
                           <label className="block text-[10.5px] font-semibold text-slate-600 mb-1">
                             Email Col <span className="text-red-600">*</span>
@@ -1046,13 +1467,34 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                         </div>
                         <div>
                           <label className="block text-[10.5px] font-semibold text-slate-600 mb-1">
-                            Name Col
+                            First / Full Name
                           </label>
                           <select
                             value={fileMapping.nameCol ?? -1}
                             onChange={(e) => {
                               const val = Number(e.target.value);
                               setFileMapping((m) => ({ ...m, nameCol: val >= 0 ? val : null }));
+                            }}
+                            className="w-full h-7 px-1.5 text-[11px] border border-slate-300 rounded bg-white"
+                          >
+                            <option value={-1}>None</option>
+                            {Array.from({ length: maxColumns }).map((_, idx) => (
+                              <option key={idx} value={idx}>
+                                Col {idx + 1}
+                                {fileMapping.hasHeader && fileRows[0]?.[idx] ? ` (${fileRows[0][idx]})` : ''}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block text-[10.5px] font-semibold text-slate-600 mb-1">
+                            Last Name Col
+                          </label>
+                          <select
+                            value={fileMapping.lastNameCol ?? -1}
+                            onChange={(e) => {
+                              const val = Number(e.target.value);
+                              setFileMapping((m) => ({ ...m, lastNameCol: val >= 0 ? val : null }));
                             }}
                             className="w-full h-7 px-1.5 text-[11px] border border-slate-300 rounded bg-white"
                           >
@@ -1435,7 +1877,24 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                   Sends exclusively from <code>mail.departmentofworkforceservices.com.ng</code> with HMAC-SHA256 RFC-8058 one-click unsubscribe headers.
                 </p>
               </div>
-              <div className="flex items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={handleLoadClaimTemplate}
+                  className="inline-flex items-center gap-1 text-[11px] font-semibold px-2.5 py-0.5 rounded border border-blue-200 bg-blue-50 text-[#0F2A44] hover:bg-blue-100"
+                >
+                  <span>Load Benefit Notice Template</span>
+                </button>
+                {onCopySenderLink && (
+                  <button
+                    type="button"
+                    onClick={onCopySenderLink}
+                    className="inline-flex items-center gap-1 text-[11px] font-semibold px-2.5 py-0.5 rounded border border-slate-300 bg-white text-[#0F2A44] hover:bg-slate-50"
+                  >
+                    <Copy className="w-3 h-3" />
+                    <span>Share Sender Link</span>
+                  </button>
+                )}
                 <span
                   className={`text-[11px] font-semibold px-2 py-0.5 rounded border ${
                     resendConfigured
@@ -1562,6 +2021,106 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                   <option value={1500}>Conservative (100 / 1.5s)</option>
                 </select>
               </div>
+            </div>
+
+            {/* Delivery Mode: Immediate Broadcast vs Drip Queue Schedule */}
+            <div className="rounded-md border border-slate-200 bg-slate-50 p-3 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-[11.5px] font-bold text-slate-900 flex items-center gap-1.5">
+                  <Clock className="w-3.5 h-3.5 text-[#0F2A44]" />
+                  <span>Delivery Schedule</span>
+                </div>
+                <div className="inline-grid grid-cols-2 gap-1 p-0.5 bg-slate-200/80 rounded text-[11px] font-semibold">
+                  <button
+                    type="button"
+                    onClick={() => setDeliveryMode('instant')}
+                    className={`px-2.5 py-1 rounded ${
+                      deliveryMode === 'instant' ? 'bg-white text-[#0F2A44]' : 'text-slate-600'
+                    }`}
+                  >
+                    Send All Now
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDeliveryMode('drip')}
+                    className={`px-2.5 py-1 rounded ${
+                      deliveryMode === 'drip' ? 'bg-white text-[#0F2A44]' : 'text-slate-600'
+                    }`}
+                  >
+                    Drip Queue Schedule
+                  </button>
+                </div>
+              </div>
+
+              {deliveryMode === 'drip' && (
+                <div className="space-y-2.5 pt-1 border-t border-slate-200">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                    <div>
+                      <label htmlFor="drip-wave-size" className="block text-[11px] font-semibold text-slate-700 mb-1">
+                        Emails per Wave
+                      </label>
+                      <select
+                        id="drip-wave-size"
+                        value={dripWaveSize}
+                        onChange={(e) => setDripWaveSize(Number(e.target.value))}
+                        className="w-full h-8 px-2 text-xs bg-white border border-slate-300 rounded"
+                      >
+                        <option value={25}>25 / wave (Warmup)</option>
+                        <option value={50}>50 / wave (Recommended)</option>
+                        <option value={100}>100 / wave</option>
+                        <option value={250}>250 / wave</option>
+                        <option value={500}>500 / wave</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label htmlFor="drip-interval" className="block text-[11px] font-semibold text-slate-700 mb-1">
+                        Wait Between Waves
+                      </label>
+                      <select
+                        id="drip-interval"
+                        value={dripIntervalMinutes}
+                        onChange={(e) => setDripIntervalMinutes(Number(e.target.value))}
+                        className="w-full h-8 px-2 text-xs bg-white border border-slate-300 rounded"
+                      >
+                        <option value={15}>Every 15 minutes</option>
+                        <option value={30}>Every 30 minutes</option>
+                        <option value={60}>Every 1 hour</option>
+                        <option value={180}>Every 3 hours</option>
+                        <option value={360}>Every 6 hours</option>
+                        <option value={1440}>Every 24 hours (Daily)</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label htmlFor="drip-start-delay" className="block text-[11px] font-semibold text-slate-700 mb-1">
+                        First Wave Starts
+                      </label>
+                      <select
+                        id="drip-start-delay"
+                        value={dripStartDelayMinutes}
+                        onChange={(e) => setDripStartDelayMinutes(Number(e.target.value))}
+                        className="w-full h-8 px-2 text-xs bg-white border border-slate-300 rounded"
+                      >
+                        <option value={0}>Immediately (Wave 1 now)</option>
+                        <option value={15}>In 15 minutes</option>
+                        <option value={60}>In 1 hour</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div className="text-[11px] text-slate-700 bg-white border border-slate-200 rounded px-2.5 py-2 flex flex-wrap items-center justify-between gap-2">
+                    <span>
+                      Plan: <strong>{dripScheduleSummary.waveCount}</strong> wave
+                      {dripScheduleSummary.waveCount === 1 ? '' : 's'} of{' '}
+                      <strong>{dripScheduleSummary.effectiveWaveSize}</strong> (~
+                      {dripScheduleSummary.dailyRateEstimate.toLocaleString()}/day pacing)
+                    </span>
+                    <span className="text-slate-500">
+                      {dripScheduleSummary.waveCount > 0
+                        ? `Est. finish: ${new Date(dripScheduleSummary.estimatedCompletionIso).toLocaleString()}`
+                        : 'Add active subscribers to preview completion time'}
+                    </span>
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Subject & Preheader */}
@@ -1691,19 +2250,37 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
               </div>
             )}
 
+            {composerStatus && (
+              <div
+                role="status"
+                className={`px-3 py-2.5 rounded-md border text-xs font-medium ${
+                  composerStatus.tone === 'success'
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                    : composerStatus.tone === 'error'
+                    ? 'bg-red-50 border-red-200 text-red-700'
+                    : 'bg-blue-50 border-blue-200 text-[#0F2A44]'
+                }`}
+              >
+                {composerStatus.text}
+              </div>
+            )}
+
             {/* Action Buttons: Send Test to Myself & Launch Broadcast */}
             <div className="pt-2 border-t border-slate-200 flex flex-col sm:flex-row sm:items-end justify-between gap-3">
               <div className="flex items-end gap-2 flex-1">
                 <div className="flex-1">
                   <label htmlFor="cmp-test-email" className="block text-[11px] font-semibold text-slate-700 mb-1">
-                    Test Inbox Address(es)
+                    Test Inbox Address(es) — up to 5 real emails (comma-separated)
                   </label>
                   <input
                     id="cmp-test-email"
                     type="text"
                     value={testEmailInput}
-                    onChange={(e) => setTestEmailInput(e.target.value)}
-                    placeholder="you@gmail.com, hello@departmentofworkforceservices.com.ng"
+                    onChange={(e) => {
+                      setTestEmailTouched(true);
+                      setTestEmailInput(e.target.value);
+                    }}
+                    placeholder="email1@gmail.com, email2@outlook.com, email3@yahoo.com..."
                     className="w-full h-8.5 px-2.5 text-xs border border-slate-300 rounded focus:outline-none focus:border-[#0F2A44]"
                   />
                 </div>
@@ -1711,30 +2288,64 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                   type="button"
                   disabled={isSending || !subdomainCheck.ok}
                   onClick={handleSendTest}
-                  className="h-8.5 px-3 text-[11.5px] font-semibold rounded border border-slate-300 bg-white text-slate-800 hover:bg-slate-50 whitespace-nowrap"
+                  className="h-8.5 px-3 text-[11.5px] font-semibold rounded border border-slate-300 bg-white text-slate-800 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
                 >
                   <Mail className="w-3.5 h-3.5 inline mr-1" />
-                  Send test to myself
+                  {isSending && sendingMode === 'test' ? 'Sending test...' : 'Send Test (up to 5)'}
                 </button>
               </div>
 
-              <button
-                type="button"
-                disabled={
-                  isSending ||
-                  targetAudienceCount === 0 ||
-                  !subdomainCheck.ok ||
-                  (targetAudienceCount > 500 &&
-                    largeSendConfirmText.trim().toUpperCase() !== `SEND ${targetAudienceCount}`)
-                }
-                onClick={handleBulkBroadcast}
-                className="h-9 px-4 text-xs font-semibold rounded bg-[#0F2A44] text-white hover:bg-[#163b5f] disabled:opacity-50 whitespace-nowrap"
-              >
-                {isSending
-                  ? 'Sending Batches...'
-                  : `Send Campaign (${targetAudienceCount} Active)`}
-              </button>
+              {deliveryMode === 'drip' ? (
+                <button
+                  type="button"
+                  disabled={
+                    isSending ||
+                    targetAudienceCount === 0 ||
+                    !subdomainCheck.ok ||
+                    (targetAudienceCount > 500 &&
+                      largeSendConfirmText.trim().toUpperCase() !== `SEND ${targetAudienceCount}`)
+                  }
+                  onClick={handleScheduleDrip}
+                  className="h-9 px-4 text-xs font-semibold rounded bg-[#0F2A44] text-white hover:bg-[#163b5f] disabled:opacity-50 whitespace-nowrap"
+                >
+                  {isSending && sendingMode === 'drip'
+                    ? 'Queuing Drip...'
+                    : `Schedule Drip Queue (${targetAudienceCount} Active)`}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={
+                    isSending ||
+                    targetAudienceCount === 0 ||
+                    !subdomainCheck.ok ||
+                    (targetAudienceCount > 500 &&
+                      largeSendConfirmText.trim().toUpperCase() !== `SEND ${targetAudienceCount}`)
+                  }
+                  onClick={handleBulkBroadcast}
+                  className="h-9 px-4 text-xs font-semibold rounded bg-[#0F2A44] text-white hover:bg-[#163b5f] disabled:opacity-50 whitespace-nowrap"
+                >
+                  {isSending && sendingMode === 'broadcast'
+                    ? 'Sending Batches...'
+                    : `Send Campaign (${targetAudienceCount} Active)`}
+                </button>
+              )}
             </div>
+
+            {(!resendConfigured || targetAudienceCount === 0) && (
+              <div className="text-[11px] text-slate-600 space-y-1">
+                {!resendConfigured && (
+                  <p className="text-amber-800">
+                    Server does not detect <code>RESEND_API_KEY</code> yet. Add it in server Secrets (or Cloudflare Pages Environment Variables if deployed on Cloudflare Pages) and restart/redeploy.
+                  </p>
+                )}
+                {targetAudienceCount === 0 && (
+                  <p>
+                    Bulk <strong>Send Campaign</strong> activates after adding or importing at least 1 active subscriber on the left. You can still use <strong>Send test to myself</strong> anytime.
+                  </p>
+                )}
+              </div>
+            )}
           </section>
 
           {/* RESPONSIVE EMAIL TEMPLATE LIVE PREVIEW (DESKTOP 600px / MOBILE 320px / PLAIN TEXT) */}
@@ -1883,8 +2494,284 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
               </div>
             )}
           </section>
+
+          {/* ANTI-SPAM COMPLIANCE & DELIVERABILITY CHECKLIST + LIVE DRAFT INSPECTOR */}
+          <section className="bg-white border border-slate-200 rounded-lg p-4 space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <h3 className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
+                  <ShieldCheck className="w-4 h-4 text-[#0F2A44]" />
+                  <span>Anti-Spam Compliance &amp; Deliverability Checklist</span>
+                </h3>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  Live pre-send spam inspection for your current draft plus DMARC, SPF, DKIM, and warm-up rules.
+                </p>
+              </div>
+              <span
+                className={`text-[11px] font-bold px-2.5 py-0.5 rounded border tabular-nums ${
+                  liveSpamInspection.status === 'pass'
+                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                    : liveSpamInspection.status === 'warn'
+                    ? 'bg-amber-50 text-amber-800 border-amber-200'
+                    : 'bg-red-50 text-red-700 border-red-200'
+                }`}
+              >
+                Draft Health: {liveSpamInspection.score}/100 (
+                {liveSpamInspection.status === 'pass'
+                  ? 'Spam-Safe'
+                  : liveSpamInspection.status === 'warn'
+                  ? 'Review Notices'
+                  : 'Fix Before Sending'}
+                )
+              </span>
+            </div>
+
+            {/* Live Pre-Send Draft Content Inspector */}
+            <div className="rounded-md border border-slate-200 bg-slate-50/70 p-3 space-y-2 text-[11px]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-bold text-slate-800">Live Pre-Send Content &amp; Link Inspector</span>
+                <button
+                  type="button"
+                  onClick={handleLoadClaimTemplate}
+                  className="text-[11px] font-semibold text-[#0F2A44] hover:underline"
+                >
+                  Apply Spam-Safe Benefit Notice Template
+                </button>
+              </div>
+
+              {liveSpamInspection.warnings.length === 0 ? (
+                <div className="flex items-start gap-2 rounded bg-emerald-50 border border-emerald-200 px-2.5 py-2 text-emerald-900">
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
+                  <span>
+                    No spam-filter triggers found in your subject, preheader, body copy, links, or footer. Safe to send.
+                  </span>
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  {liveSpamInspection.warnings.map((w) => (
+                    <div
+                      key={w.code}
+                      className={`rounded border px-2.5 py-1.5 space-y-0.5 ${
+                        w.level === 'fail'
+                          ? 'bg-red-50 border-red-200 text-red-900'
+                          : 'bg-amber-50 border-amber-200 text-amber-950'
+                      }`}
+                    >
+                      <div className="font-semibold flex items-center gap-1.5">
+                        {w.level === 'fail' ? (
+                          <XCircle className="w-3.5 h-3.5 text-red-600 shrink-0" />
+                        ) : (
+                          <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                        )}
+                        <span>{w.message}</span>
+                      </div>
+                      <div className="text-[10.5px] opacity-90 pl-5">Fix: {w.fix}</div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="flex flex-wrap gap-1.5 pt-1">
+                {liveSpamInspection.checksPassed.map((item) => (
+                  <span
+                    key={item}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white border border-slate-200 text-[10.5px] text-slate-700"
+                  >
+                    <Check className="w-3 h-3 text-emerald-600" />
+                    <span>{item}</span>
+                  </span>
+                ))}
+              </div>
+            </div>
+
+            {/* DNS Authentication + Organic Engagement Grid */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-[11px]">
+              <div className="border border-slate-200 rounded-md p-3 space-y-2">
+                <div className="font-bold text-slate-900">Authentication Rules (SPF, DKIM, DMARC)</div>
+                <ul className="space-y-1.5 text-slate-600 leading-relaxed">
+                  <li>
+                    <strong className="text-slate-800">SPF Isolation:</strong> Keep one{' '}
+                    <code>v=spf1</code> record on <code>send.mail.departmentofworkforceservices.com.ng</code>{' '}
+                    and one separate SPF on your root domain. Duplicate SPF records on the same host fail checks.
+                  </li>
+                  <li>
+                    <strong className="text-slate-800">DKIM Active:</strong> Maintain{' '}
+                    <code>resend._domainkey.mail.departmentofworkforceservices.com.ng</code> with Cloudflare Proxy{' '}
+                    <strong>OFF (DNS Only)</strong>.
+                  </li>
+                  <li>
+                    <strong className="text-slate-800">DMARC Progression:</strong> Keep{' '}
+                    <code>_dmarc.departmentofworkforceservices.com.ng</code> at <code>p=none</code> during initial
+                    warm-up, then upgrade to <code>p=quarantine</code> / <code>p=reject</code> once tests pass cleanly.
+                  </li>
+                </ul>
+              </div>
+
+              <div className="border border-slate-200 rounded-md p-3 space-y-2">
+                <div className="font-bold text-slate-900">Organic Engagement &amp; 10k+ Wave Scaling</div>
+                <ul className="space-y-1.5 text-slate-600 leading-relaxed">
+                  <li>
+                    <strong className="text-slate-800">Load &amp; Send by Waves:</strong> You can import 10,000+
+                    opt-in emails here (processed in 1,000-row batches), tag cohorts like{' '}
+                    <code>wave-1</code>, <code>wave-2</code>, and filter by tag in <strong>Target Audience</strong> to
+                    pace manual waves cleanly.
+                  </li>
+                  <li>
+                    <strong className="text-slate-800">Warm-Up Pacing:</strong> Ramp new domains gradually (50–100/day
+                    first, then 250–500/day, then 1,000+/day) using <em>Safe Warmup</em> throttling while keeping bounces
+                    under 2%.
+                  </li>
+                  <li>
+                    <strong className="text-slate-800">Two-Way Replies &amp; Hygiene:</strong> Keep{' '}
+                    <strong>Reply-To</strong> on <code>hello@departmentofworkforceservices.com.ng</code>, never remove
+                    RFC-8058 unsubscribe footers, and wire <code>/api/webhooks/resend</code> to auto-suppress bounces.
+                  </li>
+                </ul>
+              </div>
+            </div>
+          </section>
         </div>
       </div>
+
+      {/* SCHEDULED DRIP CAMPAIGN QUEUES */}
+      <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+        <div className="px-4 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 text-xs font-bold text-slate-900">
+            <Clock className="w-4 h-4 text-[#0F2A44]" />
+            <span>Scheduled Drip Queues ({dripCampaigns.length})</span>
+          </div>
+          <span className="text-[11px] text-slate-500">
+            Background scheduler checks due waves every 15s (live suppression re-checked before each wave)
+          </span>
+        </div>
+        {dripCampaigns.length === 0 ? (
+          <div className="p-5 text-center text-xs text-slate-500">
+            No drip queues scheduled yet. Switch <strong>Delivery Schedule</strong> above to{' '}
+            <strong>Drip Queue Schedule</strong> to pace large subscriber lists automatically.
+          </div>
+        ) : (
+          <div className="divide-y divide-slate-200">
+            {dripCampaigns.map((drip) => {
+              const processed = drip.sentCount + drip.failedCount + drip.skippedCount;
+              const pct = Math.min(
+                100,
+                Math.round((processed / Math.max(1, drip.totalRecipients)) * 100)
+              );
+              const isTerminal = drip.status === 'completed' || drip.status === 'cancelled';
+              const busy = dripActionBusyId === drip.id;
+              return (
+                <div key={drip.id} className="p-4 space-y-2 text-xs">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="space-y-0.5 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-bold text-slate-900">{drip.subject}</span>
+                        <span
+                          className={`px-2 py-0.5 text-[10.5px] font-semibold uppercase rounded border ${
+                            drip.status === 'completed'
+                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                              : drip.status === 'sending' || drip.status === 'scheduled'
+                              ? 'bg-blue-50 text-[#0F2A44] border-blue-200'
+                              : drip.status === 'paused'
+                              ? 'bg-amber-50 text-amber-800 border-amber-200'
+                              : 'bg-slate-100 text-slate-600 border-slate-200'
+                          }`}
+                        >
+                          {drip.status}
+                        </span>
+                        {drip.audienceTag && (
+                          <span className="px-1.5 py-0.5 text-[10px] rounded bg-slate-100 text-slate-600">
+                            #{drip.audienceTag}
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[11px] text-slate-600 flex flex-wrap items-center gap-x-3 gap-y-0.5">
+                        <span>
+                          Cadence: <strong>{drip.waveSize}</strong> emails /{' '}
+                          <strong>{drip.intervalMinutes}m</strong>
+                        </span>
+                        <span>Waves completed: {drip.wavesCompleted}</span>
+                        {drip.nextRunAt && drip.status === 'scheduled' && (
+                          <span>Next wave: {new Date(drip.nextRunAt).toLocaleString()}</span>
+                        )}
+                      </div>
+                    </div>
+
+                    {!isTerminal && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={busy || drip.queuedCount === 0}
+                          onClick={() => handleDripControlAction(drip.id, 'run-now')}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded border border-blue-200 bg-blue-50 text-[#0F2A44] hover:bg-blue-100 disabled:opacity-50"
+                        >
+                          <Send className="w-3 h-3" />
+                          <span>Run Next Wave</span>
+                        </button>
+                        {drip.status === 'paused' ? (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => handleDripControlAction(drip.id, 'resume')}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 disabled:opacity-50"
+                          >
+                            <Play className="w-3 h-3" />
+                            <span>Resume</span>
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => handleDripControlAction(drip.id, 'pause')}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded border border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100 disabled:opacity-50"
+                          >
+                            <Pause className="w-3 h-3" />
+                            <span>Pause</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => handleDripControlAction(drip.id, 'cancel')}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded border border-red-200 bg-red-50 text-red-700 hover:bg-red-100 disabled:opacity-50"
+                        >
+                          <XCircle className="w-3 h-3" />
+                          <span>Cancel</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap justify-between text-[11px] tabular-nums text-slate-600">
+                      <span>
+                        <strong className="text-emerald-700">{drip.sentCount}</strong> sent ·{' '}
+                        <strong>{drip.queuedCount}</strong> queued
+                        {drip.failedCount > 0 ? ` · ${drip.failedCount} failed` : ''}
+                        {drip.skippedCount > 0 ? ` · ${drip.skippedCount} skipped` : ''}
+                      </span>
+                      <span>
+                        {processed} / {drip.totalRecipients} ({pct}%)
+                      </span>
+                    </div>
+                    <div className="w-full h-1.5 bg-slate-100 rounded-full overflow-hidden">
+                      <div
+                        className="h-full bg-[#0F2A44] transition-all"
+                        style={{ width: `${pct}%` }}
+                      />
+                    </div>
+                  </div>
+
+                  {drip.lastError && (
+                    <div className="text-[11px] text-red-700 bg-red-50 border border-red-200 rounded px-2.5 py-1">
+                      Last wave notice: {drip.lastError}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
 
       {/* SENT CAMPAIGNS & DELIVERY LOGS */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
@@ -1987,26 +2874,76 @@ const ImportPreviewTable: React.FC<ImportPreviewTableProps> = ({
   progressText,
   onCommit,
 }) => {
-  const first20 = plan.previewRows.slice(0, 20);
+  const [statusFilter, setStatusFilter] = useState<
+    'all' | 'ready' | 'duplicates' | 'suppressed' | 'invalid'
+  >('all');
+
+  const duplicateCount = plan.counts.duplicateInBatch + plan.counts.alreadySubscribed;
+  const filteredRows = useMemo(() => {
+    if (statusFilter === 'all') return plan.previewRows;
+    if (statusFilter === 'duplicates') {
+      return plan.previewRows.filter(
+        (r) => r.status === 'duplicate_in_batch' || r.status === 'already_subscribed'
+      );
+    }
+    return plan.previewRows.filter((r) => r.status === statusFilter);
+  }, [plan.previewRows, statusFilter]);
+
+  const visibleRows = filteredRows.slice(0, 50);
+
   return (
     <div className="space-y-2.5">
-      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] bg-slate-50 border border-slate-200 rounded px-2.5 py-1.5">
-        <div className="flex flex-wrap gap-2">
-          <span className="text-emerald-700 font-semibold">Ready: {plan.counts.ready}</span>
-          <span className="text-slate-600">Duplicates: {plan.counts.duplicateInBatch + plan.counts.alreadySubscribed}</span>
-          <span className="text-red-700">Suppressed: {plan.counts.suppressed}</span>
-          <span className="text-amber-800">Invalid: {plan.counts.invalid}</span>
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] bg-slate-50 border border-slate-200 rounded px-2.5 py-2">
+        <div className="flex flex-wrap items-center gap-1">
+          {[
+            { id: 'all', label: `All (${plan.counts.totalRows})`, cls: 'text-slate-700' },
+            { id: 'ready', label: `Ready (${plan.counts.ready})`, cls: 'text-emerald-700' },
+            { id: 'duplicates', label: `Duplicates (${duplicateCount})`, cls: 'text-slate-600' },
+            { id: 'suppressed', label: `Suppressed (${plan.counts.suppressed})`, cls: 'text-red-700' },
+            { id: 'invalid', label: `Invalid (${plan.counts.invalid})`, cls: 'text-amber-800' },
+          ].map((pill) => (
+            <button
+              key={pill.id}
+              type="button"
+              onClick={() => setStatusFilter(pill.id as typeof statusFilter)}
+              className={`px-2 py-0.5 rounded font-semibold border transition-colors ${
+                statusFilter === pill.id
+                  ? 'bg-white border-slate-400 shadow-2xs ' + pill.cls
+                  : 'bg-transparent border-transparent hover:bg-white/70 ' + pill.cls
+              }`}
+            >
+              {pill.label}
+            </button>
+          ))}
         </div>
-        <button
-          type="button"
-          disabled={isImporting || (plan.counts.ready === 0 && plan.counts.invalid === 0)}
-          onClick={onCommit}
-          className="px-2.5 py-1 rounded bg-[#0F2A44] text-white font-semibold hover:bg-[#163b5f] disabled:opacity-50"
-        >
-          {isImporting
-            ? progressText || 'Importing...'
-            : `Commit ${plan.counts.ready} Ready Contact${plan.counts.ready === 1 ? '' : 's'}`}
-        </button>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          {plan.rejectedRows.length > 0 && (
+            <button
+              type="button"
+              onClick={() =>
+                triggerCsvDownload(
+                  `rejected-import-rows-${new Date().toISOString().slice(0, 10)}.csv`,
+                  buildRejectedImportCsv(plan.rejectedRows)
+                )
+              }
+              className="inline-flex items-center gap-1 px-2 py-1 rounded border border-amber-300 bg-amber-50 text-amber-900 font-semibold hover:bg-amber-100"
+            >
+              <Download className="w-3 h-3" />
+              <span>Rejected CSV ({plan.rejectedRows.length})</span>
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={isImporting || plan.counts.ready === 0}
+            onClick={onCommit}
+            className="px-2.5 py-1 rounded bg-[#0F2A44] text-white font-semibold hover:bg-[#163b5f] disabled:opacity-50"
+          >
+            {isImporting
+              ? progressText || 'Importing...'
+              : `Import ${plan.counts.ready} Valid Contact${plan.counts.ready === 1 ? '' : 's'}`}
+          </button>
+        </div>
       </div>
 
       <div className="border border-slate-200 rounded overflow-x-auto max-h-56 overflow-y-auto">
@@ -2016,35 +2953,51 @@ const ImportPreviewTable: React.FC<ImportPreviewTableProps> = ({
               <th className="py-1.5 px-2">#</th>
               <th className="py-1.5 px-2">Email</th>
               <th className="py-1.5 px-2">Name</th>
-              <th className="py-1.5 px-2">Status</th>
+              <th className="py-1.5 px-2">Status &amp; Check</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100">
-            {first20.map((row) => {
-              const badge = PREVIEW_ROW_BADGE[row.status];
-              return (
-                <tr key={row.rowNumber}>
-                  <td className="py-1.5 px-2 text-slate-400 tabular-nums">{row.rowNumber}</td>
-                  <td className="py-1.5 px-2 font-mono text-slate-900 truncate max-w-[160px]">
-                    {row.email || row.rawEmail || '—'}
-                  </td>
-                  <td className="py-1.5 px-2 text-slate-600 truncate max-w-[100px]">{row.name || '—'}</td>
-                  <td className="py-1.5 px-2">
-                    <span className={`px-1.5 py-0.5 text-[10px] font-semibold rounded border ${badge.cls}`}>
-                      {badge.label}
-                    </span>
-                  </td>
-                </tr>
-              );
-            })}
+            {visibleRows.length === 0 ? (
+              <tr>
+                <td colSpan={4} className="py-4 text-center text-slate-500">
+                  No rows match the selected filter.
+                </td>
+              </tr>
+            ) : (
+              visibleRows.map((row) => {
+                const badge = PREVIEW_ROW_BADGE[row.status];
+                return (
+                  <tr key={`${row.rowNumber}-${row.rawEmail}`}>
+                    <td className="py-1.5 px-2 text-slate-400 tabular-nums">{row.rowNumber}</td>
+                    <td className="py-1.5 px-2 font-mono text-slate-900 truncate max-w-[160px]">
+                      {row.email || row.rawEmail || '—'}
+                    </td>
+                    <td className="py-1.5 px-2 text-slate-600 truncate max-w-[100px]">{row.name || '—'}</td>
+                    <td className="py-1.5 px-2">
+                      <div className="flex items-center gap-1.5">
+                        <span className={`px-1.5 py-0.5 text-[10px] font-semibold rounded border ${badge.cls}`}>
+                          {badge.label}
+                        </span>
+                        {row.status !== 'ready' && (
+                          <span className="text-[10px] text-slate-500 truncate max-w-[140px]" title={row.reason}>
+                            {row.reason}
+                          </span>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })
+            )}
           </tbody>
         </table>
       </div>
-      {plan.previewRows.length > 20 && (
+      {filteredRows.length > 50 && (
         <p className="text-[10.5px] text-slate-500">
-          Showing first 20 of {plan.previewRows.length} parsed rows.
+          Showing first 50 of {filteredRows.length} matching rows.
         </p>
       )}
     </div>
   );
 };
+
