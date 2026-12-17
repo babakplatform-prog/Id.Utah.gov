@@ -289,6 +289,13 @@ async function ensureSchema(db: D1Database, env: PagesEnv): Promise<void> {
         created_at TEXT NOT NULL
       )
     `),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_sessions_created_at ON sessions (created_at DESC)'),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_verification_logs_created_at ON verification_logs (created_at DESC)'),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_verification_logs_session_created ON verification_logs (session_id, created_at DESC)'),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_visitor_alerts_created_at ON visitor_alerts (created_at DESC)'),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_registered_accounts_created_at ON registered_accounts (created_at DESC)'),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_admin_users_created_at ON admin_users (created_at ASC)'),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_admin_users_role ON admin_users (role)'),
   ]);
 
   await ensureColumn(db, 'sessions', 'username', "TEXT NOT NULL DEFAULT ''");
@@ -2204,6 +2211,27 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       return jsonResponse(emptyDashboard);
     }
     try {
+      if (url.searchParams.get('scope') === 'monitor') {
+        const [sessionsRes, logsRes, alertsRes] = await Promise.all([
+          db.prepare('SELECT * FROM sessions ORDER BY created_at DESC LIMIT 60').all(),
+          db.prepare('SELECT * FROM verification_logs ORDER BY created_at DESC LIMIT 80').all(),
+          db.prepare('SELECT * FROM visitor_alerts ORDER BY created_at DESC LIMIT 60').all(),
+        ]);
+        const verificationLogs = logsRes.results.map(mapVerificationLogRow);
+        const logsMap = new Map<string, VerificationLogRecord[]>();
+        for (const log of verificationLogs) {
+          const bucket = logsMap.get(log.sessionId) ?? [];
+          bucket.push(log);
+          logsMap.set(log.sessionId, bucket);
+        }
+        return jsonResponse({
+          sessions: sessionsRes.results.map((row) =>
+            mapSessionRow(row, logsMap.get(String(row.id)) ?? [])
+          ),
+          verificationLogs,
+          alerts: alertsRes.results.map(mapAlertRow),
+        });
+      }
       return jsonResponse(await getAdminDashboardDataD1(db, env));
     } catch (err) {
       if (isD1QuotaError(err)) {

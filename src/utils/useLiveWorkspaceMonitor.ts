@@ -118,9 +118,12 @@ export function useLiveWorkspaceMonitor({
       setActiveVisitorsCount(ips.size);
     };
 
+    const quotaPausedRef = { current: false };
+
     const pollDashboardEvents = async () => {
+      if (quotaPausedRef.current) return;
       try {
-        const res = await fetch(apiUrl('/api/admin/dashboard'), {
+        const res = await fetch(apiUrl('/api/admin/dashboard?scope=monitor'), {
           headers: { Authorization: `Bearer ${adminToken}` },
         });
         if (!active || !res.ok) return;
@@ -128,8 +131,13 @@ export function useLiveWorkspaceMonitor({
           alerts?: VisitorAlertRecord[];
           verificationLogs?: VerificationLogRecord[];
           sessions?: ClaimantSessionRecord[];
+          d1QuotaExceeded?: boolean;
         }>(res);
         if (!active || !parsed.ok) return;
+        if (parsed.data.d1QuotaExceeded) {
+          quotaPausedRef.current = true;
+          return;
+        }
 
         const alerts = parsed.data.alerts || [];
         const logs = parsed.data.verificationLogs || [];
@@ -205,6 +213,7 @@ export function useLiveWorkspaceMonitor({
     };
 
     const connectSse = async () => {
+      let isCloudflareMode = false;
       try {
         const res = await fetch(apiUrl('/api/admin/stream'), {
           headers: { Authorization: `Bearer ${adminToken}` },
@@ -233,7 +242,19 @@ export function useLiveWorkspaceMonitor({
               }
             }
             if (dataLines.length > 0) {
-              handleSseFrame(eventName, dataLines.join('\n'));
+              const payloadStr = dataLines.join('\n');
+              if (eventName === 'connected') {
+                try {
+                  const meta = JSON.parse(payloadStr) as { mode?: string };
+                  if (meta.mode === 'cloudflare') {
+                    isCloudflareMode = true;
+                  }
+                } catch {
+                  // Ignore malformed connected event
+                }
+              } else {
+                handleSseFrame(eventName, payloadStr);
+              }
             }
             boundary = buffer.indexOf('\n\n');
           }
@@ -241,10 +262,11 @@ export function useLiveWorkspaceMonitor({
       } catch {
         // Polling fallback handles Cloudflare Pages & temporary disconnects
       }
-      if (active && !sseController.signal.aborted) {
+      // On Cloudflare Pages, /api/admin/stream sends one connected event and closes intentionally; do not reconnect in a loop.
+      if (active && !sseController.signal.aborted && !isCloudflareMode) {
         reconnectTimer = window.setTimeout(() => {
           if (active) void connectSse();
-        }, 10000);
+        }, 15000);
       }
     };
 
@@ -255,7 +277,7 @@ export function useLiveWorkspaceMonitor({
     const pollInterval = window.setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
       void pollDashboardEvents();
-    }, 60000);
+    }, 180000);
 
     return () => {
       active = false;

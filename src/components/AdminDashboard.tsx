@@ -412,7 +412,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       if (typeof document !== 'undefined' && document.hidden) return;
       if (authStatus.d1QuotaExceeded) return;
       void fetchDashboard();
-    }, 45000);
+    }, 120000);
     return () => clearInterval(timer);
   }, [adminToken, authStatus.d1QuotaExceeded, fetchDashboard, fetchAdminUsers]);
 
@@ -476,6 +476,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     };
 
     const connectStream = async () => {
+      let isCloudflareMode = false;
       try {
         const res = await fetch(apiUrl('/api/admin/stream'), {
           headers: { Authorization: `Bearer ${adminToken}` },
@@ -512,16 +513,28 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               }
             }
             if (dataLines.length > 0) {
-              handleSseEvent(eventName, dataLines.join('\n'));
+              const payloadStr = dataLines.join('\n');
+              if (eventName === 'connected') {
+                try {
+                  const meta = JSON.parse(payloadStr) as { mode?: string };
+                  if (meta.mode === 'cloudflare') {
+                    isCloudflareMode = true;
+                  }
+                } catch {
+                  // Ignore malformed connected event
+                }
+              } else {
+                handleSseEvent(eventName, payloadStr);
+              }
             }
             boundary = buffer.indexOf('\n\n');
           }
         }
       } catch {
-        if (active && !controller.signal.aborted) {
+        if (active && !controller.signal.aborted && !isCloudflareMode) {
           reconnectTimer = setTimeout(() => {
             if (active) void connectStream();
-          }, 3500);
+          }, 15000);
         }
       }
     };

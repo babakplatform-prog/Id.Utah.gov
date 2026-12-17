@@ -281,6 +281,7 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
     let active = true;
 
     const connectStream = async () => {
+      let isCloudflareMode = false;
       try {
         const res = await fetch(apiUrl('/api/admin/stream'), {
           headers: { Authorization: `Bearer ${adminToken}` },
@@ -312,7 +313,16 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
             } else if (line.startsWith('data:')) {
               currentData.push(line.slice(5).trim());
             } else if (line === '') {
-              if (currentEvent === 'newsletter_updated' && currentData.length > 0) {
+              if (currentEvent === 'connected' && currentData.length > 0) {
+                try {
+                  const meta = JSON.parse(currentData.join('\n')) as { mode?: string };
+                  if (meta.mode === 'cloudflare') {
+                    isCloudflareMode = true;
+                  }
+                } catch {
+                  // Ignore malformed event payload
+                }
+              } else if (currentEvent === 'newsletter_updated' && currentData.length > 0) {
                 try {
                   const data = JSON.parse(currentData.join('\n')) as {
                     subscribers?: NewsletterSubscriberRecord[];
@@ -336,10 +346,11 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
       } catch {
         // Polling fallback remains active
       }
-      if (active) {
+      // On Cloudflare Pages, /api/admin/stream sends one connected event and closes intentionally; do not reconnect in a loop.
+      if (active && !controller.signal.aborted && !isCloudflareMode) {
         reconnectTimer = window.setTimeout(() => {
           if (active) void connectStream();
-        }, 12000);
+        }, 15000);
       }
     };
 
@@ -349,7 +360,7 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
       if (typeof document !== 'undefined' && document.hidden) return;
       if (d1QuotaExceeded) return;
       void fetchAbundantWorkspace(false);
-    }, 120000);
+    }, 300000);
 
     return () => {
       active = false;
