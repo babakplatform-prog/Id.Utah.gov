@@ -12,11 +12,13 @@ import {
   Eye,
   FileSpreadsheet,
   Link2,
+  Lock,
   Mail,
   Monitor,
   Pause,
   Play,
   RefreshCw,
+  RotateCcw,
   Search,
   Send,
   Settings2,
@@ -24,6 +26,7 @@ import {
   Smartphone,
   Sparkles,
   Trash2,
+  Unlock,
   Upload,
   UserPlus,
   XCircle,
@@ -330,10 +333,13 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
   const [largeSendConfirmText, setLargeSendConfirmText] = useState('');
   const [isSending, setIsSending] = useState(false);
   const [sendingMode, setSendingMode] = useState<'test' | 'broadcast' | 'drip' | null>(null);
+  const [cmsSafeMode, setCmsSafeMode] = useState(true);
   const [composerStatus, setComposerStatus] = useState<{
+    id: number;
     text: string;
     tone: 'success' | 'error' | 'info';
   } | null>(null);
+  const composerStatusSeqRef = useRef(0);
   const [importActionStatus, setImportActionStatus] = useState<{
     text: string;
     tone: 'success' | 'error' | 'info';
@@ -363,7 +369,8 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
   };
 
   const reportComposerFeedback = (text: string, tone: 'success' | 'error' | 'info' = 'info') => {
-    setComposerStatus({ text, tone });
+    composerStatusSeqRef.current += 1;
+    setComposerStatus({ id: composerStatusSeqRef.current, text, tone });
     showStatusMessage(text, tone);
   };
 
@@ -545,6 +552,11 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
 
   const handleLoadClaimTemplate = () => {
     handleSelectComposerTemplate('benefit_status_update');
+  };
+
+  const handleResetToApprovedTemplate = () => {
+    const targetId = selectedTemplateId || EMAIL_COMPOSER_TEMPLATES[0]?.id || 'benefit_status_update';
+    handleSelectComposerTemplate(targetId);
   };
 
   // All unique tags across every subscriber (for Audience directory filter + filtered CSV export)
@@ -2282,6 +2294,32 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                 </select>
                 <button
                   type="button"
+                  onClick={() => setCmsSafeMode((v) => !v)}
+                  title={
+                    cmsSafeMode
+                      ? 'Technical headers, links & footer are locked so you can safely fix typos only. Click to unlock all fields.'
+                      : 'All advanced sender fields are unlocked. Click to return to Safe CMS Mode.'
+                  }
+                  className={`inline-flex items-center gap-1 text-[11px] font-semibold px-2.5 py-1 rounded-lg border transition-colors cursor-pointer whitespace-nowrap ${
+                    cmsSafeMode
+                      ? 'border-teal-300 dark:border-teal-800 bg-teal-50 dark:bg-teal-950/50 text-teal-800 dark:text-teal-300 hover:bg-teal-100 dark:hover:bg-teal-950/70'
+                      : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1623] text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800/60'
+                  }`}
+                >
+                  {cmsSafeMode ? (
+                    <>
+                      <Lock className="w-3 h-3 shrink-0" />
+                      <span>Safe CMS Mode</span>
+                    </>
+                  ) : (
+                    <>
+                      <Unlock className="w-3 h-3 shrink-0" />
+                      <span>Advanced Unlocked</span>
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
                   onClick={() => setPreviewModalOpen(true)}
                   className="inline-flex items-center gap-1 text-[11px] font-semibold px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1623] text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800/60 cursor-pointer"
                 >
@@ -2297,6 +2335,51 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                 >
                   {resendConfigured ? 'Resend Ready' : 'Missing RESEND_API_KEY'}
                 </span>
+              </div>
+            </div>
+
+            {/* Safe CMS Guard & Live Balanced Content Status */}
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900/60 px-3 py-2 text-[11.5px]">
+              <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 min-w-0">
+                {liveSpamInspection.warnings.length === 0 ? (
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-700 dark:text-emerald-400">
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                    <span>Balanced &amp; Spam-Free Copy</span>
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-amber-700 dark:text-amber-400">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                    <span>
+                      {liveSpamInspection.warnings.length} spam-check{' '}
+                      {liveSpamInspection.warnings.length === 1 ? 'item' : 'items'} to review below
+                    </span>
+                  </span>
+                )}
+                <span className="text-slate-300 dark:text-slate-700" aria-hidden="true">
+                  ·
+                </span>
+                <span className="text-slate-600 dark:text-slate-400">
+                  {cmsSafeMode
+                    ? 'Technical sender settings, links & footer are safely locked for quick typo edits.'
+                    : 'All technical headers, destination links & compliance fields are unlocked.'}
+                </span>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleResetToApprovedTemplate}
+                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-700 dark:text-slate-300 hover:text-teal-700 dark:hover:text-teal-400 cursor-pointer whitespace-nowrap"
+                >
+                  <RotateCcw className="w-3 h-3 shrink-0" />
+                  <span>Reset Copy</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCmsSafeMode((v) => !v)}
+                  className="text-[11px] font-semibold text-[#0066CC] dark:text-sky-400 hover:underline cursor-pointer whitespace-nowrap"
+                >
+                  {cmsSafeMode ? 'Unlock Advanced' : 'Lock Safe Mode'}
+                </button>
               </div>
             </div>
 
@@ -2347,7 +2430,8 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
               </div>
             </div>
 
-            {/* Collapsible Sender Identity & Pacing Summary Bar */}
+            {/* Collapsible Sender Identity & Pacing Summary Bar (shown when Advanced unlocked or subdomain needs attention) */}
+            {(!cmsSafeMode || !subdomainCheck.ok) && (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B101B] px-3 py-2 text-[11px]">
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-slate-600 dark:text-slate-300 min-w-0">
                 <span className="truncate">
@@ -2390,9 +2474,10 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                 )}
               </div>
             </div>
+            )}
 
             {/* Expandable Sender Identity, Template Style & Rate Limit */}
-            {(showSenderAdvanced || !subdomainCheck.ok) && (
+            {((!cmsSafeMode && showSenderAdvanced) || !subdomainCheck.ok) && (
               <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50 p-3 space-y-3">
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <div>
@@ -2655,7 +2740,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
             )}
 
             {/* Subject & Preheader */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className={`grid grid-cols-1 ${cmsSafeMode ? '' : 'sm:grid-cols-2'} gap-3`}>
               <div>
                 <label htmlFor="cmp-subject" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                   Subject Line / Hero Heading <span className="text-red-600 dark:text-red-400">*</span>
@@ -2671,60 +2756,66 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                   The main title displayed in the inbox list and at the top of the email.
                 </p>
               </div>
-              <div>
-                <label htmlFor="cmp-preheader" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                  Hidden Preheader Text (Inbox Snippet)
-                </label>
-                <input
-                  id="cmp-preheader"
-                  type="text"
-                  value={campPreviewText}
-                  onChange={(e) => setCampPreviewText(e.target.value)}
-                  className="w-full h-8.5 px-2.5 text-xs border border-slate-300 dark:border-slate-700 rounded focus:outline-none focus:border-[#0F2A44]"
-                />
-                <p className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-1">
-                  Short gray preview sentence shown next to the subject line in Gmail and Apple Mail.
-                </p>
-              </div>
+              {!cmsSafeMode && (
+                <div>
+                  <label htmlFor="cmp-preheader" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Hidden Preheader Text (Inbox Snippet)
+                  </label>
+                  <input
+                    id="cmp-preheader"
+                    type="text"
+                    value={campPreviewText}
+                    onChange={(e) => setCampPreviewText(e.target.value)}
+                    className="w-full h-8.5 px-2.5 text-xs border border-slate-300 dark:border-slate-700 rounded focus:outline-none focus:border-[#0F2A44]"
+                  />
+                  <p className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-1">
+                    Short gray preview sentence shown next to the subject line in Gmail and Apple Mail.
+                  </p>
+                </div>
+              )}
             </div>
 
             {/* Body & CTA + Merge Variable Chips */}
             <div className="space-y-1.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <label htmlFor="cmp-body" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300">
-                  Email Body Blocks (blank line creates new paragraph) <span className="text-red-600 dark:text-red-400">*</span>
+                  Email Body Copy (blank line creates new paragraph) <span className="text-red-600 dark:text-red-400">*</span>
                 </label>
-                <div className="flex flex-wrap items-center gap-1">
-                  <span className="text-[10px] font-semibold text-slate-500 dark:text-slate-400 mr-0.5 inline-flex items-center gap-1">
-                    <Sparkles className="w-3 h-3 text-[#C8A24A]" />
-                    Insert variable:
-                  </span>
-                  {EMAIL_TEMPLATE_VARIABLES.filter((v) => v.key !== 'unsubscribe_url' && v.key !== 'portal_url').map((v) => (
-                    <button
-                      key={v.key}
-                      type="button"
-                      title={`${v.description} (fallback: ${v.fallback})`}
-                      onClick={() => handleInsertVariableToken(v.token, 'body')}
-                      className="px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold bg-slate-100 dark:bg-slate-800/80 hover:bg-blue-50 text-slate-700 dark:text-slate-300 hover:text-[#0066CC] border border-slate-200 dark:border-slate-800 cursor-pointer"
-                    >
-                      {v.token}
-                    </button>
-                  ))}
-                </div>
+                {!cmsSafeMode && (
+                  <div className="flex flex-wrap items-center gap-1">
+                    <span className="text-[10px] font-semibold text-slate-500 dark:text-slate-400 mr-0.5 inline-flex items-center gap-1">
+                      <Sparkles className="w-3 h-3 text-[#C8A24A]" />
+                      Insert variable:
+                    </span>
+                    {EMAIL_TEMPLATE_VARIABLES.filter((v) => v.key !== 'unsubscribe_url' && v.key !== 'portal_url').map((v) => (
+                      <button
+                        key={v.key}
+                        type="button"
+                        title={`${v.description} (fallback: ${v.fallback})`}
+                        onClick={() => handleInsertVariableToken(v.token, 'body')}
+                        className="px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold bg-slate-100 dark:bg-slate-800/80 hover:bg-blue-50 text-slate-700 dark:text-slate-300 hover:text-[#0066CC] border border-slate-200 dark:border-slate-800 cursor-pointer"
+                      >
+                        {v.token}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
               <textarea
                 id="cmp-body"
-                rows={5}
+                rows={cmsSafeMode ? 6 : 5}
                 value={campBodyText}
                 onChange={(e) => setCampBodyText(e.target.value)}
                 className="w-full p-2.5 text-xs border border-slate-300 dark:border-slate-700 rounded focus:outline-none focus:border-[#0F2A44]"
               />
               <p className="text-[10.5px] text-slate-500 dark:text-slate-400">
-                Main written message of the email. Click any variable chip above (such as {'{{first_name}}'}) to auto-personalize per recipient.
+                {cmsSafeMode
+                  ? 'Fix any typos or wording directly here. Keep existing {{first_name}} placeholders intact for automatic personalization.'
+                  : "Main written message of the email. Click any variable chip above (such as {{first_name}}) to auto-personalize per recipient."}
               </p>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className={`grid grid-cols-1 ${cmsSafeMode ? '' : 'sm:grid-cols-2'} gap-3`}>
               <div>
                 <label htmlFor="cmp-cta-label" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                   Primary CTA Button Label
@@ -2737,41 +2828,47 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                   className="w-full h-8.5 px-2.5 text-xs border border-slate-300 dark:border-slate-700 rounded focus:outline-none focus:border-[#0F2A44]"
                 />
                 <p className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-1">
-                  Text printed on the main action button inside the email (leave blank to hide the button).
+                  {cmsSafeMode
+                    ? `Button wording shown inside the email (destination safely locked to ${campCtaUrl || CANONICAL_SITE_URL}).`
+                    : 'Text printed on the main action button inside the email (leave blank to hide the button).'}
                 </p>
               </div>
+              {!cmsSafeMode && (
+                <div>
+                  <label htmlFor="cmp-cta-url" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Primary CTA Destination URL
+                  </label>
+                  <input
+                    id="cmp-cta-url"
+                    type="url"
+                    value={campCtaUrl}
+                    onChange={(e) => setCampCtaUrl(e.target.value)}
+                    className="w-full h-8.5 px-2.5 text-xs border border-slate-300 dark:border-slate-700 rounded focus:outline-none focus:border-[#0F2A44]"
+                  />
+                  <p className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-1">
+                    Web page link opened when a recipient clicks the main button.
+                  </p>
+                </div>
+              )}
+            </div>
+
+            {!cmsSafeMode && (
               <div>
-                <label htmlFor="cmp-cta-url" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                  Primary CTA Destination URL
+                <label htmlFor="cmp-address" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Physical Mailing Address Footer
                 </label>
                 <input
-                  id="cmp-cta-url"
-                  type="url"
-                  value={campCtaUrl}
-                  onChange={(e) => setCampCtaUrl(e.target.value)}
+                  id="cmp-address"
+                  type="text"
+                  value={campPhysicalAddress}
+                  onChange={(e) => setCampPhysicalAddress(e.target.value)}
                   className="w-full h-8.5 px-2.5 text-xs border border-slate-300 dark:border-slate-700 rounded focus:outline-none focus:border-[#0F2A44]"
                 />
                 <p className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-1">
-                  Web page link opened when a recipient clicks the main button.
+                  Required by CAN-SPAM and bulk-sender laws — printed at the bottom of every email next to the one-click unsubscribe link.
                 </p>
               </div>
-            </div>
-
-            <div>
-              <label htmlFor="cmp-address" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                Physical Mailing Address Footer
-              </label>
-              <input
-                id="cmp-address"
-                type="text"
-                value={campPhysicalAddress}
-                onChange={(e) => setCampPhysicalAddress(e.target.value)}
-                className="w-full h-8.5 px-2.5 text-xs border border-slate-300 dark:border-slate-700 rounded focus:outline-none focus:border-[#0F2A44]"
-              />
-              <p className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-1">
-                Required by CAN-SPAM and bulk-sender laws — printed at the bottom of every email next to the one-click unsubscribe link.
-              </p>
-            </div>
+            )}
 
             {/* Pre-Dispatch Spam, Syntax, Disposable Domain & Blacklist Check */}
             <PreDispatchCheckPanel
@@ -2873,16 +2970,43 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
 
             {composerStatus && (
               <div
+                key={composerStatus.id}
                 role="status"
-                className={`px-3 py-2.5 rounded-md border text-xs font-medium ${
+                aria-live="polite"
+                className={`px-3.5 py-2.5 rounded-lg border text-xs font-medium flex items-center gap-2.5 ${
                   composerStatus.tone === 'success'
-                    ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-900/70 text-emerald-800 dark:text-emerald-300'
+                    ? 'dispatch-success-banner bg-emerald-50 dark:bg-emerald-950/40 border-emerald-300/90 dark:border-emerald-800/80 text-emerald-900 dark:text-emerald-200'
                     : composerStatus.tone === 'error'
-                    ? 'bg-red-50 dark:bg-red-950/40 border-red-200 dark:border-red-900/70 text-red-700 dark:text-red-400'
-                    : 'bg-blue-50 dark:bg-sky-950/40 border-blue-200 dark:border-sky-900/70 text-[#0F2A44] dark:text-teal-400'
+                    ? 'dispatch-banner-enter bg-red-50 dark:bg-red-950/40 border-red-200 dark:border-red-900/70 text-red-700 dark:text-red-400'
+                    : 'dispatch-banner-enter bg-blue-50 dark:bg-sky-950/40 border-blue-200 dark:border-sky-900/70 text-[#0F2A44] dark:text-teal-400'
                 }`}
               >
-                {composerStatus.text}
+                {composerStatus.tone === 'success' ? (
+                  <span
+                    className="relative inline-flex items-center justify-center w-6 h-6 shrink-0"
+                    aria-hidden="true"
+                  >
+                    <span className="dispatch-pulse-ring absolute inset-0 rounded-full bg-emerald-400/50 dark:bg-emerald-500/40 pointer-events-none" />
+                    <span className="dispatch-check-badge relative inline-flex items-center justify-center w-6 h-6 rounded-full bg-emerald-600 dark:bg-emerald-500 text-white shadow-xs">
+                      <svg
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        className="w-3.5 h-3.5"
+                        stroke="currentColor"
+                        strokeWidth={2.75}
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      >
+                        <path className="dispatch-check-path" d="M5 13l4.5 4.5L19 7.5" />
+                      </svg>
+                    </span>
+                  </span>
+                ) : composerStatus.tone === 'error' ? (
+                  <XCircle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0" aria-hidden="true" />
+                ) : (
+                  <CheckCircle2 className="w-4 h-4 text-[#0F2A44] dark:text-teal-400 shrink-0" aria-hidden="true" />
+                )}
+                <span>{composerStatus.text}</span>
               </div>
             )}
 

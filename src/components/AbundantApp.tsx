@@ -1,23 +1,29 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  AlertCircle,
   ArrowUpRight,
   BellOff,
   BellRing,
   Copy,
+  Download,
   History,
+  Info,
   Layers,
   LayoutGrid,
   Lock,
+  Mail,
   Menu,
   RefreshCw,
   Send,
   ShieldCheck,
+  Upload,
   Users,
   X,
 } from 'lucide-react';
 import { AbundantBrandMark, ThemeToggleButton } from './AbundantBrandMark';
 import { EmailStudioTab, type AbundantWorkspaceSection } from './EmailStudioTab';
+import { buildSubscribersCsv } from '../utils/portalLogic';
 import {
   WorkspaceAuthGate,
   type WorkspaceAuthStatus,
@@ -119,7 +125,12 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
-  const [feedback, setFeedback] = useState<{ text: string; tone: 'success' | 'error' | 'info' } | null>(null);
+  const [feedback, setFeedback] = useState<{
+    id: number;
+    text: string;
+    tone: 'success' | 'error' | 'info';
+  } | null>(null);
+  const feedbackSeqRef = useRef(0);
 
   const [subscribers, setSubscribers] = useState<NewsletterSubscriberRecord[]>([]);
   const [campaigns, setCampaigns] = useState<NewsletterCampaignRecord[]>([]);
@@ -134,7 +145,8 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
 
   const showStatusMessage = useCallback(
     (text: string, tone: 'success' | 'error' | 'info' = 'info') => {
-      setFeedback({ text, tone });
+      feedbackSeqRef.current += 1;
+      setFeedback({ id: feedbackSeqRef.current, text, tone });
     },
     []
   );
@@ -462,6 +474,39 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
       showStatusMessage(`Abundant URL: ${shareUrl}`, 'info');
     }
   };
+
+  const handleQuickExportCsv = useCallback(() => {
+    if (subscribers.length === 0) {
+      showStatusMessage('No subscribers yet to export. Import a CSV list first.', 'info');
+      setActiveSection('audience');
+      return;
+    }
+    const csvText = buildSubscribersCsv(subscribers);
+    const blob = new Blob([csvText], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `abundant-subscribers-${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    showStatusMessage(
+      `Exported ${subscribers.length.toLocaleString()} subscriber${subscribers.length === 1 ? '' : 's'} to CSV.`,
+      'success'
+    );
+  }, [subscribers, showStatusMessage]);
+
+  const handleJumpToTestSend = useCallback(() => {
+    setActiveSection('compose');
+    window.setTimeout(() => {
+      const testInput = document.getElementById('cmp-test-email') as HTMLInputElement | null;
+      if (testInput) {
+        testInput.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        testInput.focus();
+      }
+    }, 80);
+  }, []);
 
   const activeSubscriberCount = useMemo(
     () => subscribers.filter((s) => s.status === 'subscribed').length,
@@ -865,23 +910,133 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
                 );
               })}
             </div>
+            {/* Quick Admin CMS Workflow Strip (1-Click CSV Import/Export, Edit, Test, Send) */}
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-2 pt-1 no-print">
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F1623] px-3 py-2 flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                    01. Audience CSV
+                  </div>
+                  <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 tabular-nums truncate">
+                    {activeSubscriberCount.toLocaleString()} active
+                  </div>
+                </div>
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => selectSection('audience')}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200 hover:bg-teal-50 dark:hover:bg-teal-950/60 hover:text-teal-700 dark:hover:text-teal-300 transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <Upload className="w-3 h-3 shrink-0" />
+                    <span>Import</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleQuickExportCsv}
+                    title="Export all subscribers as CSV"
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <Download className="w-3 h-3 shrink-0" />
+                    <span>CSV</span>
+                  </button>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => selectSection('compose')}
+                className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F1623] hover:border-teal-300 dark:hover:border-teal-800 px-3 py-2 flex items-center justify-between gap-2 text-left transition-colors cursor-pointer"
+              >
+                <div className="min-w-0">
+                  <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                    02. Content &amp; Typos
+                  </div>
+                  <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                    Pick balanced template
+                  </div>
+                </div>
+                <ShieldCheck className="w-4 h-4 text-teal-600 dark:text-teal-400 shrink-0" />
+              </button>
+
+              <button
+                type="button"
+                onClick={handleJumpToTestSend}
+                className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F1623] hover:border-teal-300 dark:hover:border-teal-800 px-3 py-2 flex items-center justify-between gap-2 text-left transition-colors cursor-pointer"
+              >
+                <div className="min-w-0">
+                  <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                    03. Inbox Test
+                  </div>
+                  <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                    Send test (1–5 emails)
+                  </div>
+                </div>
+                <Mail className="w-4 h-4 text-slate-500 dark:text-slate-400 shrink-0" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => selectSection('history')}
+                className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F1623] hover:border-teal-300 dark:hover:border-teal-800 px-3 py-2 flex items-center justify-between gap-2 text-left transition-colors cursor-pointer"
+              >
+                <div className="min-w-0">
+                  <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                    04. Delivery Log
+                  </div>
+                  <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 tabular-nums truncate">
+                    {campaigns.length} sent · {resendConfigured ? 'Ready' : 'Check API key'}
+                  </div>
+                </div>
+                <Send className="w-4 h-4 text-slate-500 dark:text-slate-400 shrink-0" />
+              </button>
+            </div>
           </div>
 
           {feedback && (
             <div
-              className={`rounded-xl px-4 py-2.5 text-xs sm:text-[13px] border flex items-center justify-between gap-3 ${
+              key={feedback.id}
+              role="status"
+              aria-live="polite"
+              className={`rounded-xl px-4 py-3 text-xs sm:text-[13px] border flex items-center justify-between gap-3 ${
                 feedback.tone === 'error'
-                  ? 'bg-red-50 dark:bg-red-950/50 border-red-200 dark:border-red-900/70 text-red-900 dark:text-red-200'
+                  ? 'dispatch-banner-enter bg-red-50 dark:bg-red-950/50 border-red-200 dark:border-red-900/70 text-red-900 dark:text-red-200'
                   : feedback.tone === 'success'
-                  ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-900/70 text-emerald-900 dark:text-emerald-200'
-                  : 'bg-slate-100 dark:bg-slate-800/80 border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200'
+                  ? 'dispatch-success-banner bg-emerald-50 dark:bg-emerald-950/50 border-emerald-300/90 dark:border-emerald-800/80 text-emerald-950 dark:text-emerald-100'
+                  : 'dispatch-banner-enter bg-slate-100 dark:bg-slate-800/80 border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200'
               }`}
             >
-              <span>{feedback.text}</span>
+              <div className="flex items-center gap-3 min-w-0">
+                {feedback.tone === 'success' ? (
+                  <span
+                    className="relative inline-flex items-center justify-center w-7 h-7 shrink-0"
+                    aria-hidden="true"
+                  >
+                    <span className="dispatch-pulse-ring absolute inset-0 rounded-full bg-emerald-400/50 dark:bg-emerald-500/40 pointer-events-none" />
+                    <span className="dispatch-check-badge relative inline-flex items-center justify-center w-7 h-7 rounded-full bg-emerald-600 dark:bg-emerald-500 text-white shadow-xs">
+                      <svg
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        className="w-4 h-4"
+                        stroke="currentColor"
+                        strokeWidth={2.75}
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      >
+                        <path className="dispatch-check-path" d="M5 13l4.5 4.5L19 7.5" />
+                      </svg>
+                    </span>
+                  </span>
+                ) : feedback.tone === 'error' ? (
+                  <AlertCircle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0" aria-hidden="true" />
+                ) : (
+                  <Info className="w-4 h-4 text-slate-500 dark:text-slate-400 shrink-0" aria-hidden="true" />
+                )}
+                <span className="font-medium leading-snug">{feedback.text}</span>
+              </div>
               <button
                 type="button"
                 onClick={() => setFeedback(null)}
-                className="text-[11.5px] font-medium underline shrink-0 cursor-pointer"
+                className="text-[11.5px] font-semibold underline shrink-0 cursor-pointer whitespace-nowrap"
               >
                 Dismiss
               </button>
