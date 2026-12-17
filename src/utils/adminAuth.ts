@@ -34,7 +34,8 @@ function constantTimeEqualBytes(a: Uint8Array, b: Uint8Array): boolean {
 
 export const MIN_ADMIN_CODE_LENGTH = 6;
 export const MIN_ADMIN_PASSWORD_LENGTH = 8;
-export const ADMIN_TOKEN_TTL_SECONDS = 12 * 60 * 60;
+export const ADMIN_TOKEN_TTL_SECONDS = 7 * 24 * 60 * 60;
+export const ADMIN_SESSION_COOKIE_NAME = 'utah_admin_session';
 
 export interface AdminTokenUserClaim {
   id: string;
@@ -287,4 +288,89 @@ export function extractBearerToken(authHeader: string | null | undefined): strin
   if (!raw) return '';
   const match = /^Bearer\s+(.+)$/i.exec(raw);
   return match ? match[1].trim() : '';
+}
+
+export function extractSessionCookieToken(
+  cookieHeader: string | null | undefined,
+  cookieName = ADMIN_SESSION_COOKIE_NAME
+): string {
+  const raw = (cookieHeader || '').trim();
+  if (!raw) return '';
+  const parts = raw.split(';');
+  for (const part of parts) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const key = part.slice(0, eqIdx).trim();
+    if (key === cookieName) {
+      const value = part.slice(eqIdx + 1).trim();
+      try {
+        return decodeURIComponent(value);
+      } catch {
+        return value;
+      }
+    }
+  }
+  return '';
+}
+
+export function buildAdminSessionCookie(
+  token: string,
+  options: { secure: boolean; maxAgeSeconds?: number; cookieName?: string }
+): string {
+  const name = options.cookieName || ADMIN_SESSION_COOKIE_NAME;
+  const maxAge = Math.max(0, Math.floor(options.maxAgeSeconds ?? ADMIN_TOKEN_TTL_SECONDS));
+  const attrs = [
+    `${name}=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    `Max-Age=${maxAge}`,
+  ];
+  if (options.secure) {
+    attrs.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    attrs.push('SameSite=Lax');
+  }
+  return attrs.join('; ');
+}
+
+export function buildClearAdminSessionCookie(options: {
+  secure: boolean;
+  cookieName?: string;
+}): string {
+  return buildAdminSessionCookie('', {
+    secure: options.secure,
+    maxAgeSeconds: 0,
+    cookieName: options.cookieName,
+  });
+}
+
+export function isSameOriginMutationAllowed(
+  method: string,
+  headers: {
+    origin?: string | null;
+    host?: string | null;
+    forwardedHost?: string | null;
+    requestedWith?: string | null;
+  }
+): boolean {
+  const upper = (method || 'GET').toUpperCase();
+  if (upper === 'GET' || upper === 'HEAD' || upper === 'OPTIONS') {
+    return true;
+  }
+  const requestedWith = (headers.requestedWith || '').trim();
+  if (requestedWith.toLowerCase() === 'xmlhttprequest') {
+    return true;
+  }
+  const origin = (headers.origin || '').trim();
+  if (!origin) return false;
+  try {
+    const originHost = new URL(origin).host.toLowerCase();
+    const expectedHost = (headers.forwardedHost || headers.host || '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    return Boolean(expectedHost && originHost === expectedHost);
+  } catch {
+    return false;
+  }
 }

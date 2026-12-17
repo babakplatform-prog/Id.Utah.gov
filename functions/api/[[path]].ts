@@ -77,8 +77,12 @@ import {
 } from '../_compliance';
 import {
   type AdminTokenUserClaim,
+  buildAdminSessionCookie,
+  buildClearAdminSessionCookie,
   extractBearerToken,
+  extractSessionCookieToken,
   hashAdminAccessCode,
+  isSameOriginMutationAllowed,
   MIN_ADMIN_CODE_LENGTH,
   MIN_ADMIN_PASSWORD_LENGTH,
   signAdminSessionToken,
@@ -817,18 +821,67 @@ async function listAdminUsersD1(db: D1Database): Promise<AdminUserAccount[]> {
   return res.results.map(mapAdminUserRowD1);
 }
 
+const KNOWN_CLOUDFLARE_SECRET_KEYS = [
+  'RESEND_API_KEY',
+  'RESEND_DEFAULT_FROM',
+  'RESEND_WEBHOOK_SECRET',
+  'UNSUBSCRIBE_SECRET',
+  'ADMIN_ACCESS_CODE',
+  'ADMIN_SESSION_SECRET',
+  'ADMIN_ALERT_EMAIL',
+  'ADMIN_ALERT_WEBHOOK_URL',
+  'EXTERNAL_DB_API_KEY',
+] as const;
+
+function normalizeCloudflareEnv(rawEnv: PagesEnv): PagesEnv {
+  const normalized: PagesEnv = { ...rawEnv };
+  const entries = Object.entries(rawEnv as unknown as Record<string, unknown>);
+  for (const key of KNOWN_CLOUDFLARE_SECRET_KEYS) {
+    const direct = normalized[key];
+    if (typeof direct === 'string' && direct.trim()) {
+      continue;
+    }
+    const matched = entries.find(
+      ([k, v]) =>
+        typeof v === 'string' &&
+        v.trim().length > 0 &&
+        k.trim().toUpperCase() === key
+    );
+    if (matched && typeof matched[1] === 'string') {
+      normalized[key] = matched[1].trim();
+    }
+  }
+  return normalized;
+}
+
 async function verifyAdminRequestD1(
   request: Request,
   db: D1Database,
   env: PagesEnv
-): Promise<{ authorized: boolean; user?: AdminTokenUserClaim }> {
+): Promise<{ authorized: boolean; token?: string; user?: AdminTokenUserClaim }> {
   const state = await getAdminAuthStateD1(db, env);
   const userCount = await countAdminUsersD1(db);
   if (state.source === 'unset' && userCount === 0) return { authorized: false };
-  const token = extractBearerToken(request.headers.get('Authorization'));
-  if (!token) return { authorized: false };
+  const bearerToken = extractBearerToken(request.headers.get('Authorization'));
+  let token = bearerToken;
+  if (!token) {
+    const cookieToken = extractSessionCookieToken(request.headers.get('Cookie'));
+    if (!cookieToken) return { authorized: false };
+    const allowedMutation = isSameOriginMutationAllowed(request.method, {
+      origin: request.headers.get('Origin'),
+      host: request.headers.get('Host'),
+      forwardedHost: request.headers.get('X-Forwarded-Host'),
+      requestedWith: request.headers.get('X-Requested-With'),
+    });
+    if (!allowedMutation) return { authorized: false };
+    token = cookieToken;
+  }
   const verified = await verifyAdminSessionToken(token, state.signingSecret, state.tokenVersion);
-  return { authorized: verified.valid, user: verified.user };
+  return {
+    authorized: verified.valid,
+    token: verified.valid ? token : undefined,
+    user: verified.user,
+  };
 }
 
 async function isRequestAdminAuthorizedD1(
@@ -841,8 +894,10 @@ async function isRequestAdminAuthorizedD1(
 }
 
 export async function onRequest(context: PagesEventContext): Promise<Response> {
-  const { request, env } = context;
+  const { request } = context;
+  const env = normalizeCloudflareEnv(context.env);
   const url = new URL(request.url);
+  const isHttps = url.protocol === 'https:';
   const subPath = url.pathname.replace(/^\/api\/?/, '').replace(/\/+$/, '');
   const method = request.method.toUpperCase();
 
@@ -856,6 +911,14 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
       service: 'UTAH Portal (Cloudflare Pages)',
       databaseBound: Boolean(env.DB),
       resendConfigured: Boolean(env.RESEND_API_KEY && env.RESEND_API_KEY.trim()),
+      configuredSecrets: {
+        ADMIN_ACCESS_CODE: Boolean(env.ADMIN_ACCESS_CODE && env.ADMIN_ACCESS_CODE.trim()),
+        RESEND_API_KEY: Boolean(env.RESEND_API_KEY && env.RESEND_API_KEY.trim()),
+        RESEND_WEBHOOK_SECRET: Boolean(
+          env.RESEND_WEBHOOK_SECRET && env.RESEND_WEBHOOK_SECRET.trim()
+        ),
+        UNSUBSCRIBE_SECRET: Boolean(env.UNSUBSCRIBE_SECRET && env.UNSUBSCRIBE_SECRET.trim()),
+      },
     });
   }
 
@@ -885,6 +948,7 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
       configured: state.source !== 'unset' || hasUserAccounts,
       source: state.source,
       authenticated: authCheck.authorized,
+      token: authCheck.authorized ? authCheck.token ?? null : null,
       currentUser: authCheck.authorized ? authCheck.user ?? null : null,
       hasUserAccounts,
       userCount,
@@ -976,7 +1040,8 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
           user: userClaim,
           message: 'Owner account created. You can now sign in with email and password.',
         },
-        201
+        201,
+        { 'Set-Cookie': buildAdminSessionCookie(token, { secure: isHttps }) }
       );
     }
 
@@ -1004,7 +1069,8 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
         source: 'claimed',
         message: 'Admin secret code saved. Keep this code private when sharing the sender link.',
       },
-      201
+      201,
+      { 'Set-Cookie': buildAdminSessionCookie(token, { secure: isHttps }) }
     );
   }
 
@@ -1048,12 +1114,16 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
         undefined,
         userClaim
       );
-      return jsonResponse({
-        token,
-        expiresAt,
-        source: state.source === 'unset' ? 'claimed' : state.source,
-        user: userClaim,
-      });
+      return jsonResponse(
+        {
+          token,
+          expiresAt,
+          source: state.source === 'unset' ? 'claimed' : state.source,
+          user: userClaim,
+        },
+        200,
+        { 'Set-Cookie': buildAdminSessionCookie(token, { secure: isHttps }) }
+      );
     }
 
     if (state.source === 'unset') {
@@ -1074,12 +1144,16 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
       return jsonResponse({ error: 'Incorrect workspace access code.' }, 401);
     }
     const { token, expiresAt } = await signAdminSessionToken(state.signingSecret, state.tokenVersion);
-    return jsonResponse({
-      token,
-      expiresAt,
-      source: state.source,
-      user: null,
-    });
+    return jsonResponse(
+      {
+        token,
+        expiresAt,
+        source: state.source,
+        user: null,
+      },
+      200,
+      { 'Set-Cookie': buildAdminSessionCookie(token, { secure: isHttps }) }
+    );
   }
 
   // Require verified admin Bearer token on all remaining admin/* routes
@@ -1217,12 +1291,16 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
       undefined,
       userClaim
     );
-    return jsonResponse({
-      token,
-      expiresAt,
-      user: userClaim,
-      message: 'Password updated. Active sessions have been refreshed.',
-    });
+    return jsonResponse(
+      {
+        token,
+        expiresAt,
+        user: userClaim,
+        message: 'Password updated. Active sessions have been refreshed.',
+      },
+      200,
+      { 'Set-Cookie': buildAdminSessionCookie(token, { secure: isHttps }) }
+    );
   }
 
   if (method === 'POST' && subPath === 'admin/auth/change-code') {
@@ -1257,12 +1335,16 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
       upsert.bind('adminTokenVersion', String(nextVersion)),
     ]);
     const { token, expiresAt } = await signAdminSessionToken(state.signingSecret, nextVersion);
-    return jsonResponse({
-      token,
-      expiresAt,
-      source: 'claimed',
-      message: 'Admin secret code updated. Active sessions have been refreshed.',
-    });
+    return jsonResponse(
+      {
+        token,
+        expiresAt,
+        source: 'claimed',
+        message: 'Admin secret code updated. Active sessions have been refreshed.',
+      },
+      200,
+      { 'Set-Cookie': buildAdminSessionCookie(token, { secure: isHttps }) }
+    );
   }
 
   if (method === 'POST' && subPath === 'admin/auth/logout') {
@@ -1274,7 +1356,11 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
       )
       .bind(String(nextVersion))
       .run();
-    return jsonResponse({ ok: true });
+    return jsonResponse(
+      { ok: true },
+      200,
+      { 'Set-Cookie': buildClearAdminSessionCookie({ secure: isHttps }) }
+    );
   }
 
   if (method === 'GET' && subPath === 'admin/stream') {

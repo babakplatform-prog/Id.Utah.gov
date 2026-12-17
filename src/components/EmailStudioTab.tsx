@@ -57,6 +57,7 @@ import {
   CANONICAL_SITE_URL,
   CLAIM_NOTIFICATION_PRESET,
   computeDripScheduleSummary,
+  EMAIL_COMPOSER_TEMPLATES,
   EMAIL_TEMPLATE_VARIABLES,
   formatCountdownMs,
   inspectEmailSpamRisk,
@@ -169,7 +170,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
     if (adminToken) {
       headers.set('Authorization', `Bearer ${adminToken}`);
     }
-    const res = await fetch(apiUrl(path), { ...init, headers });
+    const res = await fetch(apiUrl(path), { ...init, headers, credentials: 'include' });
     if (res.status === 401) {
       onUnauthorized();
     }
@@ -294,6 +295,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
   const [selectedPresetId, setSelectedPresetId] = useState<string>('balanced');
   const [dripActionBusyId, setDripActionBusyId] = useState<string | null>(null);
   const [previewModalOpen, setPreviewModalOpen] = useState(false);
+  const [selectedTemplateId, setSelectedTemplateId] = useState<string>('');
   const [showSenderAdvanced, setShowSenderAdvanced] = useState(false);
   const [showPacingPanel, setShowPacingPanel] = useState(false);
   const [editingDripId, setEditingDripId] = useState<string | null>(null);
@@ -525,17 +527,24 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
     ]
   );
 
-  const handleLoadClaimTemplate = () => {
-    setCampType(CLAIM_NOTIFICATION_PRESET.campaignType);
-    setCampSubject(CLAIM_NOTIFICATION_PRESET.subject);
-    setCampPreviewText(CLAIM_NOTIFICATION_PRESET.previewText);
-    setCampBodyText(CLAIM_NOTIFICATION_PRESET.bodyText);
-    setCampCtaLabel(CLAIM_NOTIFICATION_PRESET.ctaLabel);
-    setCampCtaUrl(CLAIM_NOTIFICATION_PRESET.ctaUrl);
+  const handleSelectComposerTemplate = (templateId: string) => {
+    setSelectedTemplateId(templateId);
+    const tpl = EMAIL_COMPOSER_TEMPLATES.find((t) => t.id === templateId);
+    if (!tpl) return;
+    setCampType(tpl.campaignType);
+    setCampSubject(tpl.subject);
+    setCampPreviewText(tpl.previewText);
+    setCampBodyText(tpl.bodyText);
+    setCampCtaLabel(tpl.ctaLabel);
+    setCampCtaUrl(tpl.ctaUrl);
     reportComposerFeedback(
-      'Loaded spam-safe Claimant Benefit Notice template. Review the Live Preview and Send Test (up to 5) before broadcasting.',
+      `Loaded "${tpl.label}" template (${tpl.category === 'verification' ? 'Verification' : 'Alert'} layout). Review Live Preview and Send Test before broadcasting.`,
       'info'
     );
+  };
+
+  const handleLoadClaimTemplate = () => {
+    handleSelectComposerTemplate('benefit_status_update');
   };
 
   // All unique tags across every subscriber (for Audience directory filter + filtered CSV export)
@@ -2244,13 +2253,33 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={handleLoadClaimTemplate}
-                  className="inline-flex items-center gap-1 text-[11px] font-semibold px-2.5 py-1 rounded-lg border border-blue-200 dark:border-sky-900/70 bg-blue-50 dark:bg-sky-950/40 text-[#0F2A44] dark:text-teal-400 hover:bg-blue-100 dark:hover:bg-sky-900/60 cursor-pointer"
+                <label htmlFor="cmp-template-picker" className="sr-only">
+                  Choose pre-built email template
+                </label>
+                <select
+                  id="cmp-template-picker"
+                  value={selectedTemplateId}
+                  onChange={(e) => handleSelectComposerTemplate(e.target.value)}
+                  className="h-7.5 max-w-[220px] px-2 text-[11px] font-semibold rounded-lg border border-blue-200 dark:border-sky-900/70 bg-blue-50/80 dark:bg-sky-950/40 text-[#0F2A44] dark:text-teal-300 focus:outline-none focus:border-[#0F2A44] dark:focus:border-teal-400 cursor-pointer"
                 >
-                  <span>Load Template</span>
-                </button>
+                  <option value="">Choose Email Template…</option>
+                  <optgroup label="Verification Layouts">
+                    {EMAIL_COMPOSER_TEMPLATES.filter((t) => t.category === 'verification').map(
+                      (tpl) => (
+                        <option key={tpl.id} value={tpl.id}>
+                          {tpl.label}
+                        </option>
+                      )
+                    )}
+                  </optgroup>
+                  <optgroup label="Alert &amp; Notice Layouts">
+                    {EMAIL_COMPOSER_TEMPLATES.filter((t) => t.category === 'alert').map((tpl) => (
+                      <option key={tpl.id} value={tpl.id}>
+                        {tpl.label}
+                      </option>
+                    ))}
+                  </optgroup>
+                </select>
                 <button
                   type="button"
                   onClick={() => setPreviewModalOpen(true)}

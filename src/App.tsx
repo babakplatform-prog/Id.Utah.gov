@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { AbundantApp } from './components/AbundantApp';
 import { AdminDashboard, type AdminDashboardTab } from './components/AdminDashboard';
 import { ClaimantPortal } from './components/ClaimantPortal';
@@ -8,6 +8,7 @@ import {
   useAdminPushNotifications,
   type LiveWorkspaceEvent,
 } from './utils/adminNotifications';
+import { apiUrl, readApiJson } from './utils/apiClient';
 import { useLiveWorkspaceMonitor } from './utils/useLiveWorkspaceMonitor';
 import { useWorkspaceTheme } from './utils/workspaceTheme';
 
@@ -45,6 +46,9 @@ export default function App() {
   const [route, setRoute] = useState<AppRoute>(resolveRoute);
   const [adminToken, setAdminToken] = useState<string | null>(null);
   const [currentUser, setCurrentUser] = useState<AdminTokenUserClaim | null>(null);
+  const [sessionRestoring, setSessionRestoring] = useState<boolean>(
+    () => resolveRoute() !== 'portal'
+  );
   const [adminInitialTab, setAdminInitialTab] = useState<AdminDashboardTab>('submissions');
   const isWorkspaceRoute = route === 'admin' || route === 'sender';
   const { theme, toggleTheme } = useWorkspaceTheme(isWorkspaceRoute);
@@ -74,6 +78,45 @@ export default function App() {
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
+
+  const hasAttemptedRestoreRef = useRef(false);
+
+  // Automatically restore verified HttpOnly cookie session on page reload
+  useEffect(() => {
+    if (!isWorkspaceRoute || adminToken || hasAttemptedRestoreRef.current) {
+      setSessionRestoring(false);
+      return;
+    }
+    hasAttemptedRestoreRef.current = true;
+    let cancelled = false;
+    setSessionRestoring(true);
+    const restoreSession = async () => {
+      try {
+        const res = await fetch(apiUrl('/api/admin/auth/status'), {
+          credentials: 'include',
+        });
+        const parsed = await readApiJson<{
+          authenticated?: boolean;
+          token?: string | null;
+          currentUser?: AdminTokenUserClaim | null;
+        }>(res);
+        if (!cancelled && parsed.ok && parsed.data.authenticated && parsed.data.token) {
+          setAdminToken(parsed.data.token);
+          setCurrentUser(parsed.data.currentUser ?? null);
+        }
+      } catch {
+        // Ignore network errors — falls back cleanly to WorkspaceAuthGate
+      } finally {
+        if (!cancelled) {
+          setSessionRestoring(false);
+        }
+      }
+    };
+    void restoreSession();
+    return () => {
+      cancelled = true;
+    };
+  }, [isWorkspaceRoute, adminToken]);
 
   useEffect(() => {
     document.title =
@@ -108,6 +151,17 @@ export default function App() {
       navigateRoute('admin');
     }
   };
+
+  if (isWorkspaceRoute && sessionRestoring && !adminToken) {
+    return (
+      <div className="min-h-screen bg-[#F6F8FA] dark:bg-[#090D16] flex items-center justify-center p-6">
+        <div className="flex items-center gap-3 text-sm font-medium text-slate-600 dark:text-slate-300">
+          <span className="w-4 h-4 rounded-full border-2 border-slate-300 dark:border-slate-700 border-t-slate-900 dark:border-t-teal-400 animate-spin" />
+          <span>Restoring workspace session…</span>
+        </div>
+      </div>
+    );
+  }
 
   if (route === 'sender') {
     return (

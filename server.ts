@@ -115,8 +115,12 @@ import {
 import { normalizeTagList } from './src/utils/subscriberImport.ts';
 import {
   type AdminTokenUserClaim,
+  buildAdminSessionCookie,
+  buildClearAdminSessionCookie,
   extractBearerToken,
+  extractSessionCookieToken,
   hashAdminAccessCode,
+  isSameOriginMutationAllowed,
   MIN_ADMIN_CODE_LENGTH,
   MIN_ADMIN_PASSWORD_LENGTH,
   signAdminSessionToken,
@@ -193,16 +197,46 @@ function getConfiguredAdminSource(): {
   return { source: 'unset', envCode: '', meta };
 }
 
+function isSecureExpressRequest(req: Request): boolean {
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  return req.secure || forwardedProto === 'https';
+}
+
 async function verifyAdminRequest(
   req: Request
-): Promise<{ authorized: boolean; user?: AdminTokenUserClaim }> {
+): Promise<{ authorized: boolean; token?: string; user?: AdminTokenUserClaim }> {
   const { source, meta } = getConfiguredAdminSource();
   const hasUsers = countAdminUsers() > 0;
   if (source === 'unset' && !hasUsers) return { authorized: false };
-  const token = extractBearerToken(req.headers.authorization);
-  if (!token) return { authorized: false };
+  const bearerToken = extractBearerToken(req.headers.authorization);
+  let token = bearerToken;
+  if (!token) {
+    const cookieToken = extractSessionCookieToken(req.headers.cookie);
+    if (!cookieToken) return { authorized: false };
+    const allowedMutation = isSameOriginMutationAllowed(req.method, {
+      origin: typeof req.headers.origin === 'string' ? req.headers.origin : null,
+      host: typeof req.headers.host === 'string' ? req.headers.host : null,
+      forwardedHost:
+        typeof req.headers['x-forwarded-host'] === 'string'
+          ? req.headers['x-forwarded-host']
+          : null,
+      requestedWith:
+        typeof req.headers['x-requested-with'] === 'string'
+          ? req.headers['x-requested-with']
+          : null,
+    });
+    if (!allowedMutation) return { authorized: false };
+    token = cookieToken;
+  }
   const verified = await verifyAdminSessionToken(token, getAdminSessionSecret(), meta.tokenVersion);
-  return { authorized: verified.valid, user: verified.user };
+  return {
+    authorized: verified.valid,
+    token: verified.valid ? token : undefined,
+    user: verified.user,
+  };
 }
 
 async function isRequestAdminAuthorized(req: Request): Promise<boolean> {
@@ -790,6 +824,7 @@ app.get('/api/admin/auth/status', async (req, res) => {
     configured: source !== 'unset' || hasUserAccounts,
     source,
     authenticated: authCheck.authorized,
+    token: authCheck.authorized ? authCheck.token ?? null : null,
     currentUser: authCheck.authorized ? authCheck.user ?? null : null,
     hasUserAccounts,
     userCount,
@@ -880,6 +915,10 @@ app.post('/api/admin/auth/setup', async (req, res) => {
       undefined,
       userClaim
     );
+    res.setHeader(
+      'Set-Cookie',
+      buildAdminSessionCookie(token, { secure: isSecureExpressRequest(req) })
+    );
     res.status(201).json({
       token,
       expiresAt,
@@ -915,6 +954,10 @@ app.post('/api/admin/auth/setup', async (req, res) => {
   }
 
   const { token, expiresAt } = await signAdminSessionToken(getAdminSessionSecret(), meta.tokenVersion);
+  res.setHeader(
+    'Set-Cookie',
+    buildAdminSessionCookie(token, { secure: isSecureExpressRequest(req) })
+  );
   res.status(201).json({
     token,
     expiresAt,
@@ -970,6 +1013,10 @@ app.post('/api/admin/auth/login', async (req, res) => {
       undefined,
       userClaim
     );
+    res.setHeader(
+      'Set-Cookie',
+      buildAdminSessionCookie(token, { secure: isSecureExpressRequest(req) })
+    );
     res.json({
       token,
       expiresAt,
@@ -1006,6 +1053,10 @@ app.post('/api/admin/auth/login', async (req, res) => {
 
   adminAuthAttempts.delete(ip);
   const { token, expiresAt } = await signAdminSessionToken(getAdminSessionSecret(), meta.tokenVersion);
+  res.setHeader(
+    'Set-Cookie',
+    buildAdminSessionCookie(token, { secure: isSecureExpressRequest(req) })
+  );
   res.json({
     token,
     expiresAt,
@@ -1125,6 +1176,10 @@ app.post('/api/admin/auth/change-password', async (req, res) => {
     undefined,
     userClaim
   );
+  res.setHeader(
+    'Set-Cookie',
+    buildAdminSessionCookie(token, { secure: isSecureExpressRequest(req) })
+  );
   res.json({
     token,
     expiresAt,
@@ -1160,6 +1215,10 @@ app.post('/api/admin/auth/change-code', async (req, res) => {
   const newHash = await hashAdminAccessCode(newCode);
   const nextVersion = updateAdminAccessCodeHash(newHash);
   const { token, expiresAt } = await signAdminSessionToken(getAdminSessionSecret(), nextVersion);
+  res.setHeader(
+    'Set-Cookie',
+    buildAdminSessionCookie(token, { secure: isSecureExpressRequest(req) })
+  );
   res.json({
     token,
     expiresAt,
@@ -1168,7 +1227,7 @@ app.post('/api/admin/auth/change-code', async (req, res) => {
   });
 });
 
-app.post('/api/admin/auth/logout', (_req, res) => {
+app.post('/api/admin/auth/logout', (req, res) => {
   bumpAdminTokenVersion();
   for (const client of sseClients) {
     try {
@@ -1178,6 +1237,10 @@ app.post('/api/admin/auth/logout', (_req, res) => {
     }
     sseClients.delete(client);
   }
+  res.setHeader(
+    'Set-Cookie',
+    buildClearAdminSessionCookie({ secure: isSecureExpressRequest(req) })
+  );
   res.json({ ok: true });
 });
 

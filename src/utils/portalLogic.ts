@@ -1653,6 +1653,97 @@ export const CLAIM_NOTIFICATION_PRESET = {
   ctaUrl: CANONICAL_SITE_URL,
 };
 
+export interface EmailComposerTemplate {
+  id: string;
+  label: string;
+  category: 'verification' | 'alert';
+  description: string;
+  campaignType: 'newsletter' | 'promotion';
+  subject: string;
+  previewText: string;
+  bodyText: string;
+  ctaLabel: string;
+  ctaUrl: string;
+}
+
+export const EMAIL_COMPOSER_TEMPLATES: EmailComposerTemplate[] = [
+  {
+    id: 'benefit_status_update',
+    label: 'Benefit Status & Portal Update',
+    category: 'alert',
+    description: 'Standard claimant profile and benefit review notice.',
+    ...CLAIM_NOTIFICATION_PRESET,
+  },
+  {
+    id: 'identity_verification_request',
+    label: 'Identity Verification Request',
+    category: 'verification',
+    description: 'Guides claimants to complete profile verification on the portal.',
+    campaignType: 'newsletter',
+    subject: 'Identity Verification Required for Your Claimant Account',
+    previewText: 'Complete your identity check through the official Workforce Services portal',
+    bodyText: [
+      'Hello {{first_name}},',
+      'As part of our routine account review, your claimant profile requires a quick identity verification step before we can finalize your portal records.',
+      'Please sign in through the official portal button below to confirm your details. Do not send personal identification numbers or verification codes by email reply.',
+      'If you have already completed this step or need assistance, reply to this notice and our support team will help.',
+    ].join('\n\n'),
+    ctaLabel: 'Complete Verification',
+    ctaUrl: CANONICAL_SITE_URL,
+  },
+  {
+    id: 'verification_code_reminder',
+    label: 'Verification & Code Follow-Up',
+    category: 'verification',
+    description: 'Follow-up notice for claimants with a pending verification step.',
+    campaignType: 'newsletter',
+    subject: 'Follow-Up: Finish Your Portal Verification Step',
+    previewText: 'Your claimant sign-in verification is still pending review',
+    bodyText: [
+      'Hello {{first_name}},',
+      'Our records show an open verification step on your Workforce Services portal profile. Finishing this confirmation helps prevent delays in accessing your account updates.',
+      'Use the secure portal link below to resume where you left off and confirm your contact information.',
+      'For questions about your account status, reply directly to this message to reach our claimant support desk.',
+    ].join('\n\n'),
+    ctaLabel: 'Resume Verification',
+    ctaUrl: CANONICAL_SITE_URL,
+  },
+  {
+    id: 'account_security_alert',
+    label: 'Account Security & Sign-In Alert',
+    category: 'alert',
+    description: 'Notifies members to review recent portal activity and confirm account settings.',
+    campaignType: 'promotion',
+    subject: 'Account Security Alert: Review Your Portal Activity',
+    previewText: 'Confirm recent sign-in details and keep your claimant account protected',
+    bodyText: [
+      'Hello {{first_name}},',
+      'This is an automated security notice from the Department of Workforce Services communications desk regarding recent activity on your portal profile.',
+      'Please open your claimant portal using the button below to review your contact preferences and confirm your account information is accurate.',
+      'If you did not expect this notice, reply to this email so our team can assist you promptly.',
+    ].join('\n\n'),
+    ctaLabel: 'Review Account Activity',
+    ctaUrl: CANONICAL_SITE_URL,
+  },
+  {
+    id: 'portal_service_alert',
+    label: 'Portal Service & Schedule Alert',
+    category: 'alert',
+    description: 'General service announcement for portal updates or scheduled maintenance.',
+    campaignType: 'promotion',
+    subject: 'Portal Service Alert: Important Claimant Schedule Update',
+    previewText: 'Review updated portal access hours and claimant communication details',
+    bodyText: [
+      'Hello {{first_name}},',
+      'We are sharing an important service update regarding the Department of Workforce Services online claimant portal and scheduled review hours.',
+      'You can sign in at any time using the button below to view your current notices, update your contact preferences, or check for new messages.',
+      'Thank you for staying connected with our communications office.',
+    ].join('\n\n'),
+    ctaLabel: 'Open Claimant Portal',
+    ctaUrl: CANONICAL_SITE_URL,
+  },
+];
+
 /**
  * Inspects draft campaign headers, subject, body copy, and links before sending
  * to flag common spam-filter triggers and compliance gaps.

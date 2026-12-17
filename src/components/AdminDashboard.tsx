@@ -262,7 +262,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const refreshAuthStatus = useCallback(async () => {
     try {
-      const res = await fetch(apiUrl('/api/admin/auth/status'));
+      const res = await fetch(apiUrl('/api/admin/auth/status'), { credentials: 'include' });
       const parsed = await readApiJson<{
         configured?: boolean;
         source?: 'env' | 'claimed' | 'unset';
@@ -299,7 +299,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       if (adminToken) {
         headers.set('Authorization', `Bearer ${adminToken}`);
       }
-      const res = await fetch(apiUrl(path), { ...init, headers });
+      headers.set('X-Requested-With', 'XMLHttpRequest');
+      const res = await fetch(apiUrl(path), { ...init, headers, credentials: 'include' });
       if (res.status === 401) {
         lockAdminSession('Admin session locked or expired. Sign in again to continue.');
         void refreshAuthStatus();
@@ -469,6 +470,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       try {
         const res = await fetch(apiUrl('/api/admin/stream'), {
           headers: { Authorization: `Bearer ${adminToken}` },
+          credentials: 'include',
           signal: controller.signal,
         });
         if (res.status === 401) {
@@ -557,7 +559,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       const endpoint = payload.mode === 'setup' ? '/api/admin/auth/setup' : '/api/admin/auth/login';
       const res = await fetch(apiUrl(endpoint), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
+        credentials: 'include',
         body: JSON.stringify({
           email: trimmedEmail,
           password: payload.password,
@@ -621,7 +624,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         authStatus.source === 'unset' ? '/api/admin/auth/setup' : '/api/admin/auth/login';
       const res = await fetch(apiUrl(endpoint), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
+        credentials: 'include',
         body: JSON.stringify({ code: trimmed }),
       });
       const parsed = await readApiJson<{

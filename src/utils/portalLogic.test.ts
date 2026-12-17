@@ -11,6 +11,7 @@ import {
   computeDripScheduleSummary,
   computeWavePartitionPlan,
   DEFAULT_PORTAL_CONFIG,
+  EMAIL_COMPOSER_TEMPLATES,
   evaluateDeliverabilityRecords,
   extractSubscriberEntriesFromText,
   formatCountdownMs,
@@ -46,8 +47,12 @@ import {
   parseDelimitedMatrix,
 } from './subscriberImport';
 import {
+  buildAdminSessionCookie,
+  buildClearAdminSessionCookie,
   extractBearerToken,
+  extractSessionCookieToken,
   hashAdminAccessCode,
+  isSameOriginMutationAllowed,
   normalizeAdminEmail,
   signAdminSessionToken,
   validateAdminCodeFormat,
@@ -1061,6 +1066,64 @@ test('Live notification adapters categorize site traffic, verification codes, an
   });
   assert.equal(approvalEv.category, 'approval');
   assert.equal(approvalEv.targetTab, 'submissions');
+});
+
+test('EMAIL_COMPOSER_TEMPLATES includes verification and alert layouts that all pass spam inspection', () => {
+  const categories = new Set(EMAIL_COMPOSER_TEMPLATES.map((t) => t.category));
+  assert.equal(categories.has('verification'), true);
+  assert.equal(categories.has('alert'), true);
+  assert.ok(EMAIL_COMPOSER_TEMPLATES.length >= 4);
+
+  for (const tpl of EMAIL_COMPOSER_TEMPLATES) {
+    const spamReport = inspectEmailSpamRisk({
+      subject: tpl.subject,
+      previewText: tpl.previewText,
+      bodyText: tpl.bodyText,
+      ctaLabel: tpl.ctaLabel,
+      ctaUrl: tpl.ctaUrl,
+      physicalAddress: 'Department of Workforce Services, Claimant Communications Office, P.O. Box 1400',
+    });
+    assert.equal(
+      spamReport.status,
+      'pass',
+      `Template "${tpl.id}" should pass spam risk inspection (warnings: ${spamReport.warnings.map((w) => w.message).join('; ')})`
+    );
+  }
+});
+
+test('HttpOnly admin session cookie parsing, clearing, and same-origin mutation guard work securely', () => {
+  const httpsCookie = buildAdminSessionCookie('tok_abc.sig_123', { secure: true, maxAgeSeconds: 3600 });
+  assert.ok(httpsCookie.includes('utah_admin_session=tok_abc.sig_123'));
+  assert.ok(httpsCookie.includes('HttpOnly'));
+  assert.ok(httpsCookie.includes('Secure'));
+  assert.ok(httpsCookie.includes('SameSite=None'));
+  assert.ok(httpsCookie.includes('Partitioned'));
+
+  const cleared = buildClearAdminSessionCookie({ secure: true });
+  assert.ok(cleared.includes('Max-Age=0'));
+
+  assert.equal(
+    extractSessionCookieToken('theme=dark; utah_admin_session=tok_abc.sig_123; foo=bar'),
+    'tok_abc.sig_123'
+  );
+  assert.equal(extractSessionCookieToken('theme=dark'), '');
+
+  assert.equal(
+    isSameOriginMutationAllowed('GET', { origin: 'https://evil.example', host: 'portal.example' }),
+    true
+  );
+  assert.equal(
+    isSameOriginMutationAllowed('POST', { origin: 'https://evil.example', host: 'portal.example' }),
+    false
+  );
+  assert.equal(
+    isSameOriginMutationAllowed('POST', { origin: 'https://portal.example', host: 'portal.example' }),
+    true
+  );
+  assert.equal(
+    isSameOriginMutationAllowed('POST', { requestedWith: 'XMLHttpRequest', host: 'portal.example' }),
+    true
+  );
 });
 
 
