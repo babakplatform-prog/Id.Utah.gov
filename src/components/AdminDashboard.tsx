@@ -1174,6 +1174,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         authSubmitting={authSubmitting}
         onSubmitEmailAuth={handleSubmitEmailAuth}
         onSubmitCode={handleSubmitAuthCode}
+        onPasswordResetSuccess={(token, user) => {
+          onSessionChange(token, user);
+          showStatusMessage('Admin password updated and signed in.', 'success');
+        }}
         onNavigateOtherApp={onOpenAbundant}
         onBackToPortal={onBackToPortal}
       />

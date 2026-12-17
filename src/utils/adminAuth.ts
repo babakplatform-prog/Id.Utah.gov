@@ -87,7 +87,9 @@ export function validateAdminCodeFormat(raw: string): { ok: boolean; error?: str
 export async function hashAdminAccessCode(code: string): Promise<string> {
   const salt = new Uint8Array(16);
   globalThis.crypto.getRandomValues(salt);
-  const iterations = 100000;
+  // 50,000 PBKDF2-SHA256 iterations stay safely within Cloudflare Pages Functions CPU limits
+  // while remaining backward-compatible with existing 100,000-iteration hashes on verify.
+  const iterations = 50000;
 
   const keyMaterial = await globalThis.crypto.subtle.importKey(
     'raw',
@@ -154,6 +156,40 @@ export async function verifyEnvAdminAccessCode(inputCode: string, envCode: strin
   ]);
 
   return constantTimeEqualBytes(new Uint8Array(aDigest), new Uint8Array(bDigest));
+}
+
+export const ADMIN_RESET_CODE_TTL_MS = 15 * 60 * 1000;
+export const ADMIN_RESET_MAX_ATTEMPTS = 5;
+
+export function generateAdminResetCode(): string {
+  const bytes = new Uint32Array(1);
+  // Rejection sampling avoids modulo bias across 1,000,000 six-digit outcomes
+  const limit = Math.floor(0xffffffff / 1_000_000) * 1_000_000;
+  let value = limit;
+  while (value >= limit) {
+    globalThis.crypto.getRandomValues(bytes);
+    value = bytes[0];
+  }
+  return String(value % 1_000_000).padStart(6, '0');
+}
+
+export async function hashAdminResetCode(code: string): Promise<string> {
+  const salt = new Uint8Array(16);
+  globalThis.crypto.getRandomValues(salt);
+  const payload = textEncoder.encode(`${toBase64Url(salt)}:${code.trim()}`);
+  const digest = await globalThis.crypto.subtle.digest('SHA-256', payload);
+  return `reset_sha256$${toBase64Url(salt)}$${toBase64Url(new Uint8Array(digest))}`;
+}
+
+export async function verifyAdminResetCodeHash(code: string, storedHash: string): Promise<boolean> {
+  const parts = storedHash.trim().split('$');
+  if (parts.length !== 3 || parts[0] !== 'reset_sha256') return false;
+  const saltB64 = parts[1];
+  const expected = fromBase64Url(parts[2]);
+  if (!saltB64 || !expected) return false;
+  const payload = textEncoder.encode(`${saltB64}:${code.trim()}`);
+  const digest = await globalThis.crypto.subtle.digest('SHA-256', payload);
+  return constantTimeEqualBytes(new Uint8Array(digest), expected);
 }
 
 export async function signAdminSessionToken(

@@ -124,6 +124,14 @@ db.exec(`
 
   CREATE INDEX IF NOT EXISTS idx_admin_users_email ON admin_users(email);
 
+  CREATE TABLE IF NOT EXISTS admin_password_resets (
+    email TEXT PRIMARY KEY,
+    code_hash TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+  );
+
   CREATE TABLE IF NOT EXISTS subscribers (
     id TEXT PRIMARY KEY,
     email TEXT NOT NULL UNIQUE,
@@ -590,6 +598,68 @@ export function deleteAdminUser(id: string): { deleted: boolean; error?: string 
   }
   db.prepare('DELETE FROM admin_users WHERE id = ?').run(id);
   return { deleted: true };
+}
+
+export interface AdminPasswordResetRow {
+  email: string;
+  codeHash: string;
+  expiresAt: string;
+  attempts: number;
+  createdAt: string;
+}
+
+export function upsertAdminPasswordReset(
+  email: string,
+  codeHash: string,
+  expiresAt: string
+): void {
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO admin_password_resets (email, code_hash, expires_at, attempts, created_at)
+     VALUES (?, ?, ?, 0, ?)
+     ON CONFLICT(email) DO UPDATE SET
+       code_hash = excluded.code_hash,
+       expires_at = excluded.expires_at,
+       attempts = 0,
+       created_at = excluded.created_at`
+  ).run(email.trim().toLowerCase(), codeHash, expiresAt, now);
+}
+
+export function getAdminPasswordReset(email: string): AdminPasswordResetRow | null {
+  const row = db
+    .prepare(
+      'SELECT email, code_hash, expires_at, attempts, created_at FROM admin_password_resets WHERE email = ?'
+    )
+    .get(email.trim().toLowerCase()) as
+    | {
+        email: string;
+        code_hash: string;
+        expires_at: string;
+        attempts: number;
+        created_at: string;
+      }
+    | undefined;
+  if (!row) return null;
+  return {
+    email: row.email,
+    codeHash: row.code_hash,
+    expiresAt: row.expires_at,
+    attempts: Number(row.attempts || 0),
+    createdAt: row.created_at,
+  };
+}
+
+export function incrementAdminPasswordResetAttempts(email: string): number {
+  const clean = email.trim().toLowerCase();
+  db.prepare('UPDATE admin_password_resets SET attempts = attempts + 1 WHERE email = ?').run(clean);
+  const row = db
+    .prepare('SELECT attempts FROM admin_password_resets WHERE email = ?')
+    .get(clean) as { attempts?: number } | undefined;
+  return Number(row?.attempts || 0);
+}
+
+export function deleteAdminPasswordReset(email: string): void {
+  db.prepare('DELETE FROM admin_password_resets WHERE email = ?').run(email.trim().toLowerCase());
 }
 
 function normalizeMethod(raw: unknown): SignInMethod {

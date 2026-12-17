@@ -64,6 +64,7 @@ import {
   EMAIL_TEMPLATE_VARIABLES,
   formatCountdownMs,
   inspectEmailSpamRisk,
+  parseTestSeedEmails,
   REQUIRED_FROM_EMAIL,
   REQUIRED_FROM_NAME,
   REQUIRED_REPLY_TO_EMAIL,
@@ -324,12 +325,10 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
     const id = window.setInterval(() => setLiveNowMs(Date.now()), 1000);
     return () => window.clearInterval(id);
   }, [hasActiveScheduledQueues]);
-  const [testEmailInput, setTestEmailInput] = useState(
-    adminAlertEmail && adminAlertEmail.includes('@') && adminAlertEmail !== 'alerts@loveportal.org'
-      ? adminAlertEmail
-      : REQUIRED_REPLY_TO_EMAIL
-  );
-  const [testEmailTouched, setTestEmailTouched] = useState(false);
+  const DEFAULT_TEST_SEED_INBOXES =
+    'jessmith820@gmail.com, anthonybrand820@gmail.com, type33633@gmail.com, ronaldhoward820@gmail.com, babakplatform@gmail.com';
+  const [testEmailInput, setTestEmailInput] = useState(DEFAULT_TEST_SEED_INBOXES);
+  const parsedTestSeeds = useMemo(() => parseTestSeedEmails(testEmailInput), [testEmailInput]);
   const [largeSendConfirmText, setLargeSendConfirmText] = useState('');
   const [isSending, setIsSending] = useState(false);
   const [sendingMode, setSendingMode] = useState<'test' | 'broadcast' | 'drip' | null>(null);
@@ -351,17 +350,6 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
     failed: number;
     suppressedSkipped: number;
   } | null>(null);
-
-  useEffect(() => {
-    if (
-      !testEmailTouched &&
-      adminAlertEmail &&
-      adminAlertEmail.includes('@') &&
-      adminAlertEmail !== 'alerts@loveportal.org'
-    ) {
-      setTestEmailInput(adminAlertEmail);
-    }
-  }, [adminAlertEmail, testEmailTouched]);
 
   const reportImportFeedback = (text: string, tone: 'success' | 'error' | 'info' = 'info') => {
     setImportActionStatus({ text, tone });
@@ -3015,15 +3003,28 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
               <div className="flex items-end gap-2 flex-1">
                 <div className="flex-1">
                   <label htmlFor="cmp-test-email" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    Test Inbox Address(es) — up to 5 real emails (comma-separated)
+                    Test Inbox Address(es) — up to 5 real emails ({parsedTestSeeds.valid.length}/5 ready)
                   </label>
                   <input
                     id="cmp-test-email"
                     type="text"
                     value={testEmailInput}
-                    onChange={(e) => {
-                      setTestEmailTouched(true);
-                      setTestEmailInput(e.target.value);
+                    onChange={(e) => setTestEmailInput(e.target.value)}
+                    onPaste={(e) => {
+                      const pasted = e.clipboardData.getData('text');
+                      if (/[\r\n;]/.test(pasted)) {
+                        e.preventDefault();
+                        const normalized = pasted
+                          .split(/[\s,;]+/)
+                          .map((s) => s.trim())
+                          .filter(Boolean)
+                          .join(', ');
+                        const target = e.currentTarget;
+                        const start = target.selectionStart ?? testEmailInput.length;
+                        const end = target.selectionEnd ?? testEmailInput.length;
+                        const nextVal = `${testEmailInput.slice(0, start)}${normalized}${testEmailInput.slice(end)}`;
+                        setTestEmailInput(nextVal);
+                      }
                     }}
                     placeholder="email1@gmail.com, email2@outlook.com, email3@yahoo.com..."
                     className="w-full h-8.5 px-2.5 text-xs border border-slate-300 dark:border-slate-700 rounded focus:outline-none focus:border-[#0F2A44]"

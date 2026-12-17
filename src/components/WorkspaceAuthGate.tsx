@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowLeft, Eye, EyeOff, KeyRound, Lock, Mail, UserPlus, Unlock } from 'lucide-react';
+import { ArrowLeft, CheckCircle2, Eye, EyeOff, KeyRound, Lock, Mail, RotateCcw, UserPlus, Unlock } from 'lucide-react';
 import { AbundantBrandMark, ThemeToggleButton, UtahAdminMark } from './AbundantBrandMark';
+import type { AdminTokenUserClaim } from '../utils/adminAuth';
+import { apiUrl, readApiJson } from '../utils/apiClient';
 import type { WorkspaceTheme } from '../utils/workspaceTheme';
 
 export interface WorkspaceAuthStatus {
@@ -31,6 +33,7 @@ interface WorkspaceAuthGateProps {
   authSubmitting: boolean;
   onSubmitEmailAuth: (payload: WorkspaceEmailAuthPayload) => Promise<void>;
   onSubmitCode: (code: string, confirmCode: string) => Promise<void>;
+  onPasswordResetSuccess?: (token: string, user: AdminTokenUserClaim | null) => void;
   onNavigateOtherApp: () => void;
   onBackToPortal?: () => void;
 }
@@ -44,6 +47,7 @@ export const WorkspaceAuthGate: React.FC<WorkspaceAuthGateProps> = ({
   authSubmitting,
   onSubmitEmailAuth,
   onSubmitCode,
+  onPasswordResetSuccess,
   onNavigateOtherApp,
   onBackToPortal,
 }) => {
@@ -56,6 +60,19 @@ export const WorkspaceAuthGate: React.FC<WorkspaceAuthGateProps> = ({
   const [authCode, setAuthCode] = useState('');
   const [authConfirmCode, setAuthConfirmCode] = useState('');
   const [showSecret, setShowSecret] = useState(false);
+
+  // Admin Password Reset state
+  const [resetMode, setResetMode] = useState(false);
+  const [resetMethod, setResetMethod] = useState<'email_code' | 'access_code'>('email_code');
+  const [resetEmail, setResetEmail] = useState('');
+  const [resetCodeSent, setResetCodeSent] = useState(false);
+  const [resetCode, setResetCode] = useState('');
+  const [resetAccessCode, setResetAccessCode] = useState('');
+  const [resetNewPassword, setResetNewPassword] = useState('');
+  const [resetConfirmPassword, setResetConfirmPassword] = useState('');
+  const [resetBusy, setResetBusy] = useState(false);
+  const [resetError, setResetError] = useState<string | null>(null);
+  const [resetNotice, setResetNotice] = useState<string | null>(null);
 
   const isAbundant = variant === 'abundant';
   const hasCodeConfigured = authStatus.source !== 'unset';
@@ -89,6 +106,117 @@ export const WorkspaceAuthGate: React.FC<WorkspaceAuthGateProps> = ({
   const handleCodeSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     await onSubmitCode(authCode, authConfirmCode);
+  };
+
+  const openPasswordReset = () => {
+    setResetEmail((prev) => prev || email);
+    setResetError(null);
+    setResetNotice(null);
+    setResetCodeSent(false);
+    setResetCode('');
+    setResetAccessCode('');
+    setResetNewPassword('');
+    setResetConfirmPassword('');
+    setResetMode(true);
+  };
+
+  const handleRequestResetCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setResetError(null);
+    setResetNotice(null);
+    const trimmedEmail = resetEmail.trim();
+    if (!trimmedEmail) {
+      setResetError('Enter your registered admin email address.');
+      return;
+    }
+    setResetBusy(true);
+    try {
+      const res = await fetch(apiUrl('/api/admin/auth/reset-request'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
+        credentials: 'include',
+        body: JSON.stringify({ email: trimmedEmail }),
+      });
+      const parsed = await readApiJson<{ ok?: boolean; message?: string; error?: string }>(res);
+      if (!parsed.ok) {
+        setResetError(parsed.data.error || 'Could not send reset code.');
+        return;
+      }
+      setResetCodeSent(true);
+      setResetNotice(
+        parsed.data.message ||
+          'If an admin account matches that email, a 6-digit reset code has been sent.'
+      );
+    } catch (err) {
+      setResetError(err instanceof Error ? err.message : 'Unable to send reset code.');
+    } finally {
+      setResetBusy(false);
+    }
+  };
+
+  const handleConfirmPasswordReset = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setResetError(null);
+    setResetNotice(null);
+    const trimmedEmail = resetEmail.trim();
+    if (!trimmedEmail) {
+      setResetError('Enter your admin email address.');
+      return;
+    }
+    if (resetNewPassword.trim().length < authStatus.minPasswordLength) {
+      setResetError(`New password must be at least ${authStatus.minPasswordLength} characters.`);
+      return;
+    }
+    if (resetNewPassword !== resetConfirmPassword) {
+      setResetError('New passwords do not match.');
+      return;
+    }
+    if (resetMethod === 'email_code' && !/^\d{6}$/.test(resetCode.trim())) {
+      setResetError('Enter the 6-digit reset code sent to your email.');
+      return;
+    }
+    if (resetMethod === 'access_code' && !resetAccessCode.trim()) {
+      setResetError('Enter your Workspace Access Code to verify ownership.');
+      return;
+    }
+
+    setResetBusy(true);
+    try {
+      const res = await fetch(apiUrl('/api/admin/auth/reset-confirm'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
+        credentials: 'include',
+        body: JSON.stringify({
+          email: trimmedEmail,
+          method: resetMethod,
+          resetCode: resetMethod === 'email_code' ? resetCode.trim() : undefined,
+          accessCode: resetMethod === 'access_code' ? resetAccessCode.trim() : undefined,
+          newPassword: resetNewPassword,
+        }),
+      });
+      const parsed = await readApiJson<{
+        token?: string;
+        user?: AdminTokenUserClaim | null;
+        message?: string;
+        error?: string;
+      }>(res);
+      if (!parsed.ok) {
+        setResetError(parsed.data.error || 'Could not reset password.');
+        return;
+      }
+      if (parsed.data.token && onPasswordResetSuccess) {
+        onPasswordResetSuccess(parsed.data.token, parsed.data.user ?? null);
+        return;
+      }
+      setEmail(trimmedEmail);
+      setPassword('');
+      setResetMode(false);
+      setResetNotice(parsed.data.message || 'Password updated. Sign in with your new password.');
+    } catch (err) {
+      setResetError(err instanceof Error ? err.message : 'Unable to reset password.');
+    } finally {
+      setResetBusy(false);
+    }
   };
 
   return (
@@ -133,6 +261,8 @@ export const WorkspaceAuthGate: React.FC<WorkspaceAuthGateProps> = ({
               <h1 className="text-lg font-bold tracking-tight text-slate-900 dark:text-white">
                 {!authStatus.checked
                   ? 'Checking workspace authentication...'
+                  : resetMode
+                  ? 'Reset Admin Password'
                   : authTab === 'email' && isOwnerSetup
                   ? 'Create Owner Account'
                   : isAbundant
@@ -150,6 +280,257 @@ export const WorkspaceAuthGate: React.FC<WorkspaceAuthGateProps> = ({
           {!authStatus.checked ? (
             <div className="py-8 text-center text-xs text-slate-500 dark:text-slate-400">
               Verifying server authentication configuration...
+            </div>
+          ) : resetMode ? (
+            <div className="space-y-4">
+              <div className="flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setResetMode(false);
+                    setResetError(null);
+                  }}
+                  className="inline-flex items-center gap-1 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  <span>Back to Sign In</span>
+                </button>
+              </div>
+
+              {/* Reset Method Switcher */}
+              <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-900/90 border border-slate-200/80 dark:border-slate-800 text-xs font-semibold">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setResetMethod('email_code');
+                    setResetError(null);
+                  }}
+                  className={`inline-flex items-center justify-center gap-1.5 h-9 rounded-lg transition-colors cursor-pointer ${
+                    resetMethod === 'email_code'
+                      ? 'bg-white dark:bg-[#0F1623] text-slate-900 dark:text-white shadow-2xs border border-slate-200/70 dark:border-slate-700/80'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  <Mail className="w-3.5 h-3.5" />
+                  <span>Email Code</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setResetMethod('access_code');
+                    setResetError(null);
+                  }}
+                  className={`inline-flex items-center justify-center gap-1.5 h-9 rounded-lg transition-colors cursor-pointer ${
+                    resetMethod === 'access_code'
+                      ? 'bg-white dark:bg-[#0F1623] text-slate-900 dark:text-white shadow-2xs border border-slate-200/70 dark:border-slate-700/80'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                  }`}
+                >
+                  <KeyRound className="w-3.5 h-3.5" />
+                  <span>Access Code</span>
+                </button>
+              </div>
+
+              {resetError && (
+                <div className="rounded-lg bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900/70 px-3.5 py-2.5 text-xs text-red-800 dark:text-red-200">
+                  {resetError}
+                </div>
+              )}
+
+              {resetNotice && (
+                <div className="rounded-lg bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-900/70 px-3.5 py-2.5 text-xs text-emerald-900 dark:text-emerald-200 flex items-start gap-2">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                  <span>{resetNotice}</span>
+                </div>
+              )}
+
+              {resetMethod === 'email_code' && !resetCodeSent ? (
+                <form onSubmit={handleRequestResetCode} className="space-y-3.5">
+                  <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                    Enter your registered admin email to receive a one-time 6-digit reset code (valid for 15 minutes). Or switch to <strong>Access Code</strong> if you know your workspace secret.
+                  </p>
+                  <div>
+                    <label
+                      htmlFor="reset-email-request"
+                      className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1"
+                    >
+                      Admin Email Address
+                    </label>
+                    <input
+                      id="reset-email-request"
+                      type="email"
+                      autoFocus
+                      autoComplete="email"
+                      value={resetEmail}
+                      onChange={(e) => setResetEmail(e.target.value)}
+                      placeholder="admin@yourdomain.com"
+                      className="w-full h-10 px-3 text-sm bg-white dark:bg-slate-900/90 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-500/25 focus:border-teal-600 dark:focus:border-teal-400"
+                      required
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={resetBusy}
+                    className={`w-full h-11 inline-flex items-center justify-center gap-2 rounded-lg text-white text-sm font-semibold disabled:opacity-60 transition-colors cursor-pointer ${
+                      isAbundant
+                        ? 'bg-teal-600 hover:bg-teal-700 dark:bg-teal-500 dark:hover:bg-teal-400 dark:text-slate-950'
+                        : 'bg-[#0F2A44] hover:bg-[#173A5C] dark:bg-sky-500 dark:hover:bg-sky-400 dark:text-slate-950'
+                    }`}
+                  >
+                    <Mail className="w-4 h-4" />
+                    <span>{resetBusy ? 'Sending Code...' : 'Send 6-Digit Reset Code'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setResetCodeSent(true)}
+                    className="w-full text-center text-[11.5px] font-medium text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 underline cursor-pointer"
+                  >
+                    Already have a 6-digit code? Enter it now
+                  </button>
+                </form>
+              ) : (
+                <form onSubmit={handleConfirmPasswordReset} className="space-y-3.5">
+                  <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                    {resetMethod === 'email_code'
+                      ? 'Enter the 6-digit code sent to your inbox and choose a new password. All older admin sessions will be signed out automatically.'
+                      : 'Verify ownership with your configured Workspace Access Code (ADMIN_ACCESS_CODE) to immediately set a new password.'}
+                  </p>
+
+                  <div>
+                    <label
+                      htmlFor="reset-email-confirm"
+                      className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1"
+                    >
+                      Admin Email Address
+                    </label>
+                    <input
+                      id="reset-email-confirm"
+                      type="email"
+                      autoComplete="email"
+                      value={resetEmail}
+                      onChange={(e) => setResetEmail(e.target.value)}
+                      placeholder="admin@yourdomain.com"
+                      className="w-full h-10 px-3 text-sm bg-white dark:bg-slate-900/90 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-500/25 focus:border-teal-600 dark:focus:border-teal-400"
+                      required
+                    />
+                  </div>
+
+                  {resetMethod === 'email_code' ? (
+                    <div>
+                      <div className="flex items-center justify-between gap-2 mb-1">
+                        <label
+                          htmlFor="reset-six-digit-code"
+                          className="block text-xs font-semibold text-slate-700 dark:text-slate-200"
+                        >
+                          6-Digit Email Reset Code
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setResetCodeSent(false);
+                            setResetError(null);
+                          }}
+                          className="text-[11px] font-semibold text-teal-700 dark:text-teal-400 hover:underline cursor-pointer"
+                        >
+                          Resend code
+                        </button>
+                      </div>
+                      <input
+                        id="reset-six-digit-code"
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={6}
+                        autoComplete="one-time-code"
+                        value={resetCode}
+                        onChange={(e) => setResetCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                        placeholder="000000"
+                        className="w-full h-10 px-3 text-sm font-mono tracking-widest bg-white dark:bg-slate-900/90 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-500/25 focus:border-teal-600 dark:focus:border-teal-400"
+                        required
+                      />
+                    </div>
+                  ) : (
+                    <div>
+                      <label
+                        htmlFor="reset-access-code"
+                        className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1"
+                      >
+                        Workspace Access Code
+                      </label>
+                      <input
+                        id="reset-access-code"
+                        type={showSecret ? 'text' : 'password'}
+                        autoComplete="off"
+                        value={resetAccessCode}
+                        onChange={(e) => setResetAccessCode(e.target.value)}
+                        placeholder="Enter ADMIN_ACCESS_CODE"
+                        className="w-full h-10 px-3 text-sm bg-white dark:bg-slate-900/90 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-500/25 focus:border-teal-600 dark:focus:border-teal-400"
+                        required
+                      />
+                    </div>
+                  )}
+
+                  <div>
+                    <label
+                      htmlFor="reset-new-password"
+                      className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1"
+                    >
+                      New Password (min {authStatus.minPasswordLength} characters)
+                    </label>
+                    <div className="relative">
+                      <input
+                        id="reset-new-password"
+                        type={showSecret ? 'text' : 'password'}
+                        autoComplete="new-password"
+                        value={resetNewPassword}
+                        onChange={(e) => setResetNewPassword(e.target.value)}
+                        placeholder={`At least ${authStatus.minPasswordLength} characters`}
+                        className="w-full h-10 pl-3 pr-10 text-sm bg-white dark:bg-slate-900/90 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-500/25 focus:border-teal-600 dark:focus:border-teal-400"
+                        required
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowSecret((prev) => !prev)}
+                        aria-label={showSecret ? 'Hide password' : 'Show password'}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200 p-1 cursor-pointer"
+                      >
+                        {showSecret ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="reset-confirm-password"
+                      className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1"
+                    >
+                      Confirm New Password
+                    </label>
+                    <input
+                      id="reset-confirm-password"
+                      type={showSecret ? 'text' : 'password'}
+                      autoComplete="new-password"
+                      value={resetConfirmPassword}
+                      onChange={(e) => setResetConfirmPassword(e.target.value)}
+                      placeholder="Re-enter new password"
+                      className="w-full h-10 px-3 text-sm bg-white dark:bg-slate-900/90 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-500/25 focus:border-teal-600 dark:focus:border-teal-400"
+                      required
+                    />
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={resetBusy}
+                    className={`w-full h-11 inline-flex items-center justify-center gap-2 rounded-lg text-white text-sm font-semibold disabled:opacity-60 transition-colors cursor-pointer ${
+                      isAbundant
+                        ? 'bg-teal-600 hover:bg-teal-700 dark:bg-teal-500 dark:hover:bg-teal-400 dark:text-slate-950'
+                        : 'bg-[#0F2A44] hover:bg-[#173A5C] dark:bg-sky-500 dark:hover:bg-sky-400 dark:text-slate-950'
+                    }`}
+                  >
+                    <RotateCcw className="w-4 h-4" />
+                    <span>{resetBusy ? 'Updating Password...' : 'Reset Password & Sign In'}</span>
+                  </button>
+                </form>
+              )}
             </div>
           ) : (
             <>
@@ -180,6 +561,13 @@ export const WorkspaceAuthGate: React.FC<WorkspaceAuthGateProps> = ({
                   <span>Access Code</span>
                 </button>
               </div>
+
+              {resetNotice && (
+                <div className="rounded-lg bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-900/70 px-3.5 py-2.5 text-xs text-emerald-900 dark:text-emerald-200 flex items-start gap-2">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+                  <span>{resetNotice}</span>
+                </div>
+              )}
 
               {authError && (
                 <div className="rounded-lg bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900/70 px-3.5 py-2.5 text-xs text-red-800 dark:text-red-200">
@@ -236,12 +624,23 @@ export const WorkspaceAuthGate: React.FC<WorkspaceAuthGateProps> = ({
                   </div>
 
                   <div>
-                    <label
-                      htmlFor="workspace-password"
-                      className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1"
-                    >
-                      {isOwnerSetup ? `Password (min ${authStatus.minPasswordLength} characters)` : 'Password'}
-                    </label>
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <label
+                        htmlFor="workspace-password"
+                        className="block text-xs font-semibold text-slate-700 dark:text-slate-200"
+                      >
+                        {isOwnerSetup ? `Password (min ${authStatus.minPasswordLength} characters)` : 'Password'}
+                      </label>
+                      {!isOwnerSetup && (
+                        <button
+                          type="button"
+                          onClick={openPasswordReset}
+                          className="text-[11.5px] font-semibold text-teal-700 dark:text-teal-400 hover:underline cursor-pointer"
+                        >
+                          Forgot password?
+                        </button>
+                      )}
+                    </div>
                     <div className="relative">
                       <input
                         id="workspace-password"
@@ -425,9 +824,19 @@ export const WorkspaceAuthGate: React.FC<WorkspaceAuthGateProps> = ({
               <Lock className="w-3.5 h-3.5 shrink-0" />
               <span>One account for Admin &amp; Abundant</span>
             </span>
-            <span className="font-mono text-[10.5px] text-slate-500 dark:text-slate-400">
-              PBKDF2 · Bearer
-            </span>
+            {!resetMode ? (
+              <button
+                type="button"
+                onClick={openPasswordReset}
+                className="text-[11px] font-semibold text-teal-700 dark:text-teal-400 hover:underline cursor-pointer whitespace-nowrap"
+              >
+                Reset password
+              </button>
+            ) : (
+              <span className="font-mono text-[10.5px] text-slate-500 dark:text-slate-400">
+                PBKDF2 · Bearer
+              </span>
+            )}
           </div>
         </div>
       </main>

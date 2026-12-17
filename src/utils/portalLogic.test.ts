@@ -51,7 +51,9 @@ import {
   buildClearAdminSessionCookie,
   extractBearerToken,
   extractSessionCookieToken,
+  generateAdminResetCode,
   hashAdminAccessCode,
+  hashAdminResetCode,
   isSameOriginMutationAllowed,
   normalizeAdminEmail,
   signAdminSessionToken,
@@ -59,6 +61,7 @@ import {
   validateAdminEmailFormat,
   validateAdminPasswordFormat,
   verifyAdminAccessCodeHash,
+  verifyAdminResetCodeHash,
   verifyAdminSessionToken,
   verifyEnvAdminAccessCode,
 } from './adminAuth';
@@ -654,9 +657,20 @@ test('validateAdminCodeFormat and PBKDF2 hash/verify protect admin secret codes 
   assert.equal(validateAdminCodeFormat('secret99').ok, true);
 
   const hash = await hashAdminAccessCode('  MySecret99  ');
-  assert.ok(hash.startsWith('pbkdf2_sha256$100000$'));
+  assert.ok(hash.startsWith('pbkdf2_sha256$50000$'));
   assert.equal(await verifyAdminAccessCodeHash('MySecret99', hash), true);
   assert.equal(await verifyAdminAccessCodeHash('WrongCode99', hash), false);
+
+  // Verify 6-digit password reset OTP generation and salted constant-time hash verification
+  const resetCode = generateAdminResetCode();
+  assert.match(resetCode, /^\d{6}$/);
+  const resetHash = await hashAdminResetCode(resetCode);
+  assert.ok(resetHash.startsWith('reset_sha256$'));
+  assert.equal(await verifyAdminResetCodeHash(resetCode, resetHash), true);
+  assert.equal(
+    await verifyAdminResetCodeHash(resetCode === '000000' ? '111111' : '000000', resetHash),
+    false
+  );
 
   assert.equal(await verifyEnvAdminAccessCode('OpsSecret!1', 'OpsSecret!1'), true);
   assert.equal(await verifyEnvAdminAccessCode('OpsSecret!2', 'OpsSecret!1'), false);

@@ -529,6 +529,10 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
         authSubmitting={authSubmitting}
         onSubmitEmailAuth={handleSubmitEmailAuth}
         onSubmitCode={handleSubmitAuth}
+        onPasswordResetSuccess={(token, user) => {
+          onSessionChange(token, user);
+          showStatusMessage('Admin password updated and signed in.', 'success');
+        }}
         onNavigateOtherApp={onOpenAdmin}
       />
     );

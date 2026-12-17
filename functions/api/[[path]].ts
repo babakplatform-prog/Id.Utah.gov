@@ -76,12 +76,16 @@ import {
   upsertEmailWaveAndAddEmailsD1,
 } from '../_compliance';
 import {
+  ADMIN_RESET_CODE_TTL_MS,
+  ADMIN_RESET_MAX_ATTEMPTS,
   type AdminTokenUserClaim,
   buildAdminSessionCookie,
   buildClearAdminSessionCookie,
   extractBearerToken,
   extractSessionCookieToken,
+  generateAdminResetCode,
   hashAdminAccessCode,
+  hashAdminResetCode,
   isSameOriginMutationAllowed,
   MIN_ADMIN_CODE_LENGTH,
   MIN_ADMIN_PASSWORD_LENGTH,
@@ -90,6 +94,7 @@ import {
   validateAdminEmailFormat,
   validateAdminPasswordFormat,
   verifyAdminAccessCodeHash,
+  verifyAdminResetCodeHash,
   verifyAdminSessionToken,
   verifyEnvAdminAccessCode,
 } from '../../src/utils/adminAuth';
@@ -244,6 +249,15 @@ async function ensureSchema(db: D1Database, env: PagesEnv): Promise<void> {
       )
     `),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_admin_users_email ON admin_users(email)'),
+    db.prepare(`
+      CREATE TABLE IF NOT EXISTS admin_password_resets (
+        email TEXT PRIMARY KEY,
+        code_hash TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      )
+    `),
     db.prepare(`
       CREATE TABLE IF NOT EXISTS newsletter_subscribers (
         id TEXT PRIMARY KEY,
@@ -894,6 +908,15 @@ async function isRequestAdminAuthorizedD1(
 }
 
 export async function onRequest(context: PagesEventContext): Promise<Response> {
+  try {
+    return await handleApiRequest(context);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Unexpected Cloudflare Function error.';
+    return jsonResponse({ error: `Server error: ${msg.slice(0, 220)}` }, 500);
+  }
+}
+
+async function handleApiRequest(context: PagesEventContext): Promise<Response> {
   const { request } = context;
   const env = normalizeCloudflareEnv(context.env);
   const url = new URL(request.url);
@@ -1055,7 +1078,10 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
     }
     const hash = await hashAdminAccessCode(rawCode);
     const updateRes = await db
-      .prepare("UPDATE admin_settings SET value = ? WHERE key = 'adminAccessCodeHash' AND value = ''")
+      .prepare(
+        `INSERT INTO admin_settings (key, value) VALUES ('adminAccessCodeHash', ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value WHERE admin_settings.value = ''`
+      )
       .bind(hash)
       .run();
     if (!updateRes.meta.changes) {
@@ -1150,6 +1176,248 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
         expiresAt,
         source: state.source,
         user: null,
+      },
+      200,
+      { 'Set-Cookie': buildAdminSessionCookie(token, { secure: isHttps }) }
+    );
+  }
+
+  // POST /api/admin/auth/reset-request
+  if (method === 'POST' && subPath === 'admin/auth/reset-request') {
+    const body = await readJsonBody(request);
+    const emailCheck = validateAdminEmailFormat(String(body.email ?? ''));
+    if (!emailCheck.ok) {
+      return jsonResponse({ error: emailCheck.error }, 400);
+    }
+
+    const resendApiKey = (env.RESEND_API_KEY || '').trim();
+    if (!resendApiKey) {
+      return jsonResponse(
+        {
+          error:
+            'Email delivery (RESEND_API_KEY) is not active on this deployment yet. Switch to the "Workspace Access Code" reset option to reset your password immediately.',
+        },
+        503
+      );
+    }
+
+    const row = await db
+      .prepare('SELECT id, email, full_name, role, created_at, last_login_at FROM admin_users WHERE email = ?')
+      .bind(emailCheck.email)
+      .first<Record<string, unknown>>();
+
+    if (row) {
+      const account = mapAdminUserRowD1(row);
+      const resetCode = generateAdminResetCode();
+      const codeHash = await hashAdminResetCode(resetCode);
+      const nowIso = new Date().toISOString();
+      const expiresAt = new Date(Date.now() + ADMIN_RESET_CODE_TTL_MS).toISOString();
+      await db
+        .prepare(
+          `INSERT INTO admin_password_resets (email, code_hash, expires_at, attempts, created_at)
+           VALUES (?, ?, ?, 0, ?)
+           ON CONFLICT(email) DO UPDATE SET
+             code_hash = excluded.code_hash,
+             expires_at = excluded.expires_at,
+             attempts = 0,
+             created_at = excluded.created_at`
+        )
+        .bind(account.email, codeHash, expiresAt, nowIso)
+        .run();
+
+      const configuredFrom = (env.RESEND_DEFAULT_FROM || '').trim();
+      const fromCheck = validateSendingSubdomainEmail(configuredFrom);
+      const defaultFrom = fromCheck.ok && fromCheck.email ? fromCheck.email : REQUIRED_FROM_EMAIL;
+
+      const text = [
+        `Hello ${account.fullName || 'Administrator'},`,
+        '',
+        'We received a request to reset the password for your UTAH Admin & Abundant workspace account.',
+        '',
+        `Your 6-digit password reset code is: ${resetCode}`,
+        '',
+        'This code expires in 15 minutes and can only be used once. If you did not request a password reset, you can safely ignore this email.',
+      ].join('\n');
+
+      const html = `<div style="font-family:Arial,sans-serif;max-width:520px;padding:20px;border:1px solid #e2e8f0;border-radius:10px;color:#0f172a;">
+        <h2 style="margin:0 0 10px;font-size:17px;color:#0f2a44;">Workspace Password Reset Code</h2>
+        <p style="margin:0 0 14px;font-size:13.5px;line-height:1.5;color:#334155;">Hello ${escapeHtml(account.fullName || 'Administrator')}, enter the one-time verification code below to set a new password for your UTAH Admin &amp; Abundant account.</p>
+        <div style="margin:16px 0;padding:14px 18px;background:#f8fafc;border:1px solid #cbd5e1;border-radius:8px;text-align:center;font-family:monospace;font-size:26px;font-weight:700;letter-spacing:6px;color:#0f2a44;">${escapeHtml(resetCode)}</div>
+        <p style="margin:0;font-size:12px;color:#64748b;">This code expires in 15 minutes and can only be used once. If you did not request a reset, you can safely ignore this message.</p>
+      </div>`;
+
+      try {
+        const resp = await fetch('https://api.resend.com/emails', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${resendApiKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            from: `${REQUIRED_FROM_NAME} <${defaultFrom}>`,
+            to: [account.email],
+            reply_to: REQUIRED_REPLY_TO_EMAIL,
+            subject: 'Your Admin Workspace Password Reset Code',
+            html,
+            text,
+          }),
+          signal: AbortSignal.timeout(10000),
+        });
+        if (!resp.ok) {
+          await db.prepare('DELETE FROM admin_password_resets WHERE email = ?').bind(account.email).run();
+          return jsonResponse(
+            {
+              error: `Could not deliver reset email via Resend (HTTP ${resp.status}). Use the "Workspace Access Code" option instead.`,
+            },
+            502
+          );
+        }
+      } catch {
+        await db.prepare('DELETE FROM admin_password_resets WHERE email = ?').bind(account.email).run();
+        return jsonResponse(
+          {
+            error:
+              'Unable to reach Resend to deliver the reset code. Use the "Workspace Access Code" option instead.',
+          },
+          502
+        );
+      }
+    }
+
+    return jsonResponse({
+      ok: true,
+      message:
+        'If an admin account matches that email address, a 6-digit reset code has been sent. Check your inbox (valid for 15 minutes).',
+    });
+  }
+
+  // POST /api/admin/auth/reset-confirm
+  if (method === 'POST' && subPath === 'admin/auth/reset-confirm') {
+    const state = await getAdminAuthStateD1(db, env);
+    const body = await readJsonBody(request);
+    const emailCheck = validateAdminEmailFormat(String(body.email ?? ''));
+    if (!emailCheck.ok) {
+      return jsonResponse({ error: emailCheck.error }, 400);
+    }
+
+    const rawNewPassword = String(body.newPassword ?? '');
+    const passCheck = validateAdminPasswordFormat(rawNewPassword);
+    if (!passCheck.ok) {
+      return jsonResponse({ error: passCheck.error }, 400);
+    }
+
+    const rawMethod = String(body.method ?? 'email_code').trim();
+    const resetMethod = rawMethod === 'access_code' ? 'access_code' : 'email_code';
+    const userRow = await db
+      .prepare('SELECT id, email, full_name, role, created_at, last_login_at FROM admin_users WHERE email = ?')
+      .bind(emailCheck.email)
+      .first<Record<string, unknown>>();
+
+    if (resetMethod === 'access_code') {
+      const rawAccessCode = String(body.accessCode ?? '').trim();
+      if (state.source === 'unset') {
+        return jsonResponse(
+          {
+            error:
+              'No Workspace Access Code is configured yet. Use the Email Reset Code option or configure ADMIN_ACCESS_CODE in Cloudflare Pages settings.',
+          },
+          400
+        );
+      }
+      if (!rawAccessCode) {
+        return jsonResponse({ error: 'Enter your Workspace Access Code to verify ownership.' }, 400);
+      }
+      const codeVerified =
+        state.source === 'env'
+          ? await verifyEnvAdminAccessCode(rawAccessCode, state.envCode)
+          : await verifyAdminAccessCodeHash(rawAccessCode, state.codeHash);
+      if (!codeVerified) {
+        return jsonResponse({ error: 'Incorrect Workspace Access Code.' }, 401);
+      }
+      if (!userRow) {
+        const totalUsers = await countAdminUsersD1(db);
+        if (totalUsers === 0) {
+          return jsonResponse(
+            {
+              error:
+                'No email login exists yet. Switch to "Create Email Login" and enter your Workspace Access Code to create your Owner account.',
+            },
+            404
+          );
+        }
+        return jsonResponse({ error: 'No admin account was found for that email address.' }, 404);
+      }
+    } else {
+      const rawResetCode = String(body.resetCode ?? '').trim();
+      if (!/^\d{6}$/.test(rawResetCode)) {
+        return jsonResponse({ error: 'Enter the 6-digit reset code from your email.' }, 400);
+      }
+      const resetRow = await db
+        .prepare('SELECT email, code_hash, expires_at, attempts FROM admin_password_resets WHERE email = ?')
+        .bind(emailCheck.email)
+        .first<{ email: string; code_hash: string; expires_at: string; attempts: number }>();
+
+      if (!userRow || !resetRow) {
+        return jsonResponse({ error: 'Invalid or expired reset code.' }, 401);
+      }
+      const expired = new Date(resetRow.expires_at).getTime() <= Date.now();
+      if (expired || Number(resetRow.attempts || 0) >= ADMIN_RESET_MAX_ATTEMPTS) {
+        await db.prepare('DELETE FROM admin_password_resets WHERE email = ?').bind(emailCheck.email).run();
+        return jsonResponse(
+          { error: 'This reset code has expired or reached its attempt limit. Request a new code.' },
+          401
+        );
+      }
+      const codeOk = await verifyAdminResetCodeHash(rawResetCode, resetRow.code_hash);
+      if (!codeOk) {
+        const nextAttempts = Number(resetRow.attempts || 0) + 1;
+        if (nextAttempts >= ADMIN_RESET_MAX_ATTEMPTS) {
+          await db.prepare('DELETE FROM admin_password_resets WHERE email = ?').bind(emailCheck.email).run();
+        } else {
+          await db
+            .prepare('UPDATE admin_password_resets SET attempts = attempts + 1 WHERE email = ?')
+            .bind(emailCheck.email)
+            .run();
+        }
+        return jsonResponse({ error: 'Invalid or expired reset code.' }, 401);
+      }
+    }
+
+    const account = mapAdminUserRowD1(userRow);
+    const newHash = await hashAdminAccessCode(rawNewPassword);
+    const nextVersion = state.tokenVersion + 1;
+    const nowIso = new Date().toISOString();
+    await db.batch([
+      db.prepare('DELETE FROM admin_password_resets WHERE email = ?').bind(account.email),
+      db
+        .prepare('UPDATE admin_users SET password_hash = ?, last_login_at = ? WHERE id = ?')
+        .bind(newHash, nowIso, account.id),
+      db
+        .prepare(
+          "INSERT INTO admin_settings (key, value) VALUES ('adminTokenVersion', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+        )
+        .bind(String(nextVersion)),
+    ]);
+
+    const userClaim: AdminTokenUserClaim = {
+      id: account.id,
+      email: account.email,
+      fullName: account.fullName,
+      role: account.role,
+    };
+    const { token, expiresAt } = await signAdminSessionToken(
+      state.signingSecret,
+      nextVersion,
+      undefined,
+      userClaim
+    );
+    return jsonResponse(
+      {
+        token,
+        expiresAt,
+        source: state.source === 'unset' ? 'claimed' : state.source,
+        user: userClaim,
+        message: 'Admin password reset successfully. All older sessions were signed out.',
       },
       200,
       { 'Set-Cookie': buildAdminSessionCookie(token, { secure: isHttps }) }

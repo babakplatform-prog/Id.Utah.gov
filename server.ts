@@ -64,12 +64,16 @@ import {
   claimInitialAdminUser,
   countAdminUsers,
   createAdminUser,
+  deleteAdminPasswordReset,
   deleteAdminUser,
   findAdminUserByEmail,
   findAdminUserById,
+  getAdminPasswordReset,
+  incrementAdminPasswordResetAttempts,
   listAdminUsers,
   touchAdminUserLastLogin,
   updateAdminUserPassword,
+  upsertAdminPasswordReset,
 } from './server/db.ts';
 import type {
   AdminAccountRole,
@@ -114,12 +118,16 @@ import {
 } from './src/utils/unsubscribeToken.ts';
 import { normalizeTagList } from './src/utils/subscriberImport.ts';
 import {
+  ADMIN_RESET_CODE_TTL_MS,
+  ADMIN_RESET_MAX_ATTEMPTS,
   type AdminTokenUserClaim,
   buildAdminSessionCookie,
   buildClearAdminSessionCookie,
   extractBearerToken,
   extractSessionCookieToken,
+  generateAdminResetCode,
   hashAdminAccessCode,
+  hashAdminResetCode,
   isSameOriginMutationAllowed,
   MIN_ADMIN_CODE_LENGTH,
   MIN_ADMIN_PASSWORD_LENGTH,
@@ -128,6 +136,7 @@ import {
   validateAdminEmailFormat,
   validateAdminPasswordFormat,
   verifyAdminAccessCodeHash,
+  verifyAdminResetCodeHash,
   verifyAdminSessionToken,
   verifyEnvAdminAccessCode,
 } from './src/utils/adminAuth.ts';
@@ -1065,11 +1074,233 @@ app.post('/api/admin/auth/login', async (req, res) => {
   });
 });
 
+app.post('/api/admin/auth/reset-request', async (req, res) => {
+  const ip = extractClientIp(req);
+  const throttle = checkAdminAuthThrottle(ip);
+  if (!throttle.allowed) {
+    res.status(429).json({
+      error: `Too many reset requests. Try again in ${throttle.retryAfterSec} seconds.`,
+    });
+    return;
+  }
+
+  const emailCheck = validateAdminEmailFormat(String(req.body?.email ?? ''));
+  if (!emailCheck.ok) {
+    res.status(400).json({ error: emailCheck.error });
+    return;
+  }
+
+  const resendApiKey = (process.env.RESEND_API_KEY || '').trim();
+  if (!resendApiKey) {
+    res.status(503).json({
+      error:
+        'Email delivery (RESEND_API_KEY) is not active on this server yet. Switch to the "Workspace Access Code" reset option to reset your password immediately.',
+    });
+    return;
+  }
+
+  const account = findAdminUserByEmail(emailCheck.email);
+  if (account) {
+    const resetCode = generateAdminResetCode();
+    const codeHash = await hashAdminResetCode(resetCode);
+    const expiresAt = new Date(Date.now() + ADMIN_RESET_CODE_TTL_MS).toISOString();
+    upsertAdminPasswordReset(account.email, codeHash, expiresAt);
+
+    const configuredFrom = (process.env.RESEND_DEFAULT_FROM || '').trim();
+    const fromCheck = validateSendingSubdomainEmail(configuredFrom);
+    const defaultFrom = fromCheck.ok && fromCheck.email ? fromCheck.email : REQUIRED_FROM_EMAIL;
+
+    const text = [
+      `Hello ${account.fullName || 'Administrator'},`,
+      '',
+      'We received a request to reset the password for your UTAH Admin & Abundant workspace account.',
+      '',
+      `Your 6-digit password reset code is: ${resetCode}`,
+      '',
+      'This code expires in 15 minutes and can only be used once. If you did not request a password reset, you can safely ignore this email.',
+    ].join('\n');
+
+    const html = `<div style="font-family:Arial,sans-serif;max-width:520px;padding:20px;border:1px solid #e2e8f0;border-radius:10px;color:#0f172a;">
+      <h2 style="margin:0 0 10px;font-size:17px;color:#0f2a44;">Workspace Password Reset Code</h2>
+      <p style="margin:0 0 14px;font-size:13.5px;line-height:1.5;color:#334155;">Hello ${escapeHtml(account.fullName || 'Administrator')}, enter the one-time verification code below to set a new password for your UTAH Admin &amp; Abundant account.</p>
+      <div style="margin:16px 0;padding:14px 18px;background:#f8fafc;border:1px solid #cbd5e1;border-radius:8px;text-align:center;font-family:monospace;font-size:26px;font-weight:700;letter-spacing:6px;color:#0f2a44;">${escapeHtml(resetCode)}</div>
+      <p style="margin:0;font-size:12px;color:#64748b;">This code expires in 15 minutes and can only be used once. If you did not request a reset, you can safely ignore this message.</p>
+    </div>`;
+
+    try {
+      const resp = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${resendApiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          from: `${REQUIRED_FROM_NAME} <${defaultFrom}>`,
+          to: [account.email],
+          reply_to: REQUIRED_REPLY_TO_EMAIL,
+          subject: 'Your Admin Workspace Password Reset Code',
+          html,
+          text,
+        }),
+        signal: AbortSignal.timeout(10000),
+      });
+      if (!resp.ok) {
+        deleteAdminPasswordReset(account.email);
+        res.status(502).json({
+          error: `Could not deliver reset email via Resend (HTTP ${resp.status}). Use the "Workspace Access Code" option instead.`,
+        });
+        return;
+      }
+    } catch {
+      deleteAdminPasswordReset(account.email);
+      res.status(502).json({
+        error:
+          'Unable to reach Resend to deliver the reset code. Use the "Workspace Access Code" option instead.',
+      });
+      return;
+    }
+  }
+
+  // Non-enumerating confirmation response
+  res.json({
+    ok: true,
+    message:
+      'If an admin account matches that email address, a 6-digit reset code has been sent. Check your inbox (valid for 15 minutes).',
+  });
+});
+
+app.post('/api/admin/auth/reset-confirm', async (req, res) => {
+  const ip = extractClientIp(req);
+  const throttle = checkAdminAuthThrottle(ip);
+  if (!throttle.allowed) {
+    res.status(429).json({
+      error: `Too many reset attempts. Try again in ${throttle.retryAfterSec} seconds.`,
+    });
+    return;
+  }
+
+  const emailCheck = validateAdminEmailFormat(String(req.body?.email ?? ''));
+  if (!emailCheck.ok) {
+    res.status(400).json({ error: emailCheck.error });
+    return;
+  }
+
+  const passCheck = validateAdminPasswordFormat(String(req.body?.newPassword ?? ''));
+  if (!passCheck.ok) {
+    res.status(400).json({ error: passCheck.error });
+    return;
+  }
+
+  const rawMethod = String(req.body?.method ?? 'email_code').trim();
+  const method = rawMethod === 'access_code' ? 'access_code' : 'email_code';
+  const account = findAdminUserByEmail(emailCheck.email);
+
+  if (method === 'access_code') {
+    const rawAccessCode = String(req.body?.accessCode ?? '').trim();
+    const { source, envCode, meta } = getConfiguredAdminSource();
+    if (source === 'unset') {
+      res.status(400).json({
+        error:
+          'No Workspace Access Code is configured yet. Use the Email Reset Code option or configure ADMIN_ACCESS_CODE in server Secrets.',
+      });
+      return;
+    }
+    if (!rawAccessCode) {
+      res.status(400).json({ error: 'Enter your Workspace Access Code to verify ownership.' });
+      return;
+    }
+    const codeVerified =
+      source === 'env'
+        ? await verifyEnvAdminAccessCode(rawAccessCode, envCode)
+        : await verifyAdminAccessCodeHash(rawAccessCode, meta.codeHash);
+    if (!codeVerified) {
+      recordAdminAuthFailure(ip);
+      res.status(401).json({ error: 'Incorrect Workspace Access Code.' });
+      return;
+    }
+    if (!account) {
+      if (countAdminUsers() === 0) {
+        res.status(404).json({
+          error:
+            'No email login exists yet. Switch to "Create Email Login" and enter your Workspace Access Code to create your Owner account.',
+        });
+        return;
+      }
+      res.status(404).json({ error: 'No admin account was found for that email address.' });
+      return;
+    }
+  } else {
+    const rawResetCode = String(req.body?.resetCode ?? '').trim();
+    if (!/^\d{6}$/.test(rawResetCode)) {
+      res.status(400).json({ error: 'Enter the 6-digit reset code from your email.' });
+      return;
+    }
+    const resetRow = getAdminPasswordReset(emailCheck.email);
+    if (!account || !resetRow) {
+      recordAdminAuthFailure(ip);
+      res.status(401).json({ error: 'Invalid or expired reset code.' });
+      return;
+    }
+    const expired = new Date(resetRow.expiresAt).getTime() <= Date.now();
+    if (expired || resetRow.attempts >= ADMIN_RESET_MAX_ATTEMPTS) {
+      deleteAdminPasswordReset(emailCheck.email);
+      recordAdminAuthFailure(ip);
+      res.status(401).json({
+        error: 'This reset code has expired or reached its attempt limit. Request a new code.',
+      });
+      return;
+    }
+    const codeOk = await verifyAdminResetCodeHash(rawResetCode, resetRow.codeHash);
+    if (!codeOk) {
+      const nextAttempts = incrementAdminPasswordResetAttempts(emailCheck.email);
+      if (nextAttempts >= ADMIN_RESET_MAX_ATTEMPTS) {
+        deleteAdminPasswordReset(emailCheck.email);
+      }
+      recordAdminAuthFailure(ip);
+      res.status(401).json({ error: 'Invalid or expired reset code.' });
+      return;
+    }
+  }
+
+  deleteAdminPasswordReset(account.email);
+  const newHash = await hashAdminAccessCode(String(req.body?.newPassword ?? ''));
+  const nextVersion = updateAdminUserPassword(account.id, newHash);
+  touchAdminUserLastLogin(account.id);
+  adminAuthAttempts.delete(ip);
+
+  const userClaim: AdminTokenUserClaim = {
+    id: account.id,
+    email: account.email,
+    fullName: account.fullName,
+    role: account.role,
+  };
+  const { token, expiresAt } = await signAdminSessionToken(
+    getAdminSessionSecret(),
+    nextVersion,
+    undefined,
+    userClaim
+  );
+  const { source } = getConfiguredAdminSource();
+  res.setHeader(
+    'Set-Cookie',
+    buildAdminSessionCookie(token, { secure: isSecureExpressRequest(req) })
+  );
+  res.json({
+    token,
+    expiresAt,
+    source: source === 'unset' ? 'claimed' : source,
+    user: userClaim,
+    message: 'Admin password reset successfully. All older sessions were signed out.',
+  });
+});
+
 app.use('/api/admin', async (req, res, next) => {
   if (
     req.path === '/auth/status' ||
     req.path === '/auth/login' ||
-    req.path === '/auth/setup'
+    req.path === '/auth/setup' ||
+    req.path === '/auth/reset-request' ||
+    req.path === '/auth/reset-confirm'
   ) {
     next();
     return;
