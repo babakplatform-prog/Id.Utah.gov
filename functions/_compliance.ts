@@ -287,9 +287,6 @@ export async function ensureComplianceTablesD1(db: D1Database): Promise<void> {
       )
     `),
     db.prepare(`
-      CREATE INDEX IF NOT EXISTS idx_drip_queue_drip_status ON drip_queue_items (drip_id, status)
-    `),
-    db.prepare(`
       CREATE TABLE IF NOT EXISTS email_blacklist (
         id TEXT PRIMARY KEY,
         pattern TEXT NOT NULL UNIQUE,
@@ -299,16 +296,6 @@ export async function ensureComplianceTablesD1(db: D1Database): Promise<void> {
         created_at TEXT NOT NULL
       )
     `),
-    db.prepare(`CREATE INDEX IF NOT EXISTS idx_newsletter_subscribers_created_at ON newsletter_subscribers (created_at DESC)`),
-    db.prepare(`CREATE INDEX IF NOT EXISTS idx_newsletter_subscribers_status_created ON newsletter_subscribers (status, created_at ASC)`),
-    db.prepare(`CREATE INDEX IF NOT EXISTS idx_newsletter_subscribers_unsubscribe_token ON newsletter_subscribers (unsubscribe_token)`),
-    db.prepare(`CREATE INDEX IF NOT EXISTS idx_newsletter_campaigns_created_at ON newsletter_campaigns (created_at DESC)`),
-    db.prepare(`CREATE INDEX IF NOT EXISTS idx_newsletter_send_logs_sent_at ON newsletter_send_logs (sent_at DESC)`),
-    db.prepare(`CREATE INDEX IF NOT EXISTS idx_newsletter_send_logs_resend_msg_id ON newsletter_send_logs (resend_message_id)`),
-    db.prepare(`CREATE INDEX IF NOT EXISTS idx_drip_campaigns_created_at ON drip_campaigns (created_at DESC)`),
-    db.prepare(`CREATE INDEX IF NOT EXISTS idx_drip_campaigns_status_next_run ON drip_campaigns (status, next_run_at ASC)`),
-    db.prepare(`CREATE INDEX IF NOT EXISTS idx_email_waves_order_created ON email_waves (wave_order ASC, created_at ASC)`),
-    db.prepare(`CREATE INDEX IF NOT EXISTS idx_email_blacklist_created_at ON email_blacklist (created_at DESC)`),
   ]);
 
   await ensureColumnD1(db, 'newsletter_subscribers', 'source', "TEXT NOT NULL DEFAULT 'Admin Opt-In Import'");
@@ -402,11 +389,47 @@ export function mapCampaignRowD1(row: Record<string, unknown>): NewsletterCampai
   };
 }
 
+export async function countSubscribersD1(
+  db: D1Database
+): Promise<{ total: number; subscribed: number }> {
+  const [totalRow, activeRow] = await Promise.all([
+    db.prepare('SELECT COUNT(*) AS cnt FROM newsletter_subscribers').first<{ cnt: number }>(),
+    db
+      .prepare("SELECT COUNT(*) AS cnt FROM newsletter_subscribers WHERE status = 'subscribed'")
+      .first<{ cnt: number }>(),
+  ]);
+  return {
+    total: Number(totalRow?.cnt ?? 0),
+    subscribed: Number(activeRow?.cnt ?? 0),
+  };
+}
+
+export async function listSubscribersPaginatedD1(
+  db: D1Database,
+  limit = 50,
+  offset = 0
+): Promise<{ subscribers: NewsletterSubscriberRecord[]; total: number; subscribed: number }> {
+  const safeLimit = Math.min(1000, Math.max(1, Math.floor(limit || 50)));
+  const safeOffset = Math.max(0, Math.floor(offset || 0));
+  const [res, counts] = await Promise.all([
+    db
+      .prepare('SELECT * FROM newsletter_subscribers ORDER BY created_at DESC LIMIT ? OFFSET ?')
+      .bind(safeLimit, safeOffset)
+      .all(),
+    countSubscribersD1(db),
+  ]);
+  return {
+    subscribers: res.results.map(mapSubscriberRowD1),
+    total: counts.total,
+    subscribed: counts.subscribed,
+  };
+}
+
 export async function listSubscribersD1(
   db: D1Database,
-  limit = 25000
+  limit = 1000
 ): Promise<NewsletterSubscriberRecord[]> {
-  const safeLimit = Math.min(50000, Math.max(1, Math.floor(limit || 25000)));
+  const safeLimit = Math.min(5000, Math.max(1, Math.floor(limit || 1000)));
   const res = await db
     .prepare('SELECT * FROM newsletter_subscribers ORDER BY created_at DESC LIMIT ?')
     .bind(safeLimit)
@@ -2219,9 +2242,14 @@ function mapEmailBlacklistRowD1(row: Record<string, unknown>): EmailBlacklistEnt
   };
 }
 
-export async function listEmailBlacklistD1(db: D1Database): Promise<EmailBlacklistEntry[]> {
+export async function listEmailBlacklistD1(
+  db: D1Database,
+  limit = 500
+): Promise<EmailBlacklistEntry[]> {
+  const safeLimit = Math.min(2000, Math.max(1, Math.floor(limit || 500)));
   const res = await db
-    .prepare('SELECT * FROM email_blacklist ORDER BY created_at DESC LIMIT 5000')
+    .prepare('SELECT * FROM email_blacklist ORDER BY created_at DESC LIMIT ?')
+    .bind(safeLimit)
     .all();
   return res.results.map(mapEmailBlacklistRowD1);
 }

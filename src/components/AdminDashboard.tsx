@@ -177,6 +177,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [alerts, setAlerts] = useState<VisitorAlertRecord[]>([]);
   const [accounts, setAccounts] = useState<RegisteredAccountRecord[]>([]);
   const [subscribers, setSubscribers] = useState<NewsletterSubscriberRecord[]>([]);
+  const [activeSubscriberCount, setActiveSubscriberCount] = useState<number | null>(null);
   const [resendConfigured, setResendConfigured] = useState(false);
   const [adminUsers, setAdminUsers] = useState<AdminUserAccount[]>([]);
 
@@ -352,6 +353,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         verificationLogs?: VerificationLogRecord[];
         alerts?: VisitorAlertRecord[];
         accounts?: RegisteredAccountRecord[];
+        activeSubscriberCount?: number;
         newsletterSubscribers?: NewsletterSubscriberRecord[];
         resendConfigured?: boolean;
         settings?: Partial<AdminSettings>;
@@ -381,6 +383,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         setAlerts(incomingAlerts);
         setAccounts(data.accounts || []);
         setSubscribers(data.newsletterSubscribers || []);
+        setActiveSubscriberCount(
+          typeof data.activeSubscriberCount === 'number' ? data.activeSubscriberCount : null
+        );
         setResendConfigured(Boolean(data.resendConfigured));
         if (data.settings) {
           setSettings((prev) => ({
@@ -934,8 +939,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   };
 
   const activeSubscribedCount = useMemo(
-    () => subscribers.filter((s) => s.status === 'subscribed').length,
-    [subscribers]
+    () =>
+      activeSubscriberCount !== null
+        ? activeSubscriberCount
+        : subscribers.filter((s) => s.status === 'subscribed').length,
+    [activeSubscriberCount, subscribers]
   );
 
   const filteredSessions = useMemo(() => {

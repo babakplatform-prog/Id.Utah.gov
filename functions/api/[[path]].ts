@@ -65,6 +65,7 @@ import {
   listEmailWavesD1,
   listSendLogsD1,
   listSubscribersD1,
+  listSubscribersPaginatedD1,
   mapCampaignRowD1,
   mapDripCampaignRowD1,
   mapSubscriberRowD1,
@@ -248,7 +249,6 @@ async function ensureSchema(db: D1Database, env: PagesEnv): Promise<void> {
         last_login_at TEXT NOT NULL DEFAULT ''
       )
     `),
-    db.prepare('CREATE INDEX IF NOT EXISTS idx_admin_users_email ON admin_users(email)'),
     db.prepare(`
       CREATE TABLE IF NOT EXISTS admin_password_resets (
         email TEXT PRIMARY KEY,
@@ -289,13 +289,6 @@ async function ensureSchema(db: D1Database, env: PagesEnv): Promise<void> {
         created_at TEXT NOT NULL
       )
     `),
-    db.prepare('CREATE INDEX IF NOT EXISTS idx_sessions_created_at ON sessions (created_at DESC)'),
-    db.prepare('CREATE INDEX IF NOT EXISTS idx_verification_logs_created_at ON verification_logs (created_at DESC)'),
-    db.prepare('CREATE INDEX IF NOT EXISTS idx_verification_logs_session_created ON verification_logs (session_id, created_at DESC)'),
-    db.prepare('CREATE INDEX IF NOT EXISTS idx_visitor_alerts_created_at ON visitor_alerts (created_at DESC)'),
-    db.prepare('CREATE INDEX IF NOT EXISTS idx_registered_accounts_created_at ON registered_accounts (created_at DESC)'),
-    db.prepare('CREATE INDEX IF NOT EXISTS idx_admin_users_created_at ON admin_users (created_at ASC)'),
-    db.prepare('CREATE INDEX IF NOT EXISTS idx_admin_users_role ON admin_users (role)'),
   ]);
 
   await ensureColumn(db, 'sessions', 'username', "TEXT NOT NULL DEFAULT ''");
@@ -542,26 +535,37 @@ async function getAdminDashboardDataD1(db: D1Database, env: PagesEnv) {
     logsRes,
     alertsRes,
     accountsRes,
-    subscribers,
-    campaigns,
-    sendLogs,
-    dripCampaigns,
-    settings,
-    portalConfig,
+    activeSubCountRow,
+    settingsRes,
   ] = await Promise.all([
-    db.prepare('SELECT * FROM sessions ORDER BY created_at DESC LIMIT 250').all(),
-    db.prepare('SELECT * FROM verification_logs ORDER BY created_at DESC LIMIT 400').all(),
-    db.prepare('SELECT * FROM visitor_alerts ORDER BY created_at DESC LIMIT 200').all(),
-    db.prepare('SELECT * FROM registered_accounts ORDER BY created_at DESC LIMIT 100').all(),
-    listSubscribersD1(db),
-    listCampaignsD1(db),
-    listSendLogsD1(db, 300),
-    listDripCampaignsD1(db),
-    getAdminSettingsD1(db),
-    getPortalConfigD1(db),
+    db.prepare('SELECT * FROM sessions ORDER BY created_at DESC LIMIT 100').all(),
+    db.prepare('SELECT * FROM verification_logs ORDER BY created_at DESC LIMIT 150').all(),
+    db.prepare('SELECT * FROM visitor_alerts ORDER BY created_at DESC LIMIT 100').all(),
+    db.prepare('SELECT * FROM registered_accounts ORDER BY created_at DESC LIMIT 50').all(),
+    db
+      .prepare("SELECT COUNT(*) AS cnt FROM newsletter_subscribers WHERE status = 'subscribed'")
+      .first<{ cnt: number }>(),
+    db.prepare('SELECT key, value FROM admin_settings').all<{ key: string; value: string }>(),
   ]);
-  // Pass already-loaded subscribers so listEmailWavesD1 does not perform a second full table scan
-  const emailWaves = await listEmailWavesD1(db, subscribers);
+
+  const settingsMap = new Map(settingsRes.results.map((r) => [r.key, r.value]));
+  const settings: AdminSettings = {
+    alertEmail: settingsMap.get('alertEmail') || 'alerts@loveportal.org',
+    webhookUrl: settingsMap.get('webhookUrl') || '',
+    externalDbApiKey: settingsMap.get('externalDbApiKey') || '',
+    emailAlertsEnabled: settingsMap.get('emailAlertsEnabled') !== 'false',
+    soundAlertsEnabled: settingsMap.get('soundAlertsEnabled') !== 'false',
+  };
+  const portalConfig = sanitizePortalConfig({
+    brandName: settingsMap.get('portalBrandName') || DEFAULT_PORTAL_CONFIG.brandName,
+    portalSubtitle: settingsMap.get('portalSubtitle') || DEFAULT_PORTAL_CONFIG.portalSubtitle,
+    footerTagline: settingsMap.get('portalFooterTagline') || DEFAULT_PORTAL_CONFIG.footerTagline,
+    orgName: settingsMap.get('portalOrgName') || DEFAULT_PORTAL_CONFIG.orgName,
+    primaryColor: settingsMap.get('portalPrimaryColor') || DEFAULT_PORTAL_CONFIG.primaryColor,
+    contactPlaceholder:
+      settingsMap.get('portalContactPlaceholder') || DEFAULT_PORTAL_CONFIG.contactPlaceholder,
+    showDemoCodeHint: settingsMap.get('portalShowDemoCodeHint') === 'true',
+  });
 
   const verificationLogs = logsRes.results.map(mapVerificationLogRow);
   const logsMap = new Map<string, VerificationLogRecord[]>();
@@ -582,11 +586,12 @@ async function getAdminDashboardDataD1(db: D1Database, env: PagesEnv) {
       email: String(row.email),
       createdAt: String(row.created_at),
     })) as RegisteredAccountRecord[],
-    newsletterSubscribers: subscribers,
-    newsletterCampaigns: campaigns,
-    newsletterSendLogs: sendLogs,
-    dripCampaigns,
-    emailWaves,
+    activeSubscriberCount: Number(activeSubCountRow?.cnt ?? 0),
+    newsletterSubscribers: [],
+    newsletterCampaigns: [],
+    newsletterSendLogs: [],
+    dripCampaigns: [],
+    emailWaves: [],
     resendConfigured: Boolean(env.RESEND_API_KEY && env.RESEND_API_KEY.trim()),
     defaultFromEmail: REQUIRED_FROM_EMAIL,
     settings,
@@ -2408,6 +2413,42 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
     }
   }
 
+  // GET /api/admin/newsletter/subscribers (paginated endpoint: ?limit=50&offset=0)
+  if (method === 'GET' && subPath === 'admin/newsletter/subscribers') {
+    const limitParam = Number(url.searchParams.get('limit') || '50');
+    const offsetParam = Number(url.searchParams.get('offset') || '0');
+    if (d1QuotaExceeded) {
+      return jsonResponse({
+        subscribers: [],
+        total: 0,
+        subscribed: 0,
+        limit: limitParam,
+        offset: offsetParam,
+        d1QuotaExceeded: true,
+      });
+    }
+    try {
+      const page = await listSubscribersPaginatedD1(db, limitParam, offsetParam);
+      return jsonResponse({
+        ...page,
+        limit: Math.min(1000, Math.max(1, Math.floor(limitParam || 50))),
+        offset: Math.max(0, Math.floor(offsetParam || 0)),
+      });
+    } catch (err) {
+      if (isD1QuotaError(err)) {
+        return jsonResponse({
+          subscribers: [],
+          total: 0,
+          subscribed: 0,
+          limit: limitParam,
+          offset: offsetParam,
+          d1QuotaExceeded: true,
+        });
+      }
+      throw err;
+    }
+  }
+
   // GET /api/admin/newsletter
   if (method === 'GET' && subPath === 'admin/newsletter') {
     const baseMeta = {
@@ -2419,6 +2460,7 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
     };
     const emptyNewsletter = {
       subscribers: [],
+      subscriberCounts: { total: 0, subscribed: 0 },
       campaigns: [],
       sendLogs: [],
       dripCampaigns: [],
@@ -2431,16 +2473,19 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       return jsonResponse(emptyNewsletter);
     }
     try {
-      const subscribers = await listSubscribersD1(db);
+      const limitParam = Number(url.searchParams.get('limit') || '1000');
+      const offsetParam = Number(url.searchParams.get('offset') || '0');
+      const page = await listSubscribersPaginatedD1(db, limitParam, offsetParam);
       const [campaigns, sendLogs, dripCampaigns, emailWaves, emailBlacklist] = await Promise.all([
         listCampaignsD1(db),
-        listSendLogsD1(db, 300),
+        listSendLogsD1(db, 150),
         listDripCampaignsD1(db),
-        listEmailWavesD1(db, subscribers),
-        listEmailBlacklistD1(db),
+        listEmailWavesD1(db, page.subscribers),
+        listEmailBlacklistD1(db, 500),
       ]);
       return jsonResponse({
-        subscribers,
+        subscribers: page.subscribers,
+        subscriberCounts: { total: page.total, subscribed: page.subscribed },
         campaigns,
         sendLogs,
         dripCampaigns,
