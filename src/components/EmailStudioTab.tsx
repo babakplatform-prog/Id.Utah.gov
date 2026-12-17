@@ -4,6 +4,8 @@ import {
   AlertTriangle,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clock,
   Copy,
   Download,
@@ -292,6 +294,8 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
   const [selectedPresetId, setSelectedPresetId] = useState<string>('balanced');
   const [dripActionBusyId, setDripActionBusyId] = useState<string | null>(null);
   const [previewModalOpen, setPreviewModalOpen] = useState(false);
+  const [showSenderAdvanced, setShowSenderAdvanced] = useState(false);
+  const [showPacingPanel, setShowPacingPanel] = useState(false);
   const [editingDripId, setEditingDripId] = useState<string | null>(null);
   const [editDripWaveSize, setEditDripWaveSize] = useState(50);
   const [editDripIntervalMinutes, setEditDripIntervalMinutes] = useState(45);
@@ -1507,14 +1511,14 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
 
   const maxColumns = Math.max(...fileRows.slice(0, 10).map((r) => r.length), 1);
 
-  const showKpis =
-    activeSection === 'all' || activeSection === 'audience' || activeSection === 'compose';
+  const showKpis = activeSection === 'all' || activeSection === 'audience';
   const showAudience = activeSection === 'all' || activeSection === 'audience';
   const showComposer = activeSection === 'all' || activeSection === 'compose';
   const showDeliverability = activeSection === 'all' || activeSection === 'deliverability';
   const showWaves = activeSection === 'all' || activeSection === 'waves';
   const showHistory = activeSection === 'all' || activeSection === 'history';
   const showPrimaryGrid = showAudience || showComposer || showDeliverability;
+  const isFocusedCompose = activeSection === 'compose';
 
   return (
     <div className="space-y-5">
@@ -2224,47 +2228,37 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
         {(showComposer || showDeliverability) && (
         <div className={activeSection === 'all' ? 'lg:col-span-7 space-y-5' : 'lg:col-span-12 space-y-5'}>
           {showComposer && (
-          <>
+          <div className={isFocusedCompose ? 'grid grid-cols-1 xl:grid-cols-12 gap-5 items-start' : 'space-y-5'}>
           <section
             ref={composerSectionRef}
-            className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5 space-y-4"
+            className={`${isFocusedCompose ? 'xl:col-span-7' : ''} bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5 space-y-4`}
           >
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-200/80 dark:border-slate-800/80">
+              <div className="min-w-0">
                 <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
                   <Send className="w-4 h-4 text-[#0F2A44] dark:text-teal-400" />
-                  <span>Compliant Bulk Email Composer (Resend Subdomain)</span>
+                  <span>Email Composer</span>
                 </h2>
-                <p className="text-[11.5px] text-slate-500 dark:text-slate-400 mt-0.5">
-                  Sends exclusively from <code>mail.departmentofworkforceservices.com.ng</code> with HMAC-SHA256 RFC-8058 one-click unsubscribe headers.
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
+                  Sending via <code>{campFromEmail}</code>
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
-                  onClick={() => setPreviewModalOpen(true)}
-                  className="inline-flex items-center gap-1 text-[11px] font-semibold px-2.5 py-1 rounded bg-[#0F2A44] text-white hover:bg-[#173B5E] cursor-pointer"
+                  onClick={handleLoadClaimTemplate}
+                  className="inline-flex items-center gap-1 text-[11px] font-semibold px-2.5 py-1 rounded-lg border border-blue-200 dark:border-sky-900/70 bg-blue-50 dark:bg-sky-950/40 text-[#0F2A44] dark:text-teal-400 hover:bg-blue-100 dark:hover:bg-sky-900/60 cursor-pointer"
                 >
-                  <Eye className="w-3.5 h-3.5 text-[#E8C97A]" />
-                  <span>Preview &amp; Inspect Variables</span>
+                  <span>Load Template</span>
                 </button>
                 <button
                   type="button"
-                  onClick={handleLoadClaimTemplate}
-                  className="inline-flex items-center gap-1 text-[11px] font-semibold px-2.5 py-0.5 rounded border border-blue-200 dark:border-sky-900/70 bg-blue-50 dark:bg-sky-950/40 text-[#0F2A44] dark:text-teal-400 hover:bg-blue-100 dark:hover:bg-sky-900/60 cursor-pointer"
+                  onClick={() => setPreviewModalOpen(true)}
+                  className="inline-flex items-center gap-1 text-[11px] font-semibold px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1623] text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800/60 cursor-pointer"
                 >
-                  <span>Load Benefit Notice Template</span>
+                  <Eye className="w-3.5 h-3.5" />
+                  <span>Full Preview</span>
                 </button>
-                {onCopySenderLink && (
-                  <button
-                    type="button"
-                    onClick={onCopySenderLink}
-                    className="inline-flex items-center gap-1 text-[11px] font-semibold px-2.5 py-0.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1623] text-[#0F2A44] dark:text-teal-400 hover:bg-slate-50 dark:hover:bg-slate-800/60 cursor-pointer"
-                  >
-                    <Copy className="w-3 h-3" />
-                    <span>Share Sender Link</span>
-                  </button>
-                )}
                 <span
                   className={`text-[11px] font-semibold px-2 py-0.5 rounded border ${
                     resendConfigured
@@ -2272,86 +2266,22 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                       : 'bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-900/70'
                   }`}
                 >
-                  {resendConfigured ? 'Resend API Ready' : 'Missing RESEND_API_KEY'}
-                </span>
-                <span
-                  className={`text-[11px] font-semibold px-2 py-0.5 rounded border ${
-                    webhookConfigured
-                      ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 border-emerald-200 dark:border-emerald-900/70'
-                      : 'bg-slate-100 dark:bg-slate-800/80 text-slate-600 dark:text-slate-400 border-slate-200 dark:border-slate-800'
-                  }`}
-                >
-                  {webhookConfigured ? 'Webhook Verified' : 'Webhook Secret Optional'}
+                  {resendConfigured ? 'Resend Ready' : 'Missing RESEND_API_KEY'}
                 </span>
               </div>
             </div>
 
-            {/* Sender Identity */}
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <div>
-                <label htmlFor="cmp-from-name" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                  From Name
-                </label>
-                <input
-                  id="cmp-from-name"
-                  type="text"
-                  value={campFromName}
-                  onChange={(e) => setCampFromName(e.target.value)}
-                  className="w-full h-8.5 px-2.5 text-xs border border-slate-300 dark:border-slate-700 rounded focus:outline-none focus:border-[#0F2A44]"
-                />
-                <p className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-1">
-                  The sender display name recipients see in their inbox before opening.
-                </p>
-              </div>
-              <div>
-                <label htmlFor="cmp-from-email" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                  Sending Address (<code>mail.</code> subdomain only)
-                </label>
-                <input
-                  id="cmp-from-email"
-                  type="email"
-                  value={campFromEmail}
-                  onChange={(e) => setCampFromEmail(e.target.value)}
-                  className={`w-full h-8.5 px-2.5 text-xs border rounded focus:outline-none ${
-                    subdomainCheck.ok ? 'border-slate-300 dark:border-slate-700 focus:border-[#0F2A44]' : 'border-red-400 bg-red-50/40 dark:bg-red-950/30'
-                  }`}
-                />
-                {!subdomainCheck.ok ? (
-                  <p className="text-[10.5px] text-red-600 dark:text-red-400 mt-1">{subdomainCheck.error}</p>
-                ) : (
-                  <p className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-1">
-                    Verified Resend sender address on your dedicated mail subdomain.
-                  </p>
-                )}
-              </div>
-              <div>
-                <label htmlFor="cmp-reply-to" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                  Reply-To (HmailPlus Mailbox)
-                </label>
-                <input
-                  id="cmp-reply-to"
-                  type="email"
-                  value={campReplyTo}
-                  onChange={(e) => setCampReplyTo(e.target.value)}
-                  className="w-full h-8.5 px-2.5 text-xs border border-slate-300 dark:border-slate-700 rounded focus:outline-none focus:border-[#0F2A44]"
-                />
-                <p className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-1">
-                  Inbox that receives replies whenever a recipient hits &ldquo;Reply&rdquo;.
-                </p>
-              </div>
-            </div>
-
-            {/* Audience, Type, Batch Throttle */}
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 rounded-md p-3">
+            {/* Compact Audience & Delivery Bar */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 rounded-lg p-3">
               <div>
                 <label htmlFor="cmp-audience" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                  Target Audience ({targetAudienceCount} eligible)
+                  Target Audience ({targetAudienceCount.toLocaleString()} eligible)
                 </label>
                 <select
                   id="cmp-audience"
                   value={audienceTag}
                   onChange={(e) => setAudienceTag(e.target.value)}
-                  className="w-full h-8 px-2 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded"
+                  className="w-full h-8.5 px-2 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded"
                 >
                   <option value="">All Active Subscribers ({kpiStats.active})</option>
                   {availableTags.map(([tag, count]) => (
@@ -2360,70 +2290,16 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                     </option>
                   ))}
                 </select>
-                <p className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-1">
-                  Choose everyone subscribed or narrow delivery to one tag or wave.
-                </p>
               </div>
               <div>
                 <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                  Template Style
+                  Delivery Mode
                 </label>
-                <div className="grid grid-cols-2 gap-1 p-0.5 bg-slate-200/70 dark:bg-slate-800 rounded h-8">
-                  <button
-                    type="button"
-                    onClick={() => setCampType('newsletter')}
-                    className={`text-[11px] font-semibold rounded ${
-                      campType === 'newsletter' ? 'bg-white dark:bg-[#0F1623] text-[#0F2A44] dark:text-teal-400' : 'text-slate-600 dark:text-slate-400'
-                    }`}
-                  >
-                    Newsletter
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setCampType('promotion')}
-                    className={`text-[11px] font-semibold rounded ${
-                      campType === 'promotion' ? 'bg-white dark:bg-[#0F1623] text-[#0F2A44] dark:text-teal-400' : 'text-slate-600 dark:text-slate-400'
-                    }`}
-                  >
-                    Announcement
-                  </button>
-                </div>
-                <p className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-1">
-                  Switches the email layout header between formal notice and announcement styling.
-                </p>
-              </div>
-              <div>
-                <label htmlFor="cmp-throttle" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                  Batch Rate Limit
-                </label>
-                <select
-                  id="cmp-throttle"
-                  value={batchDelayMs}
-                  onChange={(e) => setBatchDelayMs(Number(e.target.value))}
-                  className="w-full h-8 px-2 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded"
-                >
-                  <option value={600}>Standard (100 / 0.6s)</option>
-                  <option value={1000}>Safe Warmup (100 / 1.0s)</option>
-                  <option value={1500}>Conservative (100 / 1.5s)</option>
-                </select>
-                <p className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-1">
-                  Pause between API batches to protect domain reputation and avoid spam throttling.
-                </p>
-              </div>
-            </div>
-
-            {/* Delivery Mode: Immediate Broadcast vs Batch Automation Schedule */}
-            <div className="rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/70 p-3 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="text-[11.5px] font-bold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
-                  <Clock className="w-3.5 h-3.5 text-[#0F2A44] dark:text-teal-400" />
-                  <span>Batch Sending Automation &amp; Interval Setup</span>
-                </div>
-                <div className="inline-grid grid-cols-2 gap-1 p-0.5 bg-slate-200/80 rounded text-[11px] font-semibold">
+                <div className="grid grid-cols-2 gap-1 p-0.5 bg-slate-200/80 dark:bg-slate-800 rounded h-8.5 text-[11px] font-semibold">
                   <button
                     type="button"
                     onClick={() => setDeliveryMode('drip')}
-                    className={`px-2.5 py-1 rounded cursor-pointer ${
+                    className={`rounded cursor-pointer ${
                       deliveryMode === 'drip' ? 'bg-white dark:bg-[#0F1623] text-[#0F2A44] dark:text-teal-400' : 'text-slate-600 dark:text-slate-400'
                     }`}
                   >
@@ -2432,7 +2308,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                   <button
                     type="button"
                     onClick={() => setDeliveryMode('instant')}
-                    className={`px-2.5 py-1 rounded cursor-pointer ${
+                    className={`rounded cursor-pointer ${
                       deliveryMode === 'instant' ? 'bg-white dark:bg-[#0F1623] text-[#0F2A44] dark:text-teal-400' : 'text-slate-600 dark:text-slate-400'
                     }`}
                   >
@@ -2440,155 +2316,314 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                   </button>
                 </div>
               </div>
+            </div>
 
-              {deliveryMode === 'drip' && (
-                <div className="space-y-3 pt-1 border-t border-slate-200 dark:border-slate-800">
-                  {/* Recommended Automation Interval Presets */}
-                  <div className="space-y-1.5">
-                    <div className="text-[10.5px] font-semibold text-slate-600 dark:text-slate-400 flex items-center justify-between">
-                      <span>Recommended Deliverability Cadence Presets (click to apply)</span>
-                      <span className="text-emerald-700 dark:text-emerald-400 font-bold">Best default: 50 emails / 45 min</span>
-                    </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                      {BATCH_AUTOMATION_PRESETS.map((preset) => {
-                        const active =
-                          selectedPresetId === preset.id ||
-                          (dripWaveSize === preset.waveSize &&
-                            dripIntervalMinutes === preset.intervalMinutes);
-                        return (
-                          <button
-                            key={preset.id}
-                            type="button"
-                            onClick={() => handleApplyAutomationPreset(preset.id)}
-                            className={`text-left p-2.5 rounded-lg border transition-colors cursor-pointer ${
-                              active
-                                ? 'bg-white dark:bg-[#0F1623] border-[#0F2A44] ring-1 ring-[#0F2A44]/20 shadow-2xs'
-                                : 'bg-white/70 dark:bg-[#0F1623]/70 border-slate-200 dark:border-slate-800 hover:bg-white'
-                            }`}
-                          >
-                            <div className="flex items-center justify-between gap-1.5">
-                              <span className="text-[11.5px] font-bold text-slate-900 dark:text-slate-100">
-                                {preset.label}
-                              </span>
-                              <span
-                                className={`text-[9.5px] font-bold uppercase px-1.5 py-0.5 rounded border ${
-                                  preset.id === 'balanced'
-                                    ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 border-emerald-200 dark:border-emerald-900/70'
-                                    : 'bg-slate-100 dark:bg-slate-800/80 text-slate-600 dark:text-slate-400 border-slate-200 dark:border-slate-800'
-                                }`}
-                              >
-                                {preset.badge}
-                              </span>
-                            </div>
-                            <div className="text-[11px] font-semibold text-[#0066CC] dark:text-sky-400 mt-0.5">
-                              {preset.waveSize} emails every{' '}
-                              {preset.intervalMinutes >= 1440
-                                ? `${preset.intervalMinutes / 1440}d`
-                                : preset.intervalMinutes >= 60 && preset.intervalMinutes % 60 === 0
-                                ? `${preset.intervalMinutes / 60}h`
-                                : `${preset.intervalMinutes}m`}
-                            </div>
-                            <div className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-0.5 leading-snug">
-                              {preset.rationale}
-                            </div>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                    <div>
-                      <label htmlFor="drip-wave-size" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                        Emails per Batch
-                      </label>
-                      <select
-                        id="drip-wave-size"
-                        value={dripWaveSize}
-                        onChange={(e) => {
-                          setSelectedPresetId('custom');
-                          setDripWaveSize(Number(e.target.value));
-                        }}
-                        className="w-full h-8 px-2 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded"
-                      >
-                        <option value={25}>25 / batch (Warm-Up)</option>
-                        <option value={50}>50 / batch (Recommended)</option>
-                        <option value={100}>100 / batch (Established)</option>
-                        <option value={250}>250 / batch</option>
-                        <option value={500}>500 / batch</option>
-                      </select>
-                    </div>
-                    <div>
-                      <label htmlFor="drip-interval" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                        Wait Interval Between Batches
-                      </label>
-                      <select
-                        id="drip-interval"
-                        value={dripIntervalMinutes}
-                        onChange={(e) => {
-                          setSelectedPresetId('custom');
-                          setDripIntervalMinutes(Number(e.target.value));
-                        }}
-                        className="w-full h-8 px-2 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded"
-                      >
-                        <option value={15}>Every 15 minutes</option>
-                        <option value={30}>Every 30 minutes (Established)</option>
-                        <option value={45}>Every 45 minutes (Optimal Default)</option>
-                        <option value={60}>Every 60 minutes (Domain Warm-Up)</option>
-                        <option value={180}>Every 3 hours</option>
-                        <option value={360}>Every 6 hours</option>
-                        <option value={1440}>Every 24 hours (Daily Cohort)</option>
-                      </select>
-                    </div>
-                    <div>
-                      <label htmlFor="drip-start-delay" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                        First Batch Starts
-                      </label>
-                      <select
-                        id="drip-start-delay"
-                        value={dripStartDelayMinutes}
-                        onChange={(e) => setDripStartDelayMinutes(Number(e.target.value))}
-                        className="w-full h-8 px-2 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded"
-                      >
-                        <option value={0}>Immediately (Batch 1 now)</option>
-                        <option value={15}>In 15 minutes</option>
-                        <option value={45}>In 45 minutes</option>
-                        <option value={60}>In 1 hour</option>
-                      </select>
-                    </div>
-                  </div>
-
-                  {!audienceTag && emailWaves.length > 0 && (
-                    <label className="flex items-center gap-2 text-[11.5px] text-slate-700 dark:text-slate-300 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={dripOrderByWaves}
-                        onChange={(e) => setDripOrderByWaves(e.target.checked)}
-                        className="rounded border-slate-300 dark:border-slate-700"
-                      />
-                      <span>
-                        Dispatch structured waves in order (<strong>Wave 1 &rarr; Wave {emailWaves.length}</strong>)
-                      </span>
-                    </label>
+            {/* Collapsible Sender Identity & Pacing Summary Bar */}
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B101B] px-3 py-2 text-[11px]">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-slate-600 dark:text-slate-300 min-w-0">
+                <span className="truncate">
+                  <strong className="text-slate-900 dark:text-slate-100">From:</strong> {campFromName} ({campFromEmail})
+                </span>
+                {deliveryMode === 'drip' && (
+                  <span className="text-slate-500 dark:text-slate-400">
+                    · <strong className="text-slate-800 dark:text-slate-200">{dripWaveSize}</strong> / {dripIntervalMinutes}m
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setShowSenderAdvanced((v) => !v)}
+                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:text-teal-700 dark:hover:text-teal-400 cursor-pointer"
+                >
+                  <Settings2 className="w-3 h-3" />
+                  <span>Sender Details</span>
+                  {showSenderAdvanced || !subdomainCheck.ok ? (
+                    <ChevronUp className="w-3 h-3" />
+                  ) : (
+                    <ChevronDown className="w-3 h-3" />
                   )}
+                </button>
+                {deliveryMode === 'drip' && (
+                  <button
+                    type="button"
+                    onClick={() => setShowPacingPanel((v) => !v)}
+                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:text-teal-700 dark:hover:text-teal-400 cursor-pointer"
+                  >
+                    <Clock className="w-3 h-3" />
+                    <span>Pacing</span>
+                    {showPacingPanel ? (
+                      <ChevronUp className="w-3 h-3" />
+                    ) : (
+                      <ChevronDown className="w-3 h-3" />
+                    )}
+                  </button>
+                )}
+              </div>
+            </div>
 
-                  <div className="text-[11px] text-slate-700 dark:text-slate-300 bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-slate-800 rounded px-2.5 py-2 flex flex-wrap items-center justify-between gap-2">
-                    <span>
-                      Automation Plan: <strong>{dripScheduleSummary.waveCount}</strong> batch
-                      {dripScheduleSummary.waveCount === 1 ? '' : 'es'} of{' '}
-                      <strong>{dripScheduleSummary.effectiveWaveSize}</strong> every{' '}
-                      <strong>{dripIntervalMinutes}m</strong> (~
-                      {dripScheduleSummary.dailyRateEstimate.toLocaleString()}/day pacing)
-                    </span>
-                    <span className="text-slate-500 dark:text-slate-400">
-                      {dripScheduleSummary.waveCount > 0
-                        ? `Est. finish: ${new Date(dripScheduleSummary.estimatedCompletionIso).toLocaleString()}`
-                        : 'Add active subscribers to preview completion time'}
-                    </span>
+            {/* Expandable Sender Identity, Template Style & Rate Limit */}
+            {(showSenderAdvanced || !subdomainCheck.ok) && (
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50 p-3 space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label htmlFor="cmp-from-name" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      From Name
+                    </label>
+                    <input
+                      id="cmp-from-name"
+                      type="text"
+                      value={campFromName}
+                      onChange={(e) => setCampFromName(e.target.value)}
+                      className="w-full h-8.5 px-2.5 text-xs border border-slate-300 dark:border-slate-700 rounded focus:outline-none focus:border-[#0F2A44]"
+                    />
+                    <p className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-1">
+                      Display name recipients see in their inbox.
+                    </p>
+                  </div>
+                  <div>
+                    <label htmlFor="cmp-from-email" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      Sending Address (<code>mail.</code> subdomain)
+                    </label>
+                    <input
+                      id="cmp-from-email"
+                      type="email"
+                      value={campFromEmail}
+                      onChange={(e) => setCampFromEmail(e.target.value)}
+                      className={`w-full h-8.5 px-2.5 text-xs border rounded focus:outline-none ${
+                        subdomainCheck.ok ? 'border-slate-300 dark:border-slate-700 focus:border-[#0F2A44]' : 'border-red-400 bg-red-50/40 dark:bg-red-950/30'
+                      }`}
+                    />
+                    {!subdomainCheck.ok ? (
+                      <p className="text-[10.5px] text-red-600 dark:text-red-400 mt-1">{subdomainCheck.error}</p>
+                    ) : (
+                      <p className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-1">
+                        Verified Resend sender address.
+                      </p>
+                    )}
+                  </div>
+                  <div>
+                    <label htmlFor="cmp-reply-to" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      Reply-To Mailbox
+                    </label>
+                    <input
+                      id="cmp-reply-to"
+                      type="email"
+                      value={campReplyTo}
+                      onChange={(e) => setCampReplyTo(e.target.value)}
+                      className="w-full h-8.5 px-2.5 text-xs border border-slate-300 dark:border-slate-700 rounded focus:outline-none focus:border-[#0F2A44]"
+                    />
+                    <p className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-1">
+                      Receives recipient replies.
+                    </p>
                   </div>
                 </div>
-              )}
-            </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-slate-200 dark:border-slate-800">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      Template Style
+                    </label>
+                    <div className="grid grid-cols-2 gap-1 p-0.5 bg-slate-200/70 dark:bg-slate-800 rounded h-8">
+                      <button
+                        type="button"
+                        onClick={() => setCampType('newsletter')}
+                        className={`text-[11px] font-semibold rounded cursor-pointer ${
+                          campType === 'newsletter' ? 'bg-white dark:bg-[#0F1623] text-[#0F2A44] dark:text-teal-400' : 'text-slate-600 dark:text-slate-400'
+                        }`}
+                      >
+                        Newsletter
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setCampType('promotion')}
+                        className={`text-[11px] font-semibold rounded cursor-pointer ${
+                          campType === 'promotion' ? 'bg-white dark:bg-[#0F1623] text-[#0F2A44] dark:text-teal-400' : 'text-slate-600 dark:text-slate-400'
+                        }`}
+                      >
+                        Announcement
+                      </button>
+                    </div>
+                  </div>
+                  <div>
+                    <label htmlFor="cmp-throttle" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      Batch Rate Limit
+                    </label>
+                    <select
+                      id="cmp-throttle"
+                      value={batchDelayMs}
+                      onChange={(e) => setBatchDelayMs(Number(e.target.value))}
+                      className="w-full h-8 px-2 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded"
+                    >
+                      <option value={600}>Standard (100 / 0.6s)</option>
+                      <option value={1000}>Safe Warmup (100 / 1.0s)</option>
+                      <option value={1500}>Conservative (100 / 1.5s)</option>
+                    </select>
+                  </div>
+                </div>
+                {onCopySenderLink && (
+                  <div className="flex items-center justify-between pt-2 border-t border-slate-200 dark:border-slate-800 text-[11px] text-slate-500 dark:text-slate-400">
+                    <span>{webhookConfigured ? 'Resend webhook verified' : 'Webhook secret optional'}</span>
+                    <button
+                      type="button"
+                      onClick={onCopySenderLink}
+                      className="inline-flex items-center gap-1 font-semibold text-[#0F2A44] dark:text-teal-400 hover:underline cursor-pointer"
+                    >
+                      <Copy className="w-3 h-3" />
+                      <span>Copy Sender Link</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Expandable Batch Automation & Interval Setup */}
+            {deliveryMode === 'drip' && showPacingPanel && (
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/70 p-3 space-y-3">
+                <div className="space-y-1.5">
+                  <div className="text-[10.5px] font-semibold text-slate-600 dark:text-slate-400 flex items-center justify-between">
+                    <span>Deliverability Cadence Presets</span>
+                    <span className="text-emerald-700 dark:text-emerald-400 font-bold">Default: 50 emails / 45m</span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {BATCH_AUTOMATION_PRESETS.map((preset) => {
+                      const active =
+                        selectedPresetId === preset.id ||
+                        (dripWaveSize === preset.waveSize &&
+                          dripIntervalMinutes === preset.intervalMinutes);
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          onClick={() => handleApplyAutomationPreset(preset.id)}
+                          className={`text-left p-2.5 rounded-lg border transition-colors cursor-pointer ${
+                            active
+                              ? 'bg-white dark:bg-[#0F1623] border-[#0F2A44] dark:border-teal-500 ring-1 ring-[#0F2A44]/20 dark:ring-teal-500/20 shadow-2xs'
+                              : 'bg-white/70 dark:bg-[#0F1623]/70 border-slate-200 dark:border-slate-800 hover:bg-white dark:hover:bg-[#0F1623]'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-1.5">
+                            <span className="text-[11.5px] font-bold text-slate-900 dark:text-slate-100">
+                              {preset.label}
+                            </span>
+                            <span
+                              className={`text-[9.5px] font-bold uppercase px-1.5 py-0.5 rounded border ${
+                                preset.id === 'balanced'
+                                  ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 border-emerald-200 dark:border-emerald-900/70'
+                                  : 'bg-slate-100 dark:bg-slate-800/80 text-slate-600 dark:text-slate-400 border-slate-200 dark:border-slate-800'
+                              }`}
+                            >
+                              {preset.badge}
+                            </span>
+                          </div>
+                          <div className="text-[11px] font-semibold text-[#0066CC] dark:text-sky-400 mt-0.5">
+                            {preset.waveSize} emails every{' '}
+                            {preset.intervalMinutes >= 1440
+                              ? `${preset.intervalMinutes / 1440}d`
+                              : preset.intervalMinutes >= 60 && preset.intervalMinutes % 60 === 0
+                              ? `${preset.intervalMinutes / 60}h`
+                              : `${preset.intervalMinutes}m`}
+                          </div>
+                          <div className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-0.5 leading-snug">
+                            {preset.rationale}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <div>
+                    <label htmlFor="drip-wave-size" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      Emails per Batch
+                    </label>
+                    <select
+                      id="drip-wave-size"
+                      value={dripWaveSize}
+                      onChange={(e) => {
+                        setSelectedPresetId('custom');
+                        setDripWaveSize(Number(e.target.value));
+                      }}
+                      className="w-full h-8 px-2 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded"
+                    >
+                      <option value={25}>25 / batch (Warm-Up)</option>
+                      <option value={50}>50 / batch (Recommended)</option>
+                      <option value={100}>100 / batch (Established)</option>
+                      <option value={250}>250 / batch</option>
+                      <option value={500}>500 / batch</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label htmlFor="drip-interval" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      Wait Interval
+                    </label>
+                    <select
+                      id="drip-interval"
+                      value={dripIntervalMinutes}
+                      onChange={(e) => {
+                        setSelectedPresetId('custom');
+                        setDripIntervalMinutes(Number(e.target.value));
+                      }}
+                      className="w-full h-8 px-2 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded"
+                    >
+                      <option value={15}>Every 15 minutes</option>
+                      <option value={30}>Every 30 minutes</option>
+                      <option value={45}>Every 45 minutes (Default)</option>
+                      <option value={60}>Every 60 minutes</option>
+                      <option value={180}>Every 3 hours</option>
+                      <option value={360}>Every 6 hours</option>
+                      <option value={1440}>Every 24 hours</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label htmlFor="drip-start-delay" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      First Batch Starts
+                    </label>
+                    <select
+                      id="drip-start-delay"
+                      value={dripStartDelayMinutes}
+                      onChange={(e) => setDripStartDelayMinutes(Number(e.target.value))}
+                      className="w-full h-8 px-2 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded"
+                    >
+                      <option value={0}>Immediately</option>
+                      <option value={15}>In 15 minutes</option>
+                      <option value={45}>In 45 minutes</option>
+                      <option value={60}>In 1 hour</option>
+                    </select>
+                  </div>
+                </div>
+
+                {!audienceTag && emailWaves.length > 0 && (
+                  <label className="flex items-center gap-2 text-[11.5px] text-slate-700 dark:text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={dripOrderByWaves}
+                      onChange={(e) => setDripOrderByWaves(e.target.checked)}
+                      className="rounded border-slate-300 dark:border-slate-700"
+                    />
+                    <span>
+                      Dispatch structured waves in order (<strong>Wave 1 &rarr; Wave {emailWaves.length}</strong>)
+                    </span>
+                  </label>
+                )}
+
+                <div className="text-[11px] text-slate-700 dark:text-slate-300 bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-slate-800 rounded px-2.5 py-2 flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    Plan: <strong>{dripScheduleSummary.waveCount}</strong> batch
+                    {dripScheduleSummary.waveCount === 1 ? '' : 'es'} of{' '}
+                    <strong>{dripScheduleSummary.effectiveWaveSize}</strong> every{' '}
+                    <strong>{dripIntervalMinutes}m</strong> (~
+                    {dripScheduleSummary.dailyRateEstimate.toLocaleString()}/day)
+                  </span>
+                  <span className="text-slate-500 dark:text-slate-400">
+                    {dripScheduleSummary.waveCount > 0
+                      ? `Est. finish: ${new Date(dripScheduleSummary.estimatedCompletionIso).toLocaleString()}`
+                      : 'Add subscribers to preview completion time'}
+                  </span>
+                </div>
+              </div>
+            )}
 
             {/* Subject & Preheader */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -2904,15 +2939,20 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
             </div>
 
             {(!resendConfigured || targetAudienceCount === 0) && (
-              <div className="text-[11px] text-slate-600 dark:text-slate-400 space-y-1">
+              <div className="text-[11px] text-slate-600 dark:text-slate-400 space-y-1.5">
                 {!resendConfigured && (
-                  <p className="text-amber-800 dark:text-amber-300">
-                    Server does not detect <code>RESEND_API_KEY</code> yet. Add it in server Secrets (or Cloudflare Pages Environment Variables if deployed on Cloudflare Pages) and restart/redeploy.
-                  </p>
+                  <div className="rounded-lg border border-amber-200 dark:border-amber-900/70 bg-amber-50/70 dark:bg-amber-950/30 px-3 py-2 text-amber-900 dark:text-amber-200 space-y-1">
+                    <p className="font-semibold">
+                      This live deployment does not see <code>RESEND_API_KEY</code> yet.
+                    </p>
+                    <p className="text-[10.5px] leading-snug">
+                      If you already saved <code>RESEND_API_KEY</code> in Cloudflare Pages &rarr; <strong>Settings &rarr; Environment variables</strong>, make sure it is added to <strong>both Production and Preview</strong>, then go to <strong>Deployments &rarr; click ••• on the latest deploy &rarr; Retry deployment</strong> (Cloudflare only injects new secrets on a fresh deploy).
+                    </p>
+                  </div>
                 )}
                 {targetAudienceCount === 0 && (
                   <p>
-                    Bulk <strong>Send Campaign</strong> activates after adding or importing at least 1 active subscriber on the left. You can still use <strong>Send test to myself</strong> anytime.
+                    Bulk <strong>Send Campaign</strong> activates after adding or importing at least 1 active subscriber in the <strong>Audience</strong> tab. You can still use <strong>Send Test (up to 5)</strong> anytime.
                   </p>
                 )}
               </div>
@@ -2920,17 +2960,21 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
           </section>
 
           {/* RESPONSIVE EMAIL TEMPLATE LIVE PREVIEW (DESKTOP 600px / MOBILE 320px / PLAIN TEXT) */}
-          <section className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
+          <section
+            className={`${
+              isFocusedCompose ? 'xl:col-span-5 xl:sticky xl:top-20' : ''
+            } bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden`}
+          >
             <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 text-xs font-bold text-slate-900 dark:text-slate-100">
                 <Eye className="w-4 h-4 text-[#0F2A44] dark:text-teal-400" />
-                <span>Responsive Template Live Preview</span>
+                <span>Live Email Preview</span>
                 <button
                   type="button"
                   onClick={() => setPreviewModalOpen(true)}
-                  className="ml-2 text-[11px] font-semibold text-[#0066CC] dark:text-sky-400 hover:underline cursor-pointer"
+                  className="ml-1.5 text-[11px] font-semibold text-[#0066CC] dark:text-sky-400 hover:underline cursor-pointer"
                 >
-                  Open Full Modal &amp; Variable Inspector &rarr;
+                  Inspect &rarr;
                 </button>
               </div>
               <div className="flex items-center gap-1.5 text-[11px] font-semibold">
@@ -2994,7 +3038,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
               )}
             </div>
           </section>
-          </>
+          </div>
           )}
 
           {/* DELIVERABILITY & DNS PRE-FLIGHT CHECKER */}

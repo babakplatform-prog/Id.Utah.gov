@@ -455,7 +455,11 @@ async function sendAdminAlertEmail(alert: {
 // ============================================================================
 
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, service: 'UTAH Portal' });
+  res.json({
+    ok: true,
+    service: 'UTAH Portal',
+    resendConfigured: Boolean(process.env.RESEND_API_KEY && process.env.RESEND_API_KEY.trim()),
+  });
 });
 
 app.get('/api/portal/config', (_req, res) => {

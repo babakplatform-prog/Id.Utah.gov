@@ -61,19 +61,19 @@ const SECTION_META: Record<
   { label: string; shortLabel: string; description: string }
 > = {
   all: {
-    label: 'Studio Overview',
-    shortLabel: 'Overview',
-    description: 'Complete audience, composer, wave automation, and delivery workspace.',
+    label: 'All-in-One Studio',
+    shortLabel: 'All-in-One',
+    description: 'View audience, composer, waves, deliverability, and logs together on one page.',
   },
   audience: {
     label: 'Audience & Import',
     shortLabel: 'Audience',
-    description: 'Import 10,000+ contacts, deduplicate lists, and inspect subscriber health.',
+    description: 'Import contacts, deduplicate lists, export filtered CSVs, and manage subscriber status.',
   },
   compose: {
-    label: 'Composer & Hygiene',
-    shortLabel: 'Composer',
-    description: 'Pre-dispatch spam & bounce screening, responsive preview, and broadcast dispatch.',
+    label: 'Compose & Send',
+    shortLabel: 'Compose',
+    description: 'Write your email, run the pre-dispatch spam & bounce risk check, preview, and send.',
   },
   waves: {
     label: 'Waves & Automation',
@@ -83,12 +83,12 @@ const SECTION_META: Record<
   deliverability: {
     label: 'Deliverability & DNS',
     shortLabel: 'Deliverability',
-    description: 'Dedicated subdomain SPF, DKIM, DMARC, and draft spam-risk inspection.',
+    description: 'Dedicated subdomain SPF, DKIM, DMARC, and compliance checklist.',
   },
   history: {
     label: 'Campaigns & Logs',
     shortLabel: 'History',
-    description: 'Sent campaign performance and per-recipient Resend webhook delivery logs.',
+    description: 'Sent campaign performance and per-recipient Resend delivery logs.',
   },
 };
 
@@ -115,7 +115,7 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
   const [authError, setAuthError] = useState<string | null>(null);
   const [authSubmitting, setAuthSubmitting] = useState(false);
 
-  const [activeSection, setActiveSection] = useState<AbundantWorkspaceSection>('all');
+  const [activeSection, setActiveSection] = useState<AbundantWorkspaceSection>('compose');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
@@ -488,15 +488,38 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
   const navItems: Array<{
     key: AbundantWorkspaceSection;
     label: string;
+    shortLabel: string;
     icon: React.FC<{ className?: string }>;
     count?: number;
   }> = [
-    { key: 'all', label: 'Studio Overview', icon: LayoutGrid },
-    { key: 'audience', label: 'Audience & Import', icon: Users, count: activeSubscriberCount },
-    { key: 'compose', label: 'Composer & Hygiene', icon: Send },
-    { key: 'waves', label: 'Waves & Automation', icon: Layers, count: emailWaves.length },
-    { key: 'deliverability', label: 'Deliverability & DNS', icon: ShieldCheck },
-    { key: 'history', label: 'Campaigns & Logs', icon: History, count: campaigns.length },
+    { key: 'compose', label: 'Compose & Send', shortLabel: 'Compose', icon: Send },
+    {
+      key: 'audience',
+      label: 'Audience & Import',
+      shortLabel: 'Audience',
+      icon: Users,
+      count: activeSubscriberCount,
+    },
+    {
+      key: 'waves',
+      label: 'Waves & Automation',
+      shortLabel: 'Waves',
+      icon: Layers,
+      count: emailWaves.length,
+    },
+    {
+      key: 'deliverability',
+      label: 'Deliverability & DNS',
+      shortLabel: 'Deliverability',
+      icon: ShieldCheck,
+    },
+    {
+      key: 'history',
+      label: 'Campaigns & Logs',
+      shortLabel: 'History',
+      icon: History,
+      count: campaigns.length,
+    },
   ];
 
   const selectSection = (key: AbundantWorkspaceSection) => {
@@ -570,6 +593,28 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
               </button>
             );
           })}
+          <div className="pt-2 mt-2 border-t border-slate-200/70 dark:border-slate-800/70">
+            <button
+              type="button"
+              onClick={() => selectSection('all')}
+              className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-[12.5px] font-medium transition-colors cursor-pointer ${
+                activeSection === 'all'
+                  ? 'bg-teal-50 dark:bg-teal-950/60 text-teal-900 dark:text-teal-200 font-semibold'
+                  : 'text-slate-500 dark:text-slate-400 hover:bg-slate-100/80 dark:hover:bg-slate-800/60 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              <span className="flex items-center gap-2.5 min-w-0">
+                <LayoutGrid
+                  className={`w-4 h-4 shrink-0 ${
+                    activeSection === 'all'
+                      ? 'text-teal-600 dark:text-teal-400'
+                      : 'text-slate-400 dark:text-slate-500'
+                  }`}
+                />
+                <span className="truncate">All-in-One View</span>
+              </span>
+            </button>
+          </div>
         </div>
 
         {/* Live Telemetry Summary (Unboxed, clean tabular figures) */}
@@ -764,22 +809,57 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
 
         {/* Workspace Viewport */}
         <main className="flex-1 w-full max-w-[1440px] mx-auto px-3.5 sm:px-6 py-5 sm:py-6 space-y-5">
-          {/* Page Header */}
-          <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3 pb-4 border-b border-slate-200/80 dark:border-slate-800/80">
-            <div className="space-y-1 min-w-0">
-              <h2 className="text-lg sm:text-xl font-bold tracking-tight text-slate-900 dark:text-white">
-                {currentMeta.label}
-              </h2>
-              <p className="text-xs sm:text-[13px] text-slate-500 dark:text-slate-400">
-                {currentMeta.description}
-              </p>
+          {/* Page Header + 1-Tap Quick Section Tabs */}
+          <div className="space-y-3 pb-3 border-b border-slate-200/80 dark:border-slate-800/80">
+            <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-2">
+              <div className="space-y-0.5 min-w-0">
+                <h2 className="text-lg sm:text-xl font-bold tracking-tight text-slate-900 dark:text-white">
+                  {currentMeta.label}
+                </h2>
+                <p className="text-xs sm:text-[13px] text-slate-500 dark:text-slate-400">
+                  {currentMeta.description}
+                </p>
+              </div>
+              <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 shrink-0">
+                <Activity className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400" />
+                <span className="tabular-nums">
+                  {activeSubscriberCount.toLocaleString()} active · {emailWaves.length} waves ·{' '}
+                  {campaigns.length} sent
+                </span>
+              </div>
             </div>
-            <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 shrink-0">
-              <Activity className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400" />
-              <span className="tabular-nums">
-                {subscribers.length.toLocaleString()} contacts · {emailWaves.length} waves ·{' '}
-                {campaigns.length} campaigns
-              </span>
+
+            <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 no-print" role="tablist" aria-label="Sender workspace sections">
+              {navItems.map((item) => {
+                const Icon = item.icon;
+                const active = activeSection === item.key;
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => selectSection(item.key)}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer border ${
+                      active
+                        ? 'bg-slate-900 dark:bg-teal-600 text-white border-slate-900 dark:border-teal-600'
+                        : 'bg-white dark:bg-[#0F1623] text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800/70'
+                    }`}
+                  >
+                    <Icon className="w-3.5 h-3.5 shrink-0" />
+                    <span>{item.shortLabel}</span>
+                    {item.count !== undefined && (
+                      <span
+                        className={`text-[10.5px] font-mono tabular-nums ${
+                          active ? 'text-white/80' : 'text-slate-400 dark:text-slate-500'
+                        }`}
+                      >
+                        {item.count.toLocaleString()}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
             </div>
           </div>
 

@@ -855,6 +855,7 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
       ok: true,
       service: 'UTAH Portal (Cloudflare Pages)',
       databaseBound: Boolean(env.DB),
+      resendConfigured: Boolean(env.RESEND_API_KEY && env.RESEND_API_KEY.trim()),
     });
   }
 
@@ -2706,7 +2707,13 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
   if (method === 'POST' && subPath === 'admin/newsletter/campaigns/prepare') {
     const resendApiKey = (env.RESEND_API_KEY || '').trim();
     if (!resendApiKey) {
-      return jsonResponse({ error: 'RESEND_API_KEY is not configured in Cloudflare Pages variables.' }, 500);
+      return jsonResponse(
+        {
+          error:
+            'RESEND_API_KEY is not active on this Cloudflare Pages deployment. Confirm it is saved under Settings -> Environment variables (for BOTH Production and Preview), then open Deployments -> click ••• on the latest deployment -> Retry deployment.',
+        },
+        500
+      );
     }
     const unsubSecret = getUnsubscribeSecretD1(env);
     if (!unsubSecret) {
@@ -2916,7 +2923,7 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
       return jsonResponse(
         {
           error:
-            'RESEND_API_KEY is not configured in Cloudflare Pages Environment Variables. Add it under Settings -> Environment variables after verifying your domain in Resend.',
+            'RESEND_API_KEY is not active on this Cloudflare Pages deployment. If you already added it under Settings -> Environment variables, verify it is set for BOTH Production and Preview (exact name: RESEND_API_KEY) and click Retry deployment in Cloudflare Deployments.',
         },
         500
       );
