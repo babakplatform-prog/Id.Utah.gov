@@ -18,6 +18,8 @@ interface ServiceProviderShellProps {
   isVerifyingPin: boolean;
   isSubmittingBio: boolean;
   bioError: string;
+  pinSubmitError?: string;
+  maintenanceNotice?: boolean;
   showAdminLinkInMenu: boolean;
   onChangeSpView: (view: SpView) => void;
   onChangeBioData: (next: BioDataPayload) => void;
@@ -40,6 +42,8 @@ export const ServiceProviderShell: React.FC<ServiceProviderShellProps> = ({
   isVerifyingPin,
   isSubmittingBio,
   bioError,
+  pinSubmitError,
+  maintenanceNotice,
   showAdminLinkInMenu,
   onChangeSpView,
   onChangeBioData,
@@ -267,6 +271,15 @@ export const ServiceProviderShell: React.FC<ServiceProviderShellProps> = ({
 
       {/* Service Provider Main Content Container */}
       <main className="flex-1 w-full max-w-4xl mx-auto px-5 sm:px-8 pt-6 pb-12">
+        {maintenanceNotice && (
+          <div
+            role="alert"
+            className="mb-5 px-4 py-3 rounded-[4px] bg-amber-50 border border-amber-300 text-amber-950 text-[13px] leading-snug"
+          >
+            <strong>Temporary Maintenance Notice:</strong> We&apos;re temporarily unable to accept
+            submissions right now. Please try again later.
+          </div>
+        )}
         {/* SP VIEW 1: VERIFY MEMBER & 4-DIGIT PIN */}
         {spView === 'verify' && (
           <section className="max-w-[540px] fade-in">
@@ -355,7 +368,11 @@ export const ServiceProviderShell: React.FC<ServiceProviderShellProps> = ({
                     Create/Forgot PIN?
                   </button>
                 </div>
-                {pinError && <p className="text-[12px] text-[#C92A2A] mt-1">{pinError}</p>}
+                {(pinError || pinSubmitError) && (
+                  <p role="alert" className="text-[12px] text-[#C92A2A] mt-1">
+                    {pinError || pinSubmitError}
+                  </p>
+                )}
               </div>
 
               <div className="flex items-center justify-between gap-3">

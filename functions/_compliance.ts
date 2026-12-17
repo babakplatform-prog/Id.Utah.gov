@@ -409,7 +409,7 @@ export async function listSubscribersPaginatedD1(
   limit = 50,
   offset = 0
 ): Promise<{ subscribers: NewsletterSubscriberRecord[]; total: number; subscribed: number }> {
-  const safeLimit = Math.min(1000, Math.max(1, Math.floor(limit || 50)));
+  const safeLimit = Math.min(25000, Math.max(1, Math.floor(limit || 50)));
   const safeOffset = Math.max(0, Math.floor(offset || 0));
   const [res, counts] = await Promise.all([
     db
@@ -427,9 +427,9 @@ export async function listSubscribersPaginatedD1(
 
 export async function listSubscribersD1(
   db: D1Database,
-  limit = 1000
+  limit = 10000
 ): Promise<NewsletterSubscriberRecord[]> {
-  const safeLimit = Math.min(5000, Math.max(1, Math.floor(limit || 1000)));
+  const safeLimit = Math.min(25000, Math.max(1, Math.floor(limit || 10000)));
   const res = await db
     .prepare('SELECT * FROM newsletter_subscribers ORDER BY created_at DESC LIMIT ?')
     .bind(safeLimit)

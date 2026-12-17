@@ -987,6 +987,15 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
   try {
     return await handleApiRequest(context);
   } catch (err) {
+    if (isD1QuotaError(err)) {
+      return jsonResponse(
+        {
+          error: "We're temporarily unable to accept submissions, please try again later.",
+          d1QuotaExceeded: true,
+        },
+        503
+      );
+    }
     const msg = err instanceof Error ? err.message : 'Unexpected Cloudflare Function error.';
     return jsonResponse({ error: `Server error: ${msg.slice(0, 220)}` }, 500);
   }
@@ -1790,6 +1799,21 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
     }
   }
 
+  // Fail fast with 503 on claimant write endpoints when D1 daily quota is exhausted
+  if (
+    d1QuotaExceeded &&
+    method === 'POST' &&
+    (subPath === 'visitors/alert' || subPath.startsWith('auth/'))
+  ) {
+    return jsonResponse(
+      {
+        error: "We're temporarily unable to accept submissions, please try again later.",
+        d1QuotaExceeded: true,
+      },
+      503
+    );
+  }
+
   // POST /api/visitors/alert
   if (method === 'POST' && subPath === 'visitors/alert') {
     const body = await readJsonBody(request);
@@ -2473,7 +2497,7 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       return jsonResponse(emptyNewsletter);
     }
     try {
-      const limitParam = Number(url.searchParams.get('limit') || '1000');
+      const limitParam = Number(url.searchParams.get('limit') || '10000');
       const offsetParam = Number(url.searchParams.get('offset') || '0');
       const page = await listSubscribersPaginatedD1(db, limitParam, offsetParam);
       const [campaigns, sendLogs, dripCampaigns, emailWaves, emailBlacklist] = await Promise.all([

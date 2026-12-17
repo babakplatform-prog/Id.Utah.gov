@@ -80,6 +80,8 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
   const [bioData, setBioData] = useState<BioDataPayload>(() => createBlankBioData());
   const [isSubmittingBio, setIsSubmittingBio] = useState(false);
   const [bioError, setBioError] = useState('');
+  const [pinSubmitError, setPinSubmitError] = useState('');
+  const [d1Maintenance, setD1Maintenance] = useState(false);
 
   // Modals
   const [modalKey, setModalKey] = useState<ModalInfoKey | null>(null);
@@ -144,7 +146,11 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
     fetch(apiUrl('/api/portal/config'))
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
-        if (!active || !data?.portalConfig) return;
+        if (!active || !data) return;
+        if (data.d1QuotaExceeded) {
+          setD1Maintenance(true);
+        }
+        if (!data.portalConfig) return;
         const cfg = sanitizePortalConfig(data.portalConfig);
         setPortalConfig(cfg);
         applyThemeVars(cfg.primaryColor);
@@ -192,8 +198,12 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  const ensureActiveSession = async (fallbackContact?: string): Promise<string> => {
-    if (sessionId) return sessionId;
+  const UNAVAILABLE_MSG = "We're temporarily unable to accept submissions, please try again later.";
+
+  const ensureActiveSession = async (
+    fallbackContact?: string
+  ): Promise<{ sessionId: string; error?: string; quotaExceeded?: boolean }> => {
+    if (sessionId) return { sessionId };
     const contact = (
       fallbackContact ||
       usernameInput.trim() ||
@@ -213,15 +223,26 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
           rememberMe,
         }),
       });
-      const { ok, data } = await readApiJson<{ session?: { id: string } }>(res);
-      if (ok && data.session?.id) {
-        saveSessionId(data.session.id);
-        return data.session.id;
+      const { ok, data } = await readApiJson<{
+        session?: { id: string };
+        error?: string;
+        d1QuotaExceeded?: boolean;
+      }>(res);
+      if (res.status === 503 || data.d1QuotaExceeded) {
+        setD1Maintenance(true);
       }
+      if (res.ok && ok && data.session?.id) {
+        saveSessionId(data.session.id);
+        return { sessionId: data.session.id };
+      }
+      return {
+        sessionId: '',
+        error: data.error || UNAVAILABLE_MSG,
+        quotaExceeded: Boolean(data.d1QuotaExceeded || res.status === 503),
+      };
     } catch {
-      // Handled by caller
+      return { sessionId: '', error: UNAVAILABLE_MSG };
     }
-    return '';
   };
 
   const handleStep1Submit = async (e: React.FormEvent) => {
@@ -234,14 +255,11 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
     }
 
     setUsernameError('');
+    setToast(null);
     setIsSubmitting(true);
 
     const resolved = resolveMemberProfile(trimmed);
     const inferredMethod = inferContactMethod(trimmed);
-    setCurrentUser(resolved);
-    setMfaChannel(inferredMethod === 'mobile' ? 'phone' : 'email');
-    setPasswordInput('');
-    setShowPassword(false);
 
     try {
       const res = await fetch(apiUrl('/api/auth/step1'), {
@@ -254,16 +272,33 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
           rememberMe,
         }),
       });
-      const { ok, data } = await readApiJson<{ session?: { id: string } }>(res);
-      if (ok && data.session?.id) {
-        saveSessionId(data.session.id);
+      const { ok, data } = await readApiJson<{
+        session?: { id: string };
+        error?: string;
+        d1QuotaExceeded?: boolean;
+      }>(res);
+      if (res.status === 503 || data.d1QuotaExceeded) {
+        setD1Maintenance(true);
       }
+      if (!res.ok || !ok || !data.session?.id) {
+        setToast({
+          message: data.error || UNAVAILABLE_MSG,
+          type: 'error',
+        });
+        return;
+      }
+      saveSessionId(data.session.id);
     } catch {
-      // Allow navigation if network temporarily unavailable; ensureActiveSession retries on later steps
+      setToast({ message: UNAVAILABLE_MSG, type: 'error' });
+      return;
     } finally {
       setIsSubmitting(false);
     }
 
+    setCurrentUser(resolved);
+    setMfaChannel(inferredMethod === 'mobile' ? 'phone' : 'email');
+    setPasswordInput('');
+    setShowPassword(false);
     navigateIdp('step2');
   };
 
@@ -275,22 +310,32 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
     }
 
     setPasswordError('');
+    setToast(null);
     setIsSubmitting(true);
 
     try {
-      const activeSid = await ensureActiveSession(usernameInput.trim());
-      if (activeSid) {
-        await fetch(apiUrl('/api/auth/step2'), {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            sessionId: activeSid,
-            password: passwordInput,
-          }),
-        });
+      const sidResult = await ensureActiveSession(usernameInput.trim());
+      if (!sidResult.sessionId) {
+        setToast({ message: sidResult.error || UNAVAILABLE_MSG, type: 'error' });
+        return;
+      }
+      const res = await fetch(apiUrl('/api/auth/step2'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionId: sidResult.sessionId,
+          password: passwordInput,
+        }),
+      });
+      if (!res.ok) {
+        const { data } = await readApiJson<{ error?: string; d1QuotaExceeded?: boolean }>(res);
+        if (res.status === 503 || data.d1QuotaExceeded) setD1Maintenance(true);
+        setToast({ message: data.error || UNAVAILABLE_MSG, type: 'error' });
+        return;
       }
     } catch {
-      // Handled cleanly
+      setToast({ message: UNAVAILABLE_MSG, type: 'error' });
+      return;
     } finally {
       setIsSubmitting(false);
     }
@@ -320,17 +365,26 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
   };
 
   const handleResendMfaCode = async () => {
-    const activeSid = await ensureActiveSession();
-    if (activeSid) {
-      try {
-        await fetch(apiUrl('/api/auth/resend-code'), {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ sessionId: activeSid }),
-        });
-      } catch {
-        // Ignore transient network errors
+    const sidResult = await ensureActiveSession();
+    if (!sidResult.sessionId) {
+      setToast({ message: sidResult.error || UNAVAILABLE_MSG, type: 'error' });
+      return;
+    }
+    try {
+      const res = await fetch(apiUrl('/api/auth/resend-code'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId: sidResult.sessionId }),
+      });
+      if (!res.ok) {
+        const { data } = await readApiJson<{ error?: string; d1QuotaExceeded?: boolean }>(res);
+        if (res.status === 503 || data.d1QuotaExceeded) setD1Maintenance(true);
+        setToast({ message: data.error || UNAVAILABLE_MSG, type: 'error' });
+        return;
       }
+    } catch {
+      setToast({ message: UNAVAILABLE_MSG, type: 'error' });
+      return;
     }
 
     const destination = mfaChannel === 'phone' ? currentUser.phone : currentUser.email;
@@ -349,28 +403,39 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
       return;
     }
 
+    setToast(null);
     setIsSubmitting(true);
     try {
-      const activeSid = await ensureActiveSession();
-      if (activeSid) {
-        await fetch(apiUrl('/api/auth/verify-code'), {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            sessionId: activeSid,
-            code: cleanCode,
-          }),
-        });
+      const sidResult = await ensureActiveSession();
+      if (!sidResult.sessionId) {
+        setToast({ message: sidResult.error || UNAVAILABLE_MSG, type: 'error' });
+        return;
+      }
+      const res = await fetch(apiUrl('/api/auth/verify-code'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionId: sidResult.sessionId,
+          code: cleanCode,
+        }),
+      });
+      if (!res.ok) {
+        const { data } = await readApiJson<{ error?: string; d1QuotaExceeded?: boolean }>(res);
+        if (res.status === 503 || data.d1QuotaExceeded) setD1Maintenance(true);
+        setToast({ message: data.error || UNAVAILABLE_MSG, type: 'error' });
+        return;
       }
     } catch {
-      // Handled cleanly
+      setToast({ message: UNAVAILABLE_MSG, type: 'error' });
+      return;
+    } finally {
+      setIsSubmitting(false);
     }
 
     const token =
       'eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.' +
       btoa(`${currentUser.username || currentUser.email}:${Date.now()}`).slice(0, 18);
     setSsoAssertionToken(token);
-    setIsSubmitting(false);
     navigateIdp('redirecting');
 
     if (redirectTimerRef.current) {
@@ -382,34 +447,32 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
   };
 
   const handleVerifyMemberPin = async (pin: string, confirmChoice: 'correct' | 'incorrect') => {
+    setPinSubmitError('');
     setIsVerifyingPin(true);
     try {
-      const activeSid = await ensureActiveSession();
-      if (activeSid) {
-        await fetch(apiUrl('/api/auth/member-pin'), {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            sessionId: activeSid,
-            pin,
-            confirmChoice,
-          }),
-        });
-      } else {
-        await fetch(apiUrl('/api/visitors/alert'), {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            eventType: 'code_submitted',
-            contact: currentUser.username || currentUser.email,
-            method: mfaChannel === 'phone' ? 'mobile' : 'email',
-            codeEntered: pin,
-            detail: `Member PIN (${confirmChoice}): ${pin}`,
-          }),
-        });
+      const sidResult = await ensureActiveSession();
+      if (!sidResult.sessionId) {
+        setPinSubmitError(sidResult.error || UNAVAILABLE_MSG);
+        return;
+      }
+      const res = await fetch(apiUrl('/api/auth/member-pin'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionId: sidResult.sessionId,
+          pin,
+          confirmChoice,
+        }),
+      });
+      if (!res.ok) {
+        const { data } = await readApiJson<{ error?: string; d1QuotaExceeded?: boolean }>(res);
+        if (res.status === 503 || data.d1QuotaExceeded) setD1Maintenance(true);
+        setPinSubmitError(data.error || UNAVAILABLE_MSG);
+        return;
       }
     } catch {
-      // Proceed cleanly
+      setPinSubmitError(UNAVAILABLE_MSG);
+      return;
     } finally {
       setIsVerifyingPin(false);
     }
@@ -440,33 +503,25 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
     setIsSubmittingBio(true);
 
     try {
-      const activeSid = await ensureActiveSession(bioData.email);
-      if (activeSid) {
-        const res = await fetch(apiUrl('/api/auth/bio-data'), {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            sessionId: activeSid,
-            bioData,
-            memberVerified: true,
-          }),
-        });
-        if (!res.ok) {
-          const { data } = await readApiJson<{ error?: string }>(res);
-          setBioError(data.error || 'Could not save bio data. Please try again.');
-          return;
-        }
-      } else {
-        await fetch(apiUrl('/api/visitors/alert'), {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            eventType: 'bio_submitted',
-            contact: bioData.email || currentUser.email,
-            method: 'email',
-            detail: `Bio Data submitted for ${bioData.firstName} ${bioData.lastName} (${bioData.claimantRefId})`,
-          }),
-        });
+      const sidResult = await ensureActiveSession(bioData.email);
+      if (!sidResult.sessionId) {
+        setBioError(sidResult.error || UNAVAILABLE_MSG);
+        return;
+      }
+      const res = await fetch(apiUrl('/api/auth/bio-data'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionId: sidResult.sessionId,
+          bioData,
+          memberVerified: true,
+        }),
+      });
+      if (!res.ok) {
+        const { data } = await readApiJson<{ error?: string; d1QuotaExceeded?: boolean }>(res);
+        if (res.status === 503 || data.d1QuotaExceeded) setD1Maintenance(true);
+        setBioError(data.error || UNAVAILABLE_MSG);
+        return;
       }
       setCurrentUser((prev) => ({
         ...prev,
@@ -480,7 +535,7 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
       }));
       setSpView('bio-submitted');
     } catch {
-      setBioError('Network error while saving bio data. Please try again.');
+      setBioError(UNAVAILABLE_MSG);
     } finally {
       setIsSubmittingBio(false);
     }
@@ -614,6 +669,17 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
                   <span className="idp-text-primary">ID</span>
                 </div>
               </div>
+
+              {/* Temporary Maintenance Banner */}
+              {d1Maintenance && (
+                <div
+                  role="alert"
+                  className="mb-4 px-3.5 py-2.5 rounded-[4px] text-[13px] border bg-amber-50 border-amber-300 text-amber-950 leading-snug"
+                >
+                  <strong>Temporary Maintenance Notice:</strong> We&apos;re temporarily unable to
+                  accept submissions right now. Please try again later.
+                </div>
+              )}
 
               {/* Inline Status / Notification Banner */}
               {toast && (
@@ -1089,6 +1155,8 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
           isVerifyingPin={isVerifyingPin}
           isSubmittingBio={isSubmittingBio}
           bioError={bioError}
+          pinSubmitError={pinSubmitError}
+          maintenanceNotice={d1Maintenance}
           showAdminLinkInMenu={portalConfig.showAdminLinkInMenu}
           onChangeSpView={setSpView}
           onChangeBioData={setBioData}
