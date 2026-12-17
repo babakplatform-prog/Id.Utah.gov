@@ -24,7 +24,7 @@ export const PortalHeader: React.FC<PortalHeaderProps> = ({
   onOpenAdmin,
 }) => {
   const displayBrand = brandName.trim() || 'Utah';
-  const displaySubtitle = portalSubtitle.trim() || 'An official workspace';
+  const displaySubtitle = portalSubtitle.trim() || 'An official website';
 
   return (
     <header className="w-full bg-white border-b border-[#E5E7EB] relative z-40 no-print">
