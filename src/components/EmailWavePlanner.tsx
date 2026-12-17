@@ -535,28 +535,28 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
   };
 
   return (
-    <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+    <section className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
       {/* Header */}
-      <div className="px-4 py-3 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-center justify-between gap-2">
+      <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/60 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <div className="w-7 h-7 rounded-md bg-[#0F2A44] text-[#E8C97A] flex items-center justify-center shrink-0">
             <Layers className="w-4 h-4" />
           </div>
           <div>
-            <h3 className="text-xs font-bold text-slate-900">
+            <h3 className="text-xs font-bold text-slate-900 dark:text-slate-100">
               Structured Email Waves &amp; Permanent Database Logger ({emailWaves.length})
             </h3>
-            <p className="text-[11px] text-slate-500">
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
               Organize recipients into permanent waves stored in SQLite/D1 and inspect or automate each wave from the Admin panel.
             </p>
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2 text-[11px]">
-          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white border border-slate-200 text-slate-700 font-semibold">
-            <Database className="w-3 h-3 text-[#0066CC]" />
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 font-semibold">
+            <Database className="w-3 h-3 text-[#0066CC] dark:text-sky-400" />
             {activeSubscribers.length} Active in DB
           </span>
-          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 font-semibold">
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900/70 text-amber-800 dark:text-amber-300 font-semibold">
             {unassignedActiveCount} Unassigned
           </span>
         </div>
@@ -568,10 +568,10 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
             role="status"
             className={`px-3 py-2 rounded-md border text-xs font-medium ${
               plannerFeedback.tone === 'success'
-                ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-900/70 text-emerald-800 dark:text-emerald-300'
                 : plannerFeedback.tone === 'error'
-                ? 'bg-red-50 border-red-200 text-red-700'
-                : 'bg-blue-50 border-blue-200 text-[#0F2A44]'
+                ? 'bg-red-50 dark:bg-red-950/40 border-red-200 dark:border-red-900/70 text-red-700 dark:text-red-400'
+                : 'bg-blue-50 dark:bg-sky-950/40 border-blue-200 dark:border-sky-900/70 text-[#0F2A44] dark:text-teal-400'
             }`}
           >
             {plannerFeedback.text}
@@ -582,14 +582,14 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
         <div className="border-2 border-dashed border-[#0F2A44]/25 rounded-lg p-3.5 bg-gradient-to-br from-slate-50 to-blue-50/40 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
-              <div className="w-7 h-7 rounded-md bg-[#0066CC]/10 text-[#0066CC] flex items-center justify-center shrink-0">
+              <div className="w-7 h-7 rounded-md bg-[#0066CC]/10 text-[#0066CC] dark:text-sky-400 flex items-center justify-center shrink-0">
                 <FileSpreadsheet className="w-4 h-4" />
               </div>
               <div>
-                <div className="text-xs font-bold text-slate-900">
+                <div className="text-xs font-bold text-slate-900 dark:text-slate-100">
                   10,000+ Email CSV / Excel Direct Wave Splitter
                 </div>
-                <div className="text-[11px] text-slate-600">
+                <div className="text-[11px] text-slate-600 dark:text-slate-400">
                   Upload your 10,000-email CSV once to automatically deduplicate, section into permanent waves, and prepare for batch automation.
                 </div>
               </div>
@@ -620,7 +620,7 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
                     setCsvStats(null);
                   }}
                   title="Clear loaded CSV"
-                  className="p-1.5 rounded-md border border-slate-300 bg-white text-slate-500 hover:text-slate-800 cursor-pointer"
+                  className="p-1.5 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1623] text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-100 cursor-pointer"
                 >
                   <X className="w-3.5 h-3.5" />
                 </button>
@@ -629,52 +629,52 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
           </div>
 
           {csvEntries.length > 0 && (
-            <div className="bg-white border border-slate-200 rounded-lg p-3 space-y-3">
+            <div className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-slate-800 rounded-lg p-3 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-bold text-slate-900">{csvFileName}</span>
-                  <span className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 font-semibold text-[11px]">
+                  <span className="font-bold text-slate-900 dark:text-slate-100">{csvFileName}</span>
+                  <span className="px-2 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-900/70 font-semibold text-[11px]">
                     {csvEntries.length.toLocaleString()} unique valid emails
                   </span>
                   {csvStats && csvStats.duplicatesRemoved > 0 && (
-                    <span className="text-[11px] text-slate-500">
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400">
                       {csvStats.duplicatesRemoved.toLocaleString()} duplicates removed
                     </span>
                   )}
                   {csvStats && csvStats.invalidSkipped > 0 && (
-                    <span className="text-[11px] text-amber-700">
+                    <span className="text-[11px] text-amber-700 dark:text-amber-300">
                       {csvStats.invalidSkipped.toLocaleString()} invalid skipped
                     </span>
                   )}
                 </div>
-                <span className="text-[11px] font-semibold text-[#0066CC]">
+                <span className="text-[11px] font-semibold text-[#0066CC] dark:text-sky-400">
                   &rarr; {csvWavePlan.length} permanent wave{csvWavePlan.length === 1 ? '' : 's'} ready
                 </span>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5 text-xs">
                 <div>
-                  <label className="block text-[10.5px] font-semibold text-slate-600 mb-0.5">
+                  <label className="block text-[10.5px] font-semibold text-slate-600 dark:text-slate-400 mb-0.5">
                     Sectioning Strategy
                   </label>
                   <select
                     value={csvStrategy}
                     onChange={(e) => setCsvStrategy(e.target.value as WavePartitionStrategy)}
-                    className="w-full h-8 px-2 text-xs bg-white border border-slate-300 rounded"
+                    className="w-full h-8 px-2 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded"
                   >
                     <option value="progressive_warmup">Progressive Warm-Up (50→100→200→400→500)</option>
                     <option value="fixed_size">Equal Fixed-Size Waves</option>
                   </select>
                 </div>
                 <div>
-                  <label className="block text-[10.5px] font-semibold text-slate-600 mb-0.5">
+                  <label className="block text-[10.5px] font-semibold text-slate-600 dark:text-slate-400 mb-0.5">
                     {csvStrategy === 'fixed_size' ? 'Emails per Wave' : 'Ramp Cap'}
                   </label>
                   {csvStrategy === 'fixed_size' ? (
                     <select
                       value={csvFixedSize}
                       onChange={(e) => setCsvFixedSize(Number(e.target.value))}
-                      className="w-full h-8 px-2 text-xs bg-white border border-slate-300 rounded"
+                      className="w-full h-8 px-2 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded"
                     >
                       <option value={100}>100 / wave ({Math.ceil(csvEntries.length / 100)} waves)</option>
                       <option value={250}>250 / wave ({Math.ceil(csvEntries.length / 250)} waves)</option>
@@ -682,19 +682,19 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
                       <option value={1000}>1,000 / wave ({Math.ceil(csvEntries.length / 1000)} waves)</option>
                     </select>
                   ) : (
-                    <div className="h-8 px-2 flex items-center text-[11px] font-mono bg-slate-100 border border-slate-200 rounded text-slate-700">
+                    <div className="h-8 px-2 flex items-center text-[11px] font-mono bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-800 rounded text-slate-700 dark:text-slate-300">
                       50→100→200→400→500
                     </div>
                   )}
                 </div>
                 <div>
-                  <label className="block text-[10.5px] font-semibold text-slate-600 mb-0.5">
+                  <label className="block text-[10.5px] font-semibold text-slate-600 dark:text-slate-400 mb-0.5">
                     Batch Dispatch Interval
                   </label>
                   <select
                     value={csvIntervalMinutes}
                     onChange={(e) => setCsvIntervalMinutes(Number(e.target.value))}
-                    className="w-full h-8 px-2 text-xs bg-white border border-slate-300 rounded"
+                    className="w-full h-8 px-2 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded"
                   >
                     <option value={30}>Every 30m (Established)</option>
                     <option value={45}>Every 45m (Optimal Default)</option>
@@ -703,7 +703,7 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
                   </select>
                 </div>
                 <div>
-                  <label className="block text-[10.5px] font-semibold text-slate-600 mb-0.5">
+                  <label className="block text-[10.5px] font-semibold text-slate-600 dark:text-slate-400 mb-0.5">
                     Starting Wave #
                   </label>
                   <input
@@ -712,7 +712,7 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
                     max={500}
                     value={csvStartWaveNumber}
                     onChange={(e) => setCsvStartWaveNumber(Math.max(1, Number(e.target.value) || 1))}
-                    className="w-full h-8 px-2 text-xs bg-white border border-slate-300 rounded font-mono"
+                    className="w-full h-8 px-2 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded font-mono"
                   />
                 </div>
               </div>
@@ -722,13 +722,13 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
                 {csvWavePlan.slice(0, 12).map((b, idx) => (
                   <span
                     key={b.waveKey}
-                    className="px-2 py-0.5 rounded bg-slate-100 border border-slate-200 font-mono text-slate-800"
+                    className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-800 font-mono text-slate-800 dark:text-slate-200"
                   >
                     #wave-{csvStartWaveNumber + idx}: <strong>{b.assignedCount}</strong>
                   </span>
                 ))}
                 {csvWavePlan.length > 12 && (
-                  <span className="px-2 py-0.5 text-slate-500 font-medium">
+                  <span className="px-2 py-0.5 text-slate-500 dark:text-slate-400 font-medium">
                     +{csvWavePlan.length - 12} more waves (up to #wave-{csvStartWaveNumber + csvWavePlan.length - 1})
                   </span>
                 )}
@@ -736,8 +736,8 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
 
               {/* Animated Progress Bar while saving 10,000 emails across waves */}
               {csvSplitProgress && (
-                <div className="p-2.5 rounded-md bg-blue-50 border border-blue-200 space-y-1.5 text-xs">
-                  <div className="flex items-center justify-between font-semibold text-[#0F2A44]">
+                <div className="p-2.5 rounded-md bg-blue-50 dark:bg-sky-950/40 border border-blue-200 dark:border-sky-900/70 space-y-1.5 text-xs">
+                  <div className="flex items-center justify-between font-semibold text-[#0F2A44] dark:text-teal-400">
                     <span className="inline-flex items-center gap-1.5">
                       <span className="w-2 h-2 rounded-full bg-[#0066CC] animate-ping" />
                       Saving #{csvSplitProgress.currentWaveKey} (Wave {csvSplitProgress.currentWaveIndex} of{' '}
@@ -770,7 +770,7 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
               )}
 
               <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                <span className="text-[11px] text-slate-500">
+                <span className="text-[11px] text-slate-500 dark:text-slate-400">
                   All {csvWavePlan.length} waves and {csvEntries.length.toLocaleString()} emails will be permanently logged in your database and ordered Wave {csvStartWaveNumber} &rarr; Wave {csvStartWaveNumber + csvWavePlan.length - 1} for automation.
                 </span>
                 <button
@@ -796,17 +796,17 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
           {/* Left: Add Emails to a Specific Wave */}
           <form
             onSubmit={handleSaveWaveAndEmails}
-            className="lg:col-span-7 border border-slate-200 rounded-lg p-3.5 bg-slate-50/40 space-y-3"
+            className="lg:col-span-7 border border-slate-200 dark:border-slate-800 rounded-lg p-3.5 bg-slate-50/40 space-y-3"
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
-                <Plus className="w-3.5 h-3.5 text-[#0066CC]" />
+              <div className="text-xs font-bold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                <Plus className="w-3.5 h-3.5 text-[#0066CC] dark:text-sky-400" />
                 <span>Create Wave &amp; Permanently Log Emails</span>
               </div>
               <select
                 value={selectedExistingWave}
                 onChange={(e) => handleSelectWaveDropdown(e.target.value)}
-                className="h-7 px-2 text-[11px] font-semibold bg-white border border-slate-300 rounded text-slate-700"
+                className="h-7 px-2 text-[11px] font-semibold bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded text-slate-700 dark:text-slate-300"
               >
                 <option value="__new__">+ New Wave (wave-{nextDefaultWaveNum})</option>
                 {emailWaves.map((w) => (
@@ -819,7 +819,7 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
 
             <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
               <div>
-                <label className="block text-[10.5px] font-semibold text-slate-600 mb-0.5">
+                <label className="block text-[10.5px] font-semibold text-slate-600 dark:text-slate-400 mb-0.5">
                   Wave Key
                 </label>
                 <input
@@ -828,11 +828,11 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
                   onChange={(e) => setWaveKeyInput(e.target.value)}
                   placeholder="wave-1"
                   required
-                  className="w-full h-8 px-2 text-xs font-mono bg-white border border-slate-300 rounded"
+                  className="w-full h-8 px-2 text-xs font-mono bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded"
                 />
               </div>
               <div>
-                <label className="block text-[10.5px] font-semibold text-slate-600 mb-0.5">
+                <label className="block text-[10.5px] font-semibold text-slate-600 dark:text-slate-400 mb-0.5">
                   Wave Label
                 </label>
                 <input
@@ -840,11 +840,11 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
                   value={waveLabelInput}
                   onChange={(e) => setWaveLabelInput(e.target.value)}
                   placeholder="Wave 1 — Priority"
-                  className="w-full h-8 px-2 text-xs bg-white border border-slate-300 rounded"
+                  className="w-full h-8 px-2 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded"
                 />
               </div>
               <div>
-                <label className="block text-[10.5px] font-semibold text-slate-600 mb-0.5">
+                <label className="block text-[10.5px] font-semibold text-slate-600 dark:text-slate-400 mb-0.5">
                   Batch Size
                 </label>
                 <input
@@ -853,17 +853,17 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
                   max={1000}
                   value={waveTargetSize}
                   onChange={(e) => setWaveTargetSize(Number(e.target.value) || 50)}
-                  className="w-full h-8 px-2 text-xs bg-white border border-slate-300 rounded"
+                  className="w-full h-8 px-2 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded"
                 />
               </div>
               <div>
-                <label className="block text-[10.5px] font-semibold text-slate-600 mb-0.5">
+                <label className="block text-[10.5px] font-semibold text-slate-600 dark:text-slate-400 mb-0.5">
                   Interval
                 </label>
                 <select
                   value={waveIntervalMinutes}
                   onChange={(e) => setWaveIntervalMinutes(Number(e.target.value))}
-                  className="w-full h-8 px-2 text-xs bg-white border border-slate-300 rounded"
+                  className="w-full h-8 px-2 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded"
                 >
                   <option value={30}>Every 30m</option>
                   <option value={45}>Every 45m (Best)</option>
@@ -876,7 +876,7 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
 
             <div>
               <div className="flex items-center justify-between gap-2 mb-1">
-                <label className="text-[10.5px] font-semibold text-slate-600">
+                <label className="text-[10.5px] font-semibold text-slate-600 dark:text-slate-400">
                   Emails to Log into This Wave (one per line, CSV, or <code>Name &lt;email&gt;</code>)
                 </label>
                 <div className="flex items-center gap-2">
@@ -890,7 +890,7 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
                   <button
                     type="button"
                     onClick={() => fileInputRef.current?.click()}
-                    className="inline-flex items-center gap-1 text-[10.5px] font-semibold text-[#0066CC] hover:underline cursor-pointer"
+                    className="inline-flex items-center gap-1 text-[10.5px] font-semibold text-[#0066CC] dark:text-sky-400 hover:underline cursor-pointer"
                   >
                     <Upload className="w-3 h-3" />
                     Load CSV/TXT
@@ -904,15 +904,15 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
                 placeholder={
                   'alex@example.com, Alex Johnson\nMaria Lopez <maria@example.com>\nclaimant3@example.com'
                 }
-                className="w-full p-2 text-xs font-mono bg-white border border-slate-300 rounded focus:outline-none focus:border-[#0F2A44]"
+                className="w-full p-2 text-xs font-mono bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded focus:outline-none focus:border-[#0F2A44]"
               />
-              <div className="mt-1 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
+              <div className="mt-1 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
                 <span>
                   Detected:{' '}
-                  <strong className="text-emerald-700">{parsedBulkPreview.valid.length}</strong> valid
+                  <strong className="text-emerald-700 dark:text-emerald-400">{parsedBulkPreview.valid.length}</strong> valid
                   email{parsedBulkPreview.valid.length === 1 ? '' : 's'}
                   {parsedBulkPreview.invalid.length > 0 && (
-                    <span className="text-amber-700 ml-1">
+                    <span className="text-amber-700 dark:text-amber-300 ml-1">
                       ({parsedBulkPreview.invalid.length} invalid skipped)
                     </span>
                   )}
@@ -927,7 +927,7 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
                 value={waveNotes}
                 onChange={(e) => setWaveNotes(e.target.value)}
                 placeholder="Optional wave notes (e.g., Cohort A, Priority Notice)"
-                className="flex-1 min-w-[180px] h-8 px-2.5 text-xs bg-white border border-slate-300 rounded"
+                className="flex-1 min-w-[180px] h-8 px-2.5 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded"
               />
               <button
                 type="submit"
@@ -945,9 +945,9 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
           </form>
 
           {/* Right: Auto-Structure Existing Subscribers */}
-          <div className="lg:col-span-5 border border-slate-200 rounded-lg p-3.5 bg-slate-50/40 space-y-3 flex flex-col justify-between">
+          <div className="lg:col-span-5 border border-slate-200 dark:border-slate-800 rounded-lg p-3.5 bg-slate-50/40 space-y-3 flex flex-col justify-between">
             <div className="space-y-3">
-              <div className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
+              <div className="text-xs font-bold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
                 <Wand2 className="w-3.5 h-3.5 text-[#C8A24A]" />
                 <span>Auto-Structure Existing Subscribers into Waves</span>
               </div>
@@ -958,17 +958,17 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
                   onClick={() => setStrategy('progressive_warmup')}
                   className={`text-left p-2.5 rounded-lg border text-xs transition-colors cursor-pointer ${
                     strategy === 'progressive_warmup'
-                      ? 'bg-white border-[#0F2A44] ring-1 ring-[#0F2A44]/20'
-                      : 'bg-white/60 border-slate-200 hover:bg-white'
+                      ? 'bg-white dark:bg-[#0F1623] border-[#0F2A44] ring-1 ring-[#0F2A44]/20'
+                      : 'bg-white/60 border-slate-200 dark:border-slate-800 hover:bg-white'
                   }`}
                 >
-                  <div className="font-bold text-slate-900 flex items-center justify-between gap-1">
+                  <div className="font-bold text-slate-900 dark:text-slate-100 flex items-center justify-between gap-1">
                     <span>Progressive Warm-Up</span>
-                    <span className="text-[9.5px] px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
+                    <span className="text-[9.5px] px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-900/70">
                       Best
                     </span>
                   </div>
-                  <div className="text-[10.5px] text-slate-500 mt-0.5">
+                  <div className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-0.5">
                     Ramps 50 &rarr; 100 &rarr; 200 &rarr; 400 &rarr; 500 per wave
                   </div>
                 </button>
@@ -977,12 +977,12 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
                   onClick={() => setStrategy('fixed_size')}
                   className={`text-left p-2.5 rounded-lg border text-xs transition-colors cursor-pointer ${
                     strategy === 'fixed_size'
-                      ? 'bg-white border-[#0F2A44] ring-1 ring-[#0F2A44]/20'
-                      : 'bg-white/60 border-slate-200 hover:bg-white'
+                      ? 'bg-white dark:bg-[#0F1623] border-[#0F2A44] ring-1 ring-[#0F2A44]/20'
+                      : 'bg-white/60 border-slate-200 dark:border-slate-800 hover:bg-white'
                   }`}
                 >
-                  <div className="font-bold text-slate-900">Fixed Batch Waves</div>
-                  <div className="text-[10.5px] text-slate-500 mt-0.5">
+                  <div className="font-bold text-slate-900 dark:text-slate-100">Fixed Batch Waves</div>
+                  <div className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-0.5">
                     Uniform equal-sized waves across your list
                   </div>
                 </button>
@@ -991,13 +991,13 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
               <div className="grid grid-cols-2 gap-2">
                 {strategy === 'fixed_size' ? (
                   <div>
-                    <label className="block text-[10.5px] font-semibold text-slate-600 mb-0.5">
+                    <label className="block text-[10.5px] font-semibold text-slate-600 dark:text-slate-400 mb-0.5">
                       Emails per Wave
                     </label>
                     <select
                       value={fixedSize}
                       onChange={(e) => setFixedSize(Number(e.target.value))}
-                      className="w-full h-8 px-2 text-xs bg-white border border-slate-300 rounded"
+                      className="w-full h-8 px-2 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded"
                     >
                       <option value={25}>25 / wave</option>
                       <option value={50}>50 / wave</option>
@@ -1008,22 +1008,22 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
                   </div>
                 ) : (
                   <div>
-                    <label className="block text-[10.5px] font-semibold text-slate-600 mb-0.5">
+                    <label className="block text-[10.5px] font-semibold text-slate-600 dark:text-slate-400 mb-0.5">
                       Ramp Schedule
                     </label>
-                    <div className="h-8 px-2 flex items-center text-[11px] font-mono bg-slate-100 border border-slate-200 rounded text-slate-700">
+                    <div className="h-8 px-2 flex items-center text-[11px] font-mono bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-800 rounded text-slate-700 dark:text-slate-300">
                       50, 100, 200, 400, 500
                     </div>
                   </div>
                 )}
                 <div>
-                  <label className="block text-[10.5px] font-semibold text-slate-600 mb-0.5">
+                  <label className="block text-[10.5px] font-semibold text-slate-600 dark:text-slate-400 mb-0.5">
                     Recommended Cadence
                   </label>
                   <select
                     value={autoIntervalMinutes}
                     onChange={(e) => setAutoIntervalMinutes(Number(e.target.value))}
-                    className="w-full h-8 px-2 text-xs bg-white border border-slate-300 rounded"
+                    className="w-full h-8 px-2 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded"
                   >
                     <option value={30}>Every 30 min</option>
                     <option value={45}>Every 45 min (Optimal)</option>
@@ -1033,21 +1033,21 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
                 </div>
               </div>
 
-              <label className="flex items-center gap-2 text-[11.5px] text-slate-700 cursor-pointer">
+              <label className="flex items-center gap-2 text-[11.5px] text-slate-700 dark:text-slate-300 cursor-pointer">
                 <input
                   type="checkbox"
                   checked={onlyUnassigned}
                   onChange={(e) => setOnlyUnassigned(e.target.checked)}
-                  className="rounded border-slate-300"
+                  className="rounded border-slate-300 dark:border-slate-700"
                 />
                 <span>Only partition unassigned active subscribers ({unassignedActiveCount})</span>
               </label>
 
               {/* Planned Preview */}
-              <div className="bg-white border border-slate-200 rounded-md p-2.5 text-[11px] space-y-1.5">
-                <div className="font-semibold text-slate-700 flex items-center justify-between">
+              <div className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-slate-800 rounded-md p-2.5 text-[11px] space-y-1.5">
+                <div className="font-semibold text-slate-700 dark:text-slate-300 flex items-center justify-between">
                   <span>Wave Plan Preview ({autoCandidateCount} active)</span>
-                  <span className="text-slate-500">{autoPlanPreview.length} wave(s)</span>
+                  <span className="text-slate-500 dark:text-slate-400">{autoPlanPreview.length} wave(s)</span>
                 </div>
                 {autoPlanPreview.length === 0 ? (
                   <div className="text-slate-400">
@@ -1058,13 +1058,13 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
                     {autoPlanPreview.slice(0, 8).map((b) => (
                       <span
                         key={b.waveKey}
-                        className="px-2 py-0.5 rounded bg-slate-100 border border-slate-200 font-mono text-[10.5px] text-slate-800"
+                        className="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-800 font-mono text-[10.5px] text-slate-800 dark:text-slate-200"
                       >
                         #{b.waveKey}: <strong>{b.assignedCount}</strong>
                       </span>
                     ))}
                     {autoPlanPreview.length > 8 && (
-                      <span className="text-slate-500">+{autoPlanPreview.length - 8} more</span>
+                      <span className="text-slate-500 dark:text-slate-400">+{autoPlanPreview.length - 8} more</span>
                     )}
                   </div>
                 )}
@@ -1086,23 +1086,23 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
         </div>
 
         {/* Logged Waves Registry */}
-        <div className="border border-slate-200 rounded-lg overflow-hidden">
-          <div className="px-3.5 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-xs">
-            <span className="font-bold text-slate-900">
+        <div className="border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
+          <div className="px-3.5 py-2.5 bg-slate-50 dark:bg-slate-900/70 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs">
+            <span className="font-bold text-slate-900 dark:text-slate-100">
               Permanent Wave Registry ({emailWaves.length})
             </span>
-            <span className="text-[11px] text-slate-500">
+            <span className="text-[11px] text-slate-500 dark:text-slate-400">
               Click any wave to inspect logged emails, target the composer, or launch batch automation
             </span>
           </div>
 
           {emailWaves.length === 0 ? (
-            <div className="p-5 text-center text-xs text-slate-500">
+            <div className="p-5 text-center text-xs text-slate-500 dark:text-slate-400">
               No structured waves saved yet. Paste emails into <strong>Create Wave</strong> on the left or click{' '}
               <strong>Auto-Structure</strong> on the right to organize your subscriber list into permanent waves.
             </div>
           ) : (
-            <div className="divide-y divide-slate-200">
+            <div className="divide-y divide-slate-200 dark:divide-slate-800">
               {emailWaves.map((wave) => {
                 const members = membersByWaveKey.get(wave.waveKey) ?? [];
                 const isExpanded = expandedWaveKey === wave.waveKey;
@@ -1111,51 +1111,51 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
                     ? Math.min(100, Math.round((wave.sentCount / wave.activeCount) * 100))
                     : 0;
                 return (
-                  <div key={wave.id} className="bg-white">
+                  <div key={wave.id} className="bg-white dark:bg-[#0F1623]">
                     <div className="p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
                       <div className="space-y-1 min-w-0">
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="font-mono text-[11px] font-bold px-2 py-0.5 rounded bg-[#0F2A44] text-white">
                             #{wave.waveKey}
                           </span>
-                          <span className="font-bold text-slate-900">{wave.label}</span>
+                          <span className="font-bold text-slate-900 dark:text-slate-100">{wave.label}</span>
                           <span
                             className={`text-[10px] font-bold uppercase px-1.5 py-0.5 rounded border ${
                               wave.status === 'completed'
-                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 border-emerald-200 dark:border-emerald-900/70'
                                 : wave.status === 'ready'
-                                ? 'bg-blue-50 text-[#0F2A44] border-blue-200'
-                                : 'bg-slate-100 text-slate-600 border-slate-200'
+                                ? 'bg-blue-50 dark:bg-sky-950/40 text-[#0F2A44] dark:text-teal-400 border-blue-200 dark:border-sky-900/70'
+                                : 'bg-slate-100 dark:bg-slate-800/80 text-slate-600 dark:text-slate-400 border-slate-200 dark:border-slate-800'
                             }`}
                           >
                             {wave.status}
                           </span>
                         </div>
-                        <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-slate-600">
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-slate-600 dark:text-slate-400">
                           <span>
-                            <strong className="text-slate-900">{wave.totalCount}</strong> logged
+                            <strong className="text-slate-900 dark:text-slate-100">{wave.totalCount}</strong> logged
                           </span>
                           <span>
-                            <strong className="text-emerald-700">{wave.activeCount}</strong> active
+                            <strong className="text-emerald-700 dark:text-emerald-400">{wave.activeCount}</strong> active
                           </span>
                           <span>
-                            <strong className="text-[#0066CC]">{wave.sentCount}</strong> sent ({pctSent}%)
+                            <strong className="text-[#0066CC] dark:text-sky-400">{wave.sentCount}</strong> sent ({pctSent}%)
                           </span>
                           {wave.suppressedCount > 0 && (
-                            <span className="text-amber-700">{wave.suppressedCount} suppressed</span>
+                            <span className="text-amber-700 dark:text-amber-300">{wave.suppressedCount} suppressed</span>
                           )}
-                          <span className="inline-flex items-center gap-1 text-slate-500">
+                          <span className="inline-flex items-center gap-1 text-slate-500 dark:text-slate-400">
                             <Clock className="w-3 h-3" />
                             Recommended: {wave.targetSize}/batch every{' '}
                             {formatIntervalLabel(wave.recommendedIntervalMinutes)}
                           </span>
                         </div>
                         {wave.notes && (
-                          <div className="text-[11px] text-slate-500">{wave.notes}</div>
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400">{wave.notes}</div>
                         )}
                         {wave.activeCount > 0 && (
                           <div className="pt-1 max-w-md">
-                            <div className="w-full h-1.5 bg-slate-100 rounded-full overflow-hidden">
+                            <div className="w-full h-1.5 bg-slate-100 dark:bg-slate-800/80 rounded-full overflow-hidden">
                               <div
                                 className={`h-full rounded-full wave-progress-fill ${
                                   wave.status === 'completed'
@@ -1177,7 +1177,7 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
                           onClick={() =>
                             setExpandedWaveKey(isExpanded ? null : wave.waveKey)
                           }
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded border border-slate-300 bg-white hover:bg-slate-50 text-[11px] font-semibold text-slate-700 cursor-pointer"
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1623] hover:bg-slate-50 dark:hover:bg-slate-800/60 text-[11px] font-semibold text-slate-700 dark:text-slate-300 cursor-pointer"
                         >
                           {isExpanded ? (
                             <ChevronUp className="w-3.5 h-3.5" />
@@ -1189,7 +1189,7 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
                         <button
                           type="button"
                           onClick={() => onTargetWaveInComposer(wave, false)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded border border-slate-300 bg-white hover:bg-slate-50 text-[11px] font-semibold text-[#0F2A44] cursor-pointer"
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1623] hover:bg-slate-50 dark:hover:bg-slate-800/60 text-[11px] font-semibold text-[#0F2A44] dark:text-teal-400 cursor-pointer"
                         >
                           <Send className="w-3 h-3" />
                           <span>Target Wave</span>
@@ -1207,7 +1207,7 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
                           disabled={busyDeleteKey === wave.waveKey}
                           onClick={() => handleDeleteWave(wave.waveKey, false)}
                           title="Delete wave record (keeps subscribers in database)"
-                          className="p-1.5 rounded border border-slate-200 text-slate-400 hover:text-red-600 hover:border-red-200 hover:bg-red-50 disabled:opacity-40 cursor-pointer"
+                          className="p-1.5 rounded border border-slate-200 dark:border-slate-800 text-slate-400 hover:text-red-600 hover:border-red-200 hover:bg-red-50 dark:hover:bg-red-950/60 disabled:opacity-40 cursor-pointer"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>
@@ -1216,9 +1216,9 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
 
                     {/* Expanded Logged Emails Drawer */}
                     {isExpanded && (
-                      <div className="border-t border-slate-200 bg-slate-50/80 p-3 space-y-2">
+                      <div className="border-t border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900/70 p-3 space-y-2">
                         <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                          <span className="font-semibold text-slate-700">
+                          <span className="font-semibold text-slate-700 dark:text-slate-300">
                             Permanently Logged Emails in #{wave.waveKey} ({members.length})
                           </span>
                           <div className="flex items-center gap-2">
@@ -1231,7 +1231,7 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
                                     buildSubscribersCsv(members)
                                   )
                                 }
-                                className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 font-semibold cursor-pointer"
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1623] hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 font-semibold cursor-pointer"
                               >
                                 <Download className="w-3 h-3" />
                                 Export Wave CSV
@@ -1241,14 +1241,14 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
                         </div>
 
                         {members.length === 0 ? (
-                          <div className="text-[11px] text-slate-500 py-2">
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400 py-2">
                             No emails assigned to this wave yet. Select <strong>Add to #{wave.waveKey}</strong> above to log emails here.
                           </div>
                         ) : (
-                          <div className="overflow-x-auto max-h-56 overflow-y-auto bg-white border border-slate-200 rounded">
+                          <div className="overflow-x-auto max-h-56 overflow-y-auto bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-slate-800 rounded">
                             <table className="w-full text-left border-collapse text-[11px]">
                               <thead>
-                                <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                                <tr className="bg-slate-50 dark:bg-slate-900/70 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400">
                                   <th className="py-1.5 px-2.5">Email</th>
                                   <th className="py-1.5 px-2.5">Name</th>
                                   <th className="py-1.5 px-2.5">Status</th>
@@ -1257,33 +1257,33 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
                                   <th className="py-1.5 px-2.5">Logged At</th>
                                 </tr>
                               </thead>
-                              <tbody className="divide-y divide-slate-100">
+                              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
                                 {members.slice(0, 200).map((sub) => (
                                   <tr key={sub.id}>
-                                    <td className="py-1.5 px-2.5 font-mono text-slate-800">
+                                    <td className="py-1.5 px-2.5 font-mono text-slate-800 dark:text-slate-200">
                                       {sub.email}
                                     </td>
-                                    <td className="py-1.5 px-2.5 text-slate-700">
+                                    <td className="py-1.5 px-2.5 text-slate-700 dark:text-slate-300">
                                       {sub.name || '—'}
                                     </td>
                                     <td className="py-1.5 px-2.5 capitalize font-semibold">
                                       <span
                                         className={
                                           sub.status === 'subscribed'
-                                            ? 'text-emerald-700'
-                                            : 'text-amber-700'
+                                            ? 'text-emerald-700 dark:text-emerald-400'
+                                            : 'text-amber-700 dark:text-amber-300'
                                         }
                                       >
                                         {sub.status}
                                       </span>
                                     </td>
-                                    <td className="py-1.5 px-2.5 tabular-nums text-slate-700">
+                                    <td className="py-1.5 px-2.5 tabular-nums text-slate-700 dark:text-slate-300">
                                       {sub.sendCount}
                                     </td>
-                                    <td className="py-1.5 px-2.5 text-slate-500">
+                                    <td className="py-1.5 px-2.5 text-slate-500 dark:text-slate-400">
                                       {sub.source || sub.consentSource}
                                     </td>
-                                    <td className="py-1.5 px-2.5 text-slate-500 whitespace-nowrap">
+                                    <td className="py-1.5 px-2.5 text-slate-500 dark:text-slate-400 whitespace-nowrap">
                                       {new Date(sub.createdAt).toLocaleString()}
                                     </td>
                                   </tr>

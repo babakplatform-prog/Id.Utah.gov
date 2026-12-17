@@ -61,8 +61,18 @@ import {
   upsertEmailWaveAndAddEmails,
   bumpAdminTokenVersion,
   claimInitialAdminAccessCodeHash,
+  claimInitialAdminUser,
+  countAdminUsers,
+  createAdminUser,
+  deleteAdminUser,
+  findAdminUserByEmail,
+  findAdminUserById,
+  listAdminUsers,
+  touchAdminUserLastLogin,
+  updateAdminUserPassword,
 } from './server/db.ts';
 import type {
+  AdminAccountRole,
   BioDataPayload,
   ClaimantSessionRecord,
   NewsletterSendLogRecord,
@@ -104,11 +114,15 @@ import {
 } from './src/utils/unsubscribeToken.ts';
 import { normalizeTagList } from './src/utils/subscriberImport.ts';
 import {
+  type AdminTokenUserClaim,
   extractBearerToken,
   hashAdminAccessCode,
   MIN_ADMIN_CODE_LENGTH,
+  MIN_ADMIN_PASSWORD_LENGTH,
   signAdminSessionToken,
   validateAdminCodeFormat,
+  validateAdminEmailFormat,
+  validateAdminPasswordFormat,
   verifyAdminAccessCodeHash,
   verifyAdminSessionToken,
   verifyEnvAdminAccessCode,
@@ -179,13 +193,21 @@ function getConfiguredAdminSource(): {
   return { source: 'unset', envCode: '', meta };
 }
 
-async function isRequestAdminAuthorized(req: Request): Promise<boolean> {
+async function verifyAdminRequest(
+  req: Request
+): Promise<{ authorized: boolean; user?: AdminTokenUserClaim }> {
   const { source, meta } = getConfiguredAdminSource();
-  if (source === 'unset') return false;
+  const hasUsers = countAdminUsers() > 0;
+  if (source === 'unset' && !hasUsers) return { authorized: false };
   const token = extractBearerToken(req.headers.authorization);
-  if (!token) return false;
+  if (!token) return { authorized: false };
   const verified = await verifyAdminSessionToken(token, getAdminSessionSecret(), meta.tokenVersion);
-  return verified.valid;
+  return { authorized: verified.valid, user: verified.user };
+}
+
+async function isRequestAdminAuthorized(req: Request): Promise<boolean> {
+  const result = await verifyAdminRequest(req);
+  return result.authorized;
 }
 
 app.set('trust proxy', true);
@@ -757,12 +779,18 @@ app.post('/api/auth/register', (req, res) => {
 
 app.get('/api/admin/auth/status', async (req, res) => {
   const { source } = getConfiguredAdminSource();
-  const authenticated = await isRequestAdminAuthorized(req);
+  const userCount = countAdminUsers();
+  const hasUserAccounts = userCount > 0;
+  const authCheck = await verifyAdminRequest(req);
   res.json({
-    configured: source !== 'unset',
+    configured: source !== 'unset' || hasUserAccounts,
     source,
-    authenticated,
+    authenticated: authCheck.authorized,
+    currentUser: authCheck.authorized ? authCheck.user ?? null : null,
+    hasUserAccounts,
+    userCount,
     minCodeLength: MIN_ADMIN_CODE_LENGTH,
+    minPasswordLength: MIN_ADMIN_PASSWORD_LENGTH,
   });
 });
 
@@ -776,7 +804,89 @@ app.post('/api/admin/auth/setup', async (req, res) => {
     return;
   }
 
-  const { source, meta } = getConfiguredAdminSource();
+  const { source, envCode, meta } = getConfiguredAdminSource();
+  const rawEmail = String(req.body?.email ?? '').trim();
+  const rawPassword = String(req.body?.password ?? '');
+  const rawFullName = String(req.body?.fullName ?? '').trim();
+  const rawAccessCode = String(req.body?.accessCode ?? '').trim();
+
+  // Path A: Create initial Owner Account with Email + Password
+  if (rawEmail || rawPassword) {
+    if (countAdminUsers() > 0) {
+      res.status(409).json({
+        error: 'An owner account is already configured. Sign in with your email and password.',
+      });
+      return;
+    }
+
+    // If a workspace access code already exists (e.g. ADMIN_ACCESS_CODE in Cloudflare),
+    // require either a valid Bearer token or the existing access code before claiming ownership.
+    if (source !== 'unset') {
+      const authCheck = await verifyAdminRequest(req);
+      let codeVerified = authCheck.authorized;
+      if (!codeVerified && rawAccessCode) {
+        codeVerified =
+          source === 'env'
+            ? await verifyEnvAdminAccessCode(rawAccessCode, envCode)
+            : await verifyAdminAccessCodeHash(rawAccessCode, meta.codeHash);
+      }
+      if (!codeVerified) {
+        recordAdminAuthFailure(ip);
+        res.status(401).json({
+          error: 'Enter your existing workspace access code to create the first Owner account.',
+        });
+        return;
+      }
+    }
+
+    const emailCheck = validateAdminEmailFormat(rawEmail);
+    if (!emailCheck.ok) {
+      res.status(400).json({ error: emailCheck.error });
+      return;
+    }
+    const passCheck = validateAdminPasswordFormat(rawPassword);
+    if (!passCheck.ok) {
+      res.status(400).json({ error: passCheck.error });
+      return;
+    }
+
+    const passwordHash = await hashAdminAccessCode(rawPassword);
+    const created = claimInitialAdminUser({
+      email: emailCheck.email,
+      fullName: rawFullName || 'Workspace Owner',
+      passwordHash,
+    });
+    if (!created) {
+      res.status(409).json({
+        error: 'An owner account is already configured. Sign in with your email and password.',
+      });
+      return;
+    }
+
+    adminAuthAttempts.delete(ip);
+    const userClaim: AdminTokenUserClaim = {
+      id: created.id,
+      email: created.email,
+      fullName: created.fullName,
+      role: created.role,
+    };
+    const { token, expiresAt } = await signAdminSessionToken(
+      getAdminSessionSecret(),
+      meta.tokenVersion,
+      undefined,
+      userClaim
+    );
+    res.status(201).json({
+      token,
+      expiresAt,
+      source: source === 'env' ? 'env' : 'claimed',
+      user: userClaim,
+      message: 'Owner account created. You can now sign in with email and password.',
+    });
+    return;
+  }
+
+  // Path B: Legacy first-run Secret Code setup
   if (source !== 'unset') {
     res.status(409).json({
       error: 'An admin secret code is already configured. Enter it to sign in.',
@@ -820,16 +930,62 @@ app.post('/api/admin/auth/login', async (req, res) => {
   }
 
   const { source, envCode, meta } = getConfiguredAdminSource();
+  const rawEmail = String(req.body?.email ?? '').trim();
+  const rawPassword = String(req.body?.password ?? '');
+
+  // Path A: Email + Password login
+  if (rawEmail || rawPassword) {
+    const emailCheck = validateAdminEmailFormat(rawEmail);
+    if (!emailCheck.ok || !rawPassword.trim()) {
+      res.status(400).json({ error: 'Enter both your email address and password.' });
+      return;
+    }
+
+    const account = findAdminUserByEmail(emailCheck.email);
+    const matches = account
+      ? await verifyAdminAccessCodeHash(rawPassword, account.passwordHash)
+      : false;
+
+    if (!account || !matches) {
+      recordAdminAuthFailure(ip);
+      res.status(401).json({ error: 'Invalid email or password.' });
+      return;
+    }
+
+    adminAuthAttempts.delete(ip);
+    touchAdminUserLastLogin(account.id);
+    const userClaim: AdminTokenUserClaim = {
+      id: account.id,
+      email: account.email,
+      fullName: account.fullName,
+      role: account.role,
+    };
+    const { token, expiresAt } = await signAdminSessionToken(
+      getAdminSessionSecret(),
+      meta.tokenVersion,
+      undefined,
+      userClaim
+    );
+    res.json({
+      token,
+      expiresAt,
+      source: source === 'unset' ? 'claimed' : source,
+      user: userClaim,
+    });
+    return;
+  }
+
+  // Path B: Secret Access Code login
   if (source === 'unset') {
     res.status(400).json({
-      error: 'No admin secret code has been set yet. Create one first.',
+      error: 'No workspace access code is configured. Sign in with email and password or create your owner account.',
     });
     return;
   }
 
   const rawCode = String(req.body?.code ?? '');
   if (!rawCode.trim()) {
-    res.status(400).json({ error: 'Enter your admin secret code.' });
+    res.status(400).json({ error: 'Enter your workspace access code.' });
     return;
   }
 
@@ -840,7 +996,7 @@ app.post('/api/admin/auth/login', async (req, res) => {
 
   if (!matches) {
     recordAdminAuthFailure(ip);
-    res.status(401).json({ error: 'Incorrect admin secret code.' });
+    res.status(401).json({ error: 'Incorrect workspace access code.' });
     return;
   }
 
@@ -850,6 +1006,7 @@ app.post('/api/admin/auth/login', async (req, res) => {
     token,
     expiresAt,
     source,
+    user: null,
   });
 });
 
@@ -864,10 +1021,112 @@ app.use('/api/admin', async (req, res, next) => {
   }
   const authorized = await isRequestAdminAuthorized(req);
   if (!authorized) {
-    res.status(401).json({ error: 'Admin secret code required. Unlock /admin to continue.' });
+    res.status(401).json({ error: 'Authentication required. Sign in to continue.' });
     return;
   }
   next();
+});
+
+app.get('/api/admin/users', (_req, res) => {
+  res.json({ users: listAdminUsers() });
+});
+
+app.post('/api/admin/users', async (req, res) => {
+  const emailCheck = validateAdminEmailFormat(String(req.body?.email ?? ''));
+  if (!emailCheck.ok) {
+    res.status(400).json({ error: emailCheck.error });
+    return;
+  }
+  const passCheck = validateAdminPasswordFormat(String(req.body?.password ?? ''));
+  if (!passCheck.ok) {
+    res.status(400).json({ error: passCheck.error });
+    return;
+  }
+  const fullName = String(req.body?.fullName ?? '').trim() || emailCheck.email.split('@')[0];
+  const rawRole = String(req.body?.role ?? 'admin').trim().toLowerCase();
+  const role: AdminAccountRole =
+    countAdminUsers() === 0
+      ? 'owner'
+      : rawRole === 'owner'
+      ? 'owner'
+      : rawRole === 'sender'
+      ? 'sender'
+      : 'admin';
+
+  const passwordHash = await hashAdminAccessCode(String(req.body?.password ?? ''));
+  const result = createAdminUser({
+    email: emailCheck.email,
+    fullName,
+    passwordHash,
+    role,
+  });
+  if (result.error || !result.user) {
+    res.status(409).json({ error: result.error || 'Could not create account.' });
+    return;
+  }
+
+  res.status(201).json({
+    user: result.user,
+    users: listAdminUsers(),
+    message: `Account created for ${result.user.email} (${result.user.role}).`,
+  });
+});
+
+app.delete('/api/admin/users/:id', (req, res) => {
+  const id = String(req.params.id || '').trim();
+  const result = deleteAdminUser(id);
+  if (!result.deleted) {
+    res.status(400).json({ error: result.error || 'Could not delete account.' });
+    return;
+  }
+  res.json({ ok: true, users: listAdminUsers() });
+});
+
+app.post('/api/admin/auth/change-password', async (req, res) => {
+  const authCheck = await verifyAdminRequest(req);
+  if (!authCheck.authorized || !authCheck.user) {
+    res.status(400).json({
+      error: 'Sign in with your email and password account to change your account password.',
+    });
+    return;
+  }
+  const account = findAdminUserById(authCheck.user.id);
+  if (!account) {
+    res.status(404).json({ error: 'Account not found.' });
+    return;
+  }
+  const currentPassword = String(req.body?.currentPassword ?? '');
+  const newPassword = String(req.body?.newPassword ?? '');
+  const passCheck = validateAdminPasswordFormat(newPassword);
+  if (!passCheck.ok) {
+    res.status(400).json({ error: passCheck.error });
+    return;
+  }
+  const validCurrent = await verifyAdminAccessCodeHash(currentPassword, account.passwordHash);
+  if (!validCurrent) {
+    res.status(401).json({ error: 'Current password does not match.' });
+    return;
+  }
+  const newHash = await hashAdminAccessCode(newPassword);
+  const nextVersion = updateAdminUserPassword(account.id, newHash);
+  const userClaim: AdminTokenUserClaim = {
+    id: account.id,
+    email: account.email,
+    fullName: account.fullName,
+    role: account.role,
+  };
+  const { token, expiresAt } = await signAdminSessionToken(
+    getAdminSessionSecret(),
+    nextVersion,
+    undefined,
+    userClaim
+  );
+  res.json({
+    token,
+    expiresAt,
+    user: userClaim,
+    message: 'Password updated. Active sessions have been refreshed.',
+  });
 });
 
 app.post('/api/admin/auth/change-code', async (req, res) => {

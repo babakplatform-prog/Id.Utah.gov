@@ -3,7 +3,9 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import type {
+  AdminAccountRole,
   AdminSettings,
+  AdminUserAccount,
   BioDataPayload,
   ClaimantSessionRecord,
   DripCampaignRecord,
@@ -109,6 +111,18 @@ db.exec(`
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS admin_users (
+    id TEXT PRIMARY KEY,
+    email TEXT NOT NULL UNIQUE,
+    full_name TEXT NOT NULL DEFAULT '',
+    password_hash TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'owner' CHECK (role IN ('owner', 'admin', 'sender')),
+    created_at TEXT NOT NULL,
+    last_login_at TEXT NOT NULL DEFAULT ''
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_admin_users_email ON admin_users(email);
 
   CREATE TABLE IF NOT EXISTS subscribers (
     id TEXT PRIMARY KEY,
@@ -401,6 +415,181 @@ export function bumpAdminTokenVersion(): number {
     db.exec('ROLLBACK');
     throw err;
   }
+}
+
+function mapAdminUserRow(row: Record<string, unknown>): AdminUserAccount {
+  const roleRaw = String(row.role || 'admin');
+  const role: AdminAccountRole =
+    roleRaw === 'owner' ? 'owner' : roleRaw === 'sender' ? 'sender' : 'admin';
+  const lastLogin = String(row.last_login_at || '').trim();
+  return {
+    id: String(row.id),
+    email: String(row.email),
+    fullName: String(row.full_name || ''),
+    role,
+    createdAt: String(row.created_at),
+    lastLoginAt: lastLogin || undefined,
+  };
+}
+
+export function countAdminUsers(): number {
+  const row = db.prepare('SELECT COUNT(*) as c FROM admin_users').get() as { c?: number } | undefined;
+  return Number(row?.c || 0);
+}
+
+export function listAdminUsers(): AdminUserAccount[] {
+  const rows = db
+    .prepare(
+      'SELECT id, email, full_name, role, created_at, last_login_at FROM admin_users ORDER BY created_at ASC'
+    )
+    .all() as Array<Record<string, unknown>>;
+  return rows.map(mapAdminUserRow);
+}
+
+export function findAdminUserByEmail(
+  email: string
+): (AdminUserAccount & { passwordHash: string }) | null {
+  const normalized = email.trim().toLowerCase();
+  if (!normalized) return null;
+  const row = db
+    .prepare(
+      'SELECT id, email, full_name, password_hash, role, created_at, last_login_at FROM admin_users WHERE email = ?'
+    )
+    .get(normalized) as Record<string, unknown> | undefined;
+  if (!row) return null;
+  return {
+    ...mapAdminUserRow(row),
+    passwordHash: String(row.password_hash || ''),
+  };
+}
+
+export function findAdminUserById(
+  id: string
+): (AdminUserAccount & { passwordHash: string }) | null {
+  const row = db
+    .prepare(
+      'SELECT id, email, full_name, password_hash, role, created_at, last_login_at FROM admin_users WHERE id = ?'
+    )
+    .get(id) as Record<string, unknown> | undefined;
+  if (!row) return null;
+  return {
+    ...mapAdminUserRow(row),
+    passwordHash: String(row.password_hash || ''),
+  };
+}
+
+export function claimInitialAdminUser(input: {
+  email: string;
+  fullName: string;
+  passwordHash: string;
+}): AdminUserAccount | null {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const existing = db.prepare('SELECT COUNT(*) as c FROM admin_users').get() as
+      | { c?: number }
+      | undefined;
+    if (Number(existing?.c || 0) > 0) {
+      db.exec('ROLLBACK');
+      return null;
+    }
+    const id = `ADM-${crypto.randomBytes(6).toString('hex').toUpperCase()}`;
+    const now = new Date().toISOString();
+    const email = input.email.trim().toLowerCase();
+    const fullName = input.fullName.trim().slice(0, 80);
+    db.prepare(
+      `INSERT INTO admin_users (id, email, full_name, password_hash, role, created_at, last_login_at)
+       VALUES (?, ?, ?, ?, 'owner', ?, ?)`
+    ).run(id, email, fullName, input.passwordHash, now, now);
+    db.prepare("INSERT OR IGNORE INTO admin_settings (key, value) VALUES ('adminTokenVersion', '1')").run();
+    db.exec('COMMIT');
+    return {
+      id,
+      email,
+      fullName,
+      role: 'owner',
+      createdAt: now,
+      lastLoginAt: now,
+    };
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}
+
+export function createAdminUser(input: {
+  email: string;
+  fullName: string;
+  passwordHash: string;
+  role: AdminAccountRole;
+}): { user?: AdminUserAccount; error?: string } {
+  const email = input.email.trim().toLowerCase();
+  const existing = db.prepare('SELECT id FROM admin_users WHERE email = ?').get(email);
+  if (existing) {
+    return { error: 'An account with this email already exists.' };
+  }
+  const id = `ADM-${crypto.randomBytes(6).toString('hex').toUpperCase()}`;
+  const now = new Date().toISOString();
+  const fullName = input.fullName.trim().slice(0, 80);
+  const role: AdminAccountRole =
+    input.role === 'owner' ? 'owner' : input.role === 'sender' ? 'sender' : 'admin';
+  db.prepare(
+    `INSERT INTO admin_users (id, email, full_name, password_hash, role, created_at, last_login_at)
+     VALUES (?, ?, ?, ?, ?, ?, '')`
+  ).run(id, email, fullName, input.passwordHash, role, now);
+  return {
+    user: {
+      id,
+      email,
+      fullName,
+      role,
+      createdAt: now,
+    },
+  };
+}
+
+export function touchAdminUserLastLogin(id: string): void {
+  db.prepare('UPDATE admin_users SET last_login_at = ? WHERE id = ?').run(
+    new Date().toISOString(),
+    id
+  );
+}
+
+export function updateAdminUserPassword(id: string, passwordHash: string): number {
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare('UPDATE admin_users SET password_hash = ? WHERE id = ?').run(passwordHash, id);
+    const verRow = db
+      .prepare("SELECT value FROM admin_settings WHERE key = 'adminTokenVersion'")
+      .get() as { value?: string } | undefined;
+    const nextVersion = (Number(verRow?.value || '1') || 1) + 1;
+    db.prepare(
+      "INSERT INTO admin_settings (key, value) VALUES ('adminTokenVersion', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+    ).run(String(nextVersion));
+    db.exec('COMMIT');
+    return nextVersion;
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+}
+
+export function deleteAdminUser(id: string): { deleted: boolean; error?: string } {
+  const target = db.prepare('SELECT id, role FROM admin_users WHERE id = ?').get(id) as
+    | { id: string; role: string }
+    | undefined;
+  if (!target) {
+    return { deleted: false, error: 'Account not found.' };
+  }
+  if (target.role === 'owner') {
+    const owners = db
+      .prepare("SELECT COUNT(*) as c FROM admin_users WHERE role = 'owner'")
+      .get() as { c?: number } | undefined;
+    if (Number(owners?.c || 0) <= 1) {
+      return { deleted: false, error: 'Cannot delete the last owner account.' };
+    }
+  }
+  db.prepare('DELETE FROM admin_users WHERE id = ?').run(id);
+  return { deleted: true };
 }
 
 function normalizeMethod(raw: unknown): SignInMethod {

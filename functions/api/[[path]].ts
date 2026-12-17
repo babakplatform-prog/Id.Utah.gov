@@ -1,5 +1,7 @@
 import type {
+  AdminAccountRole,
   AdminSettings,
+  AdminUserAccount,
   BioDataPayload,
   ClaimantSessionRecord,
   NewsletterCampaignRecord,
@@ -74,11 +76,15 @@ import {
   upsertEmailWaveAndAddEmailsD1,
 } from '../_compliance';
 import {
+  type AdminTokenUserClaim,
   extractBearerToken,
   hashAdminAccessCode,
   MIN_ADMIN_CODE_LENGTH,
+  MIN_ADMIN_PASSWORD_LENGTH,
   signAdminSessionToken,
   validateAdminCodeFormat,
+  validateAdminEmailFormat,
+  validateAdminPasswordFormat,
   verifyAdminAccessCodeHash,
   verifyAdminSessionToken,
   verifyEnvAdminAccessCode,
@@ -222,6 +228,18 @@ async function ensureSchema(db: D1Database, env: PagesEnv): Promise<void> {
         value TEXT NOT NULL
       )
     `),
+    db.prepare(`
+      CREATE TABLE IF NOT EXISTS admin_users (
+        id TEXT PRIMARY KEY,
+        email TEXT NOT NULL UNIQUE,
+        full_name TEXT NOT NULL DEFAULT '',
+        password_hash TEXT NOT NULL,
+        role TEXT NOT NULL DEFAULT 'owner',
+        created_at TEXT NOT NULL,
+        last_login_at TEXT NOT NULL DEFAULT ''
+      )
+    `),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_admin_users_email ON admin_users(email)'),
     db.prepare(`
       CREATE TABLE IF NOT EXISTS newsletter_subscribers (
         id TEXT PRIMARY KEY,
@@ -770,17 +788,56 @@ async function getAdminAuthStateD1(
   };
 }
 
+function mapAdminUserRowD1(row: Record<string, unknown>): AdminUserAccount {
+  const rawRole = String(row.role || 'admin');
+  const role: AdminAccountRole =
+    rawRole === 'owner' ? 'owner' : rawRole === 'sender' ? 'sender' : 'admin';
+  const lastLogin = String(row.last_login_at || '').trim();
+  return {
+    id: String(row.id),
+    email: String(row.email),
+    fullName: String(row.full_name || ''),
+    role,
+    createdAt: String(row.created_at),
+    lastLoginAt: lastLogin || undefined,
+  };
+}
+
+async function countAdminUsersD1(db: D1Database): Promise<number> {
+  const row = await db.prepare('SELECT COUNT(*) as c FROM admin_users').first<{ c?: number }>();
+  return Number(row?.c || 0);
+}
+
+async function listAdminUsersD1(db: D1Database): Promise<AdminUserAccount[]> {
+  const res = await db
+    .prepare(
+      'SELECT id, email, full_name, role, created_at, last_login_at FROM admin_users ORDER BY created_at ASC'
+    )
+    .all<Record<string, unknown>>();
+  return res.results.map(mapAdminUserRowD1);
+}
+
+async function verifyAdminRequestD1(
+  request: Request,
+  db: D1Database,
+  env: PagesEnv
+): Promise<{ authorized: boolean; user?: AdminTokenUserClaim }> {
+  const state = await getAdminAuthStateD1(db, env);
+  const userCount = await countAdminUsersD1(db);
+  if (state.source === 'unset' && userCount === 0) return { authorized: false };
+  const token = extractBearerToken(request.headers.get('Authorization'));
+  if (!token) return { authorized: false };
+  const verified = await verifyAdminSessionToken(token, state.signingSecret, state.tokenVersion);
+  return { authorized: verified.valid, user: verified.user };
+}
+
 async function isRequestAdminAuthorizedD1(
   request: Request,
   db: D1Database,
   env: PagesEnv
 ): Promise<boolean> {
-  const state = await getAdminAuthStateD1(db, env);
-  if (state.source === 'unset') return false;
-  const token = extractBearerToken(request.headers.get('Authorization'));
-  if (!token) return false;
-  const verified = await verifyAdminSessionToken(token, state.signingSecret, state.tokenVersion);
-  return verified.valid;
+  const result = await verifyAdminRequestD1(request, db, env);
+  return result.authorized;
 }
 
 export async function onRequest(context: PagesEventContext): Promise<Response> {
@@ -817,24 +874,114 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
   const db = env.DB;
   await ensureSchema(db, env);
 
-  // Admin Secret-Code Auth endpoints
+  // Admin Email+Password & Secret-Code Auth endpoints
   if (method === 'GET' && subPath === 'admin/auth/status') {
     const state = await getAdminAuthStateD1(db, env);
-    const authenticated = await isRequestAdminAuthorizedD1(request, db, env);
+    const userCount = await countAdminUsersD1(db);
+    const hasUserAccounts = userCount > 0;
+    const authCheck = await verifyAdminRequestD1(request, db, env);
     return jsonResponse({
-      configured: state.source !== 'unset',
+      configured: state.source !== 'unset' || hasUserAccounts,
       source: state.source,
-      authenticated,
+      authenticated: authCheck.authorized,
+      currentUser: authCheck.authorized ? authCheck.user ?? null : null,
+      hasUserAccounts,
+      userCount,
       minCodeLength: MIN_ADMIN_CODE_LENGTH,
+      minPasswordLength: MIN_ADMIN_PASSWORD_LENGTH,
     });
   }
 
   if (method === 'POST' && subPath === 'admin/auth/setup') {
     const state = await getAdminAuthStateD1(db, env);
+    const body = await readJsonBody(request);
+    const rawEmail = String(body.email ?? '').trim();
+    const rawPassword = String(body.password ?? '');
+    const rawFullName = String(body.fullName ?? '').trim();
+    const rawAccessCode = String(body.accessCode ?? '').trim();
+
+    if (rawEmail || rawPassword) {
+      const existingCount = await countAdminUsersD1(db);
+      if (existingCount > 0) {
+        return jsonResponse(
+          { error: 'An owner account is already configured. Sign in with your email and password.' },
+          409
+        );
+      }
+      if (state.source !== 'unset') {
+        const authCheck = await verifyAdminRequestD1(request, db, env);
+        let verified = authCheck.authorized;
+        if (!verified && rawAccessCode) {
+          verified =
+            state.source === 'env'
+              ? await verifyEnvAdminAccessCode(rawAccessCode, state.envCode)
+              : await verifyAdminAccessCodeHash(rawAccessCode, state.codeHash);
+        }
+        if (!verified) {
+          return jsonResponse(
+            { error: 'Enter your existing workspace access code to create the first Owner account.' },
+            401
+          );
+        }
+      }
+      const emailCheck = validateAdminEmailFormat(rawEmail);
+      if (!emailCheck.ok) {
+        return jsonResponse({ error: emailCheck.error }, 400);
+      }
+      const passCheck = validateAdminPasswordFormat(rawPassword);
+      if (!passCheck.ok) {
+        return jsonResponse({ error: passCheck.error }, 400);
+      }
+      const passwordHash = await hashAdminAccessCode(rawPassword);
+      const id = generateIdD1('ADM');
+      const now = new Date().toISOString();
+      const fullName = (rawFullName || 'Workspace Owner').slice(0, 80);
+      try {
+        const insertRes = await db
+          .prepare(
+            `INSERT INTO admin_users (id, email, full_name, password_hash, role, created_at, last_login_at)
+             SELECT ?, ?, ?, ?, 'owner', ?, ?
+             WHERE NOT EXISTS (SELECT 1 FROM admin_users)`
+          )
+          .bind(id, emailCheck.email, fullName, passwordHash, now, now)
+          .run();
+        if (!insertRes.meta.changes) {
+          return jsonResponse(
+            { error: 'An owner account is already configured. Sign in with your email and password.' },
+            409
+          );
+        }
+      } catch {
+        return jsonResponse({ error: 'Account with this email already exists.' }, 409);
+      }
+
+      const userClaim: AdminTokenUserClaim = {
+        id,
+        email: emailCheck.email,
+        fullName,
+        role: 'owner',
+      };
+      const { token, expiresAt } = await signAdminSessionToken(
+        state.signingSecret,
+        state.tokenVersion,
+        undefined,
+        userClaim
+      );
+      return jsonResponse(
+        {
+          token,
+          expiresAt,
+          source: state.source === 'env' ? 'env' : 'claimed',
+          user: userClaim,
+          message: 'Owner account created. You can now sign in with email and password.',
+        },
+        201
+      );
+    }
+
     if (state.source !== 'unset') {
       return jsonResponse({ error: 'An admin secret code is already configured. Enter it to sign in.' }, 409);
     }
-    const body = await readJsonBody(request);
     const rawCode = String(body.code ?? '');
     const format = validateAdminCodeFormat(rawCode);
     if (!format.ok) {
@@ -862,26 +1009,75 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
 
   if (method === 'POST' && subPath === 'admin/auth/login') {
     const state = await getAdminAuthStateD1(db, env);
-    if (state.source === 'unset') {
-      return jsonResponse({ error: 'No admin secret code has been set yet. Create one first.' }, 400);
-    }
     const body = await readJsonBody(request);
+    const rawEmail = String(body.email ?? '').trim();
+    const rawPassword = String(body.password ?? '');
+
+    if (rawEmail || rawPassword) {
+      const emailCheck = validateAdminEmailFormat(rawEmail);
+      if (!emailCheck.ok || !rawPassword.trim()) {
+        return jsonResponse({ error: 'Enter both your email address and password.' }, 400);
+      }
+      const row = await db
+        .prepare(
+          'SELECT id, email, full_name, password_hash, role, created_at, last_login_at FROM admin_users WHERE email = ?'
+        )
+        .bind(emailCheck.email)
+        .first<Record<string, unknown>>();
+      const matches = row
+        ? await verifyAdminAccessCodeHash(rawPassword, String(row.password_hash || ''))
+        : false;
+      if (!row || !matches) {
+        return jsonResponse({ error: 'Invalid email or password.' }, 401);
+      }
+      const account = mapAdminUserRowD1(row);
+      await db
+        .prepare('UPDATE admin_users SET last_login_at = ? WHERE id = ?')
+        .bind(new Date().toISOString(), account.id)
+        .run();
+      const userClaim: AdminTokenUserClaim = {
+        id: account.id,
+        email: account.email,
+        fullName: account.fullName,
+        role: account.role,
+      };
+      const { token, expiresAt } = await signAdminSessionToken(
+        state.signingSecret,
+        state.tokenVersion,
+        undefined,
+        userClaim
+      );
+      return jsonResponse({
+        token,
+        expiresAt,
+        source: state.source === 'unset' ? 'claimed' : state.source,
+        user: userClaim,
+      });
+    }
+
+    if (state.source === 'unset') {
+      return jsonResponse(
+        { error: 'No workspace access code is configured. Sign in with email and password or create your owner account.' },
+        400
+      );
+    }
     const rawCode = String(body.code ?? '');
     if (!rawCode.trim()) {
-      return jsonResponse({ error: 'Enter your admin secret code.' }, 400);
+      return jsonResponse({ error: 'Enter your workspace access code.' }, 400);
     }
     const matches =
       state.source === 'env'
         ? await verifyEnvAdminAccessCode(rawCode, state.envCode)
         : await verifyAdminAccessCodeHash(rawCode, state.codeHash);
     if (!matches) {
-      return jsonResponse({ error: 'Incorrect admin secret code.' }, 401);
+      return jsonResponse({ error: 'Incorrect workspace access code.' }, 401);
     }
     const { token, expiresAt } = await signAdminSessionToken(state.signingSecret, state.tokenVersion);
     return jsonResponse({
       token,
       expiresAt,
       source: state.source,
+      user: null,
     });
   }
 
@@ -889,8 +1085,143 @@ export async function onRequest(context: PagesEventContext): Promise<Response> {
   if (subPath === 'admin' || subPath.startsWith('admin/')) {
     const authorized = await isRequestAdminAuthorizedD1(request, db, env);
     if (!authorized) {
-      return jsonResponse({ error: 'Admin secret code required. Unlock /admin to continue.' }, 401);
+      return jsonResponse({ error: 'Authentication required. Sign in to continue.' }, 401);
     }
+  }
+
+  if (method === 'GET' && subPath === 'admin/users') {
+    const users = await listAdminUsersD1(db);
+    return jsonResponse({ users });
+  }
+
+  if (method === 'POST' && subPath === 'admin/users') {
+    const body = await readJsonBody(request);
+    const emailCheck = validateAdminEmailFormat(String(body.email ?? ''));
+    if (!emailCheck.ok) {
+      return jsonResponse({ error: emailCheck.error }, 400);
+    }
+    const passCheck = validateAdminPasswordFormat(String(body.password ?? ''));
+    if (!passCheck.ok) {
+      return jsonResponse({ error: passCheck.error }, 400);
+    }
+    const existing = await db
+      .prepare('SELECT id FROM admin_users WHERE email = ?')
+      .bind(emailCheck.email)
+      .first<{ id: string }>();
+    if (existing) {
+      return jsonResponse({ error: 'An account with this email already exists.' }, 409);
+    }
+    const total = await countAdminUsersD1(db);
+    const rawRole = String(body.role ?? 'admin').trim().toLowerCase();
+    const role: AdminAccountRole =
+      total === 0
+        ? 'owner'
+        : rawRole === 'owner'
+        ? 'owner'
+        : rawRole === 'sender'
+        ? 'sender'
+        : 'admin';
+    const id = generateIdD1('ADM');
+    const now = new Date().toISOString();
+    const fullName = (String(body.fullName ?? '').trim() || emailCheck.email.split('@')[0]).slice(0, 80);
+    const passwordHash = await hashAdminAccessCode(String(body.password ?? ''));
+    await db
+      .prepare(
+        `INSERT INTO admin_users (id, email, full_name, password_hash, role, created_at, last_login_at)
+         VALUES (?, ?, ?, ?, ?, ?, '')`
+      )
+      .bind(id, emailCheck.email, fullName, passwordHash, role, now)
+      .run();
+    const users = await listAdminUsersD1(db);
+    const created: AdminUserAccount = { id, email: emailCheck.email, fullName, role, createdAt: now };
+    return jsonResponse(
+      {
+        user: created,
+        users,
+        message: `Account created for ${created.email} (${created.role}).`,
+      },
+      201
+    );
+  }
+
+  if (method === 'DELETE' && subPath.startsWith('admin/users/')) {
+    const id = decodeURIComponent(subPath.slice('admin/users/'.length)).trim();
+    const target = await db
+      .prepare('SELECT id, role FROM admin_users WHERE id = ?')
+      .bind(id)
+      .first<{ id: string; role: string }>();
+    if (!target) {
+      return jsonResponse({ error: 'Account not found.' }, 404);
+    }
+    if (target.role === 'owner') {
+      const owners = await db
+        .prepare("SELECT COUNT(*) as c FROM admin_users WHERE role = 'owner'")
+        .first<{ c?: number }>();
+      if (Number(owners?.c || 0) <= 1) {
+        return jsonResponse({ error: 'Cannot delete the last owner account.' }, 400);
+      }
+    }
+    await db.prepare('DELETE FROM admin_users WHERE id = ?').bind(id).run();
+    const users = await listAdminUsersD1(db);
+    return jsonResponse({ ok: true, users });
+  }
+
+  if (method === 'POST' && subPath === 'admin/auth/change-password') {
+    const authCheck = await verifyAdminRequestD1(request, db, env);
+    if (!authCheck.authorized || !authCheck.user) {
+      return jsonResponse(
+        { error: 'Sign in with your email and password account to change your password.' },
+        400
+      );
+    }
+    const row = await db
+      .prepare('SELECT id, email, full_name, password_hash, role, created_at, last_login_at FROM admin_users WHERE id = ?')
+      .bind(authCheck.user.id)
+      .first<Record<string, unknown>>();
+    if (!row) {
+      return jsonResponse({ error: 'Account not found.' }, 404);
+    }
+    const body = await readJsonBody(request);
+    const currentPassword = String(body.currentPassword ?? '');
+    const newPassword = String(body.newPassword ?? '');
+    const passCheck = validateAdminPasswordFormat(newPassword);
+    if (!passCheck.ok) {
+      return jsonResponse({ error: passCheck.error }, 400);
+    }
+    const validCurrent = await verifyAdminAccessCodeHash(currentPassword, String(row.password_hash || ''));
+    if (!validCurrent) {
+      return jsonResponse({ error: 'Current password does not match.' }, 401);
+    }
+    const state = await getAdminAuthStateD1(db, env);
+    const newHash = await hashAdminAccessCode(newPassword);
+    const nextVersion = state.tokenVersion + 1;
+    await db.batch([
+      db.prepare('UPDATE admin_users SET password_hash = ? WHERE id = ?').bind(newHash, authCheck.user.id),
+      db
+        .prepare(
+          "INSERT INTO admin_settings (key, value) VALUES ('adminTokenVersion', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+        )
+        .bind(String(nextVersion)),
+    ]);
+    const account = mapAdminUserRowD1(row);
+    const userClaim: AdminTokenUserClaim = {
+      id: account.id,
+      email: account.email,
+      fullName: account.fullName,
+      role: account.role,
+    };
+    const { token, expiresAt } = await signAdminSessionToken(
+      state.signingSecret,
+      nextVersion,
+      undefined,
+      userClaim
+    );
+    return jsonResponse({
+      token,
+      expiresAt,
+      user: userClaim,
+      message: 'Password updated. Active sessions have been refreshed.',
+    });
   }
 
   if (method === 'POST' && subPath === 'admin/auth/change-code') {

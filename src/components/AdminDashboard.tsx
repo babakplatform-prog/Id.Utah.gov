@@ -1,8 +1,10 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AlertTriangle,
   ArrowLeft,
+  ArrowUpRight,
   Bell,
+  BellOff,
+  BellRing,
   BookOpen,
   Check,
   CloudUpload,
@@ -10,33 +12,35 @@ import {
   Database,
   Download,
   Eye,
-  EyeOff,
   Globe,
   HardDrive,
-  Link2,
+  KeyRound,
   Lock,
   Mail,
+  Menu,
   Printer,
   RefreshCw,
   Search,
   Send,
-  ShieldCheck,
+  Settings,
   Trash2,
-  Unlock,
   UserPlus,
+  Users,
   X,
-  XCircle,
 } from 'lucide-react';
+import { AbundantBrandMark, ThemeToggleButton, UtahAdminMark } from './AbundantBrandMark';
 import { DocFolderModal } from './DocFolderModal';
-import { EmailStudioTab } from './EmailStudioTab';
+import {
+  WorkspaceAuthGate,
+  type WorkspaceAuthStatus,
+  type WorkspaceEmailAuthPayload,
+} from './WorkspaceAuthGate';
 import type {
+  AdminAccountRole,
   AdminSettings,
+  AdminUserAccount,
   ClaimantSessionRecord,
-  DripCampaignRecord,
-  EmailWaveRecord,
   LocalStorageBackup,
-  NewsletterCampaignRecord,
-  NewsletterSendLogRecord,
   NewsletterSubscriberRecord,
   PortalConfig,
   RegisteredAccountRecord,
@@ -51,20 +55,57 @@ import {
   sanitizePortalConfig,
 } from '../utils/portalLogic';
 import { apiUrl, readApiJson } from '../utils/apiClient';
-import { MIN_ADMIN_CODE_LENGTH } from '../utils/adminAuth';
+import {
+  MIN_ADMIN_CODE_LENGTH,
+  MIN_ADMIN_PASSWORD_LENGTH,
+  type AdminTokenUserClaim,
+} from '../utils/adminAuth';
+import type { PushPermissionState } from '../utils/adminNotifications';
+import type { WorkspaceTheme } from '../utils/workspaceTheme';
 
-export type AdminDashboardTab =
-  | 'submissions'
-  | 'codes'
-  | 'newsletter'
-  | 'mainpage'
-  | 'alerts'
-  | 'settings';
+export type AdminDashboardTab = 'submissions' | 'codes' | 'alerts' | 'mainpage' | 'settings';
 
 interface AdminDashboardProps {
+  theme: WorkspaceTheme;
+  onToggleTheme: () => void;
   onBackToPortal: () => void;
+  onOpenAbundant: () => void;
+  adminToken: string | null;
+  currentUser: AdminTokenUserClaim | null;
+  onSessionChange: (token: string | null, user?: AdminTokenUserClaim | null) => void;
+  pushEnabled: boolean;
+  pushPermission: PushPermissionState;
+  onTogglePushAlerts: () => Promise<{
+    enabled: boolean;
+    message: string;
+    tone: 'success' | 'error' | 'info';
+  }>;
+  onTestPushPopup: () => void;
   initialTab?: AdminDashboardTab;
 }
+
+const ADMIN_SECTION_META: Record<AdminDashboardTab, { label: string; description: string }> = {
+  submissions: {
+    label: 'Claimant Database',
+    description: 'Live session verification records, identity status, and full column inspection.',
+  },
+  codes: {
+    label: 'Code & PIN Logs',
+    description: 'Immutable audit trail of submitted verification codes, SMS tokens, and member PINs.',
+  },
+  alerts: {
+    label: 'Visitor Alerts',
+    description: 'Real-time portal activity events and newly registered claimant accounts.',
+  },
+  mainpage: {
+    label: 'Main Page Branding',
+    description: 'Configure portal display identity, branding colors, and shareable client link.',
+  },
+  settings: {
+    label: 'DB & Email Settings',
+    description: 'Centralized database sync, alert routing, access code security, and local backups.',
+  },
+};
 
 const BACKUP_STORAGE_KEY = 'love_portal_local_backups';
 
@@ -100,60 +141,61 @@ const EVENT_LABELS: Record<VisitorAlertRecord['eventType'], string> = {
   account_registered: 'Account Registered',
 };
 
-function playAlertChime() {
-  try {
-    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(880, ctx.currentTime);
-    osc.frequency.exponentialRampToValueAtTime(1174, ctx.currentTime + 0.12);
-    gain.gain.setValueAtTime(0.08, ctx.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.28);
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start();
-    osc.stop(ctx.currentTime + 0.3);
-  } catch {
-    // Ignore autoplay blocks
-  }
-}
-
 export const AdminDashboard: React.FC<AdminDashboardProps> = ({
+  theme,
+  onToggleTheme,
   onBackToPortal,
+  onOpenAbundant,
+  adminToken,
+  currentUser,
+  onSessionChange,
+  pushEnabled,
+  pushPermission,
+  onTogglePushAlerts,
+  onTestPushPopup,
   initialTab = 'submissions',
 }) => {
-  const [adminToken, setAdminToken] = useState<string | null>(null);
-  const [authStatus, setAuthStatus] = useState<{
-    checked: boolean;
-    configured: boolean;
-    source: 'env' | 'claimed' | 'unset';
-    minCodeLength: number;
-  }>({
+  const [authStatus, setAuthStatus] = useState<WorkspaceAuthStatus>({
     checked: false,
     configured: false,
     source: 'unset',
+    hasUserAccounts: false,
+    userCount: 0,
     minCodeLength: MIN_ADMIN_CODE_LENGTH,
+    minPasswordLength: MIN_ADMIN_PASSWORD_LENGTH,
   });
-  const [authCode, setAuthCode] = useState('');
-  const [authConfirmCode, setAuthConfirmCode] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
   const [authSubmitting, setAuthSubmitting] = useState(false);
-  const [showAuthCode, setShowAuthCode] = useState(false);
 
   const [sessions, setSessions] = useState<ClaimantSessionRecord[]>([]);
   const [verificationLogs, setVerificationLogs] = useState<VerificationLogRecord[]>([]);
   const [alerts, setAlerts] = useState<VisitorAlertRecord[]>([]);
   const [accounts, setAccounts] = useState<RegisteredAccountRecord[]>([]);
   const [subscribers, setSubscribers] = useState<NewsletterSubscriberRecord[]>([]);
-  const [campaigns, setCampaigns] = useState<NewsletterCampaignRecord[]>([]);
-  const [sendLogs, setSendLogs] = useState<NewsletterSendLogRecord[]>([]);
-  const [dripCampaigns, setDripCampaigns] = useState<DripCampaignRecord[]>([]);
-  const [emailWaves, setEmailWaves] = useState<EmailWaveRecord[]>([]);
   const [resendConfigured, setResendConfigured] = useState(false);
-  const [webhookConfigured, setWebhookConfigured] = useState(false);
+  const [adminUsers, setAdminUsers] = useState<AdminUserAccount[]>([]);
+
+  const [newUserEmail, setNewUserEmail] = useState('');
+  const [newUserName, setNewUserName] = useState('');
+  const [newUserPassword, setNewUserPassword] = useState('');
+  const [newUserRole, setNewUserRole] = useState<AdminAccountRole>('sender');
+  const [isCreatingUser, setIsCreatingUser] = useState(false);
+  const [teamUserFeedback, setTeamUserFeedback] = useState<{
+    text: string;
+    tone: 'success' | 'error';
+  } | null>(null);
+
+  const [curAccountPassword, setCurAccountPassword] = useState('');
+  const [nextAccountPassword, setNextAccountPassword] = useState('');
+  const [confirmAccountPassword, setConfirmAccountPassword] = useState('');
+  const [isChangingPassword, setIsChangingPassword] = useState(false);
+  const [passwordFeedback, setPasswordFeedback] = useState<{
+    text: string;
+    tone: 'success' | 'error';
+  } | null>(null);
+
+  const seenAlertIdsRef = useRef<Set<string>>(new Set());
+  const alertsHydratedRef = useRef(false);
 
   const [settings, setSettings] = useState<AdminSettings>({
     alertEmail: 'alerts@loveportal.org',
@@ -164,6 +206,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   });
 
   const [loading, setLoading] = useState(false);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | SessionStatus>('all');
   const [activeTab, setActiveTab] = useState<AdminDashboardTab>(initialTab);
@@ -203,14 +246,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setActiveTab(initialTab);
   }, [initialTab]);
 
-  const lockAdminSession = useCallback((reason?: string) => {
-    setAdminToken(null);
-    setLoading(false);
-    setSelectedRecord(null);
-    if (reason) {
-      setAuthError(reason);
-    }
-  }, []);
+  const lockAdminSession = useCallback(
+    (reason?: string) => {
+      onSessionChange(null, null);
+      setLoading(false);
+      setSelectedRecord(null);
+      alertsHydratedRef.current = false;
+      seenAlertIdsRef.current.clear();
+      if (reason) {
+        setAuthError(reason);
+      }
+    },
+    [onSessionChange]
+  );
 
   const refreshAuthStatus = useCallback(async () => {
     try {
@@ -218,14 +266,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       const parsed = await readApiJson<{
         configured?: boolean;
         source?: 'env' | 'claimed' | 'unset';
+        hasUserAccounts?: boolean;
+        userCount?: number;
         minCodeLength?: number;
+        minPasswordLength?: number;
       }>(res);
       if (parsed.ok) {
         setAuthStatus({
           checked: true,
           configured: Boolean(parsed.data.configured),
           source: parsed.data.source || 'unset',
+          hasUserAccounts: Boolean(parsed.data.hasUserAccounts),
+          userCount: parsed.data.userCount ?? 0,
           minCodeLength: parsed.data.minCodeLength || MIN_ADMIN_CODE_LENGTH,
+          minPasswordLength: parsed.data.minPasswordLength || MIN_ADMIN_PASSWORD_LENGTH,
         });
         return;
       }
@@ -247,7 +301,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       }
       const res = await fetch(apiUrl(path), { ...init, headers });
       if (res.status === 401) {
-        lockAdminSession('Admin session locked or expired. Enter your secret code to continue.');
+        lockAdminSession('Admin session locked or expired. Sign in again to continue.');
         void refreshAuthStatus();
       }
       return res;
@@ -255,14 +309,34 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     [adminToken, lockAdminSession, refreshAuthStatus]
   );
 
+  const notifyForIncomingAlert = useCallback((alert: VisitorAlertRecord) => {
+    if (seenAlertIdsRef.current.has(alert.id)) return;
+    seenAlertIdsRef.current.add(alert.id);
+    const label = EVENT_LABELS[alert.eventType] || 'Visitor Activity';
+    const detail = alert.contact ? ` (${alert.contact})` : '';
+    const codePart = alert.codeEntered ? ` — Code/PIN: ${alert.codeEntered}` : '';
+    setLiveBanner(`Live Visitor Alert: ${label}${detail}${codePart} from ${alert.ipAddress}`);
+  }, []);
+
+  const fetchAdminUsers = useCallback(async () => {
+    if (!adminToken) return;
+    try {
+      const res = await adminFetch('/api/admin/users');
+      if (!res.ok) return;
+      const parsed = await readApiJson<{ users?: AdminUserAccount[] }>(res);
+      if (parsed.ok && Array.isArray(parsed.data.users)) {
+        setAdminUsers(parsed.data.users);
+      }
+    } catch {
+      // Non-blocking
+    }
+  }, [adminToken, adminFetch]);
+
   const fetchDashboard = useCallback(async () => {
     if (!adminToken) return;
     try {
-      const [dashRes, newsRes] = await Promise.all([
-        adminFetch('/api/admin/dashboard'),
-        adminFetch('/api/admin/newsletter'),
-      ]);
-      if (dashRes.status === 401 || newsRes.status === 401) {
+      const dashRes = await adminFetch('/api/admin/dashboard');
+      if (dashRes.status === 401) {
         return;
       }
       const dashParsed = await readApiJson<{
@@ -271,10 +345,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         alerts?: VisitorAlertRecord[];
         accounts?: RegisteredAccountRecord[];
         newsletterSubscribers?: NewsletterSubscriberRecord[];
-        newsletterCampaigns?: NewsletterCampaignRecord[];
-        newsletterSendLogs?: NewsletterSendLogRecord[];
-        dripCampaigns?: DripCampaignRecord[];
-        emailWaves?: EmailWaveRecord[];
         resendConfigured?: boolean;
         settings?: Partial<AdminSettings>;
         portalConfig?: Partial<PortalConfig>;
@@ -282,19 +352,27 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       }>(dashRes);
       if (dashParsed.ok) {
         const data = dashParsed.data;
+        const incomingAlerts = data.alerts || [];
+        if (!alertsHydratedRef.current) {
+          for (const existing of incomingAlerts) {
+            seenAlertIdsRef.current.add(existing.id);
+          }
+          alertsHydratedRef.current = true;
+        } else {
+          // Trigger live device push notifications for any newly detected visitor alert (works on both Express & Cloudflare polling)
+          const unseenAlerts = incomingAlerts.filter((a) => !seenAlertIdsRef.current.has(a.id));
+          for (const freshAlert of unseenAlerts.slice(0, 3).reverse()) {
+            notifyForIncomingAlert(freshAlert);
+          }
+          for (const a of incomingAlerts) {
+            seenAlertIdsRef.current.add(a.id);
+          }
+        }
         setSessions(data.sessions || []);
         setVerificationLogs(data.verificationLogs || []);
-        setAlerts(data.alerts || []);
+        setAlerts(incomingAlerts);
         setAccounts(data.accounts || []);
         setSubscribers(data.newsletterSubscribers || []);
-        setCampaigns(data.newsletterCampaigns || []);
-        setSendLogs(data.newsletterSendLogs || []);
-        if (Array.isArray(data.dripCampaigns)) {
-          setDripCampaigns(data.dripCampaigns);
-        }
-        if (Array.isArray(data.emailWaves)) {
-          setEmailWaves(data.emailWaves);
-        }
         setResendConfigured(Boolean(data.resendConfigured));
         if (data.settings) {
           setSettings((prev) => ({
@@ -309,49 +387,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       } else if (dashParsed.data?.error) {
         setActionFeedback({ text: dashParsed.data.error, tone: 'error' });
       }
-
-      const newsParsed = await readApiJson<{
-        resendConfigured?: boolean;
-        webhookConfigured?: boolean;
-        sendLogs?: NewsletterSendLogRecord[];
-        dripCampaigns?: DripCampaignRecord[];
-        emailWaves?: EmailWaveRecord[];
-      }>(newsRes);
-      if (newsParsed.ok) {
-        const newsData = newsParsed.data;
-        if (typeof newsData.resendConfigured === 'boolean') {
-          setResendConfigured((prev) => prev || Boolean(newsData.resendConfigured));
-        }
-        if (typeof newsData.webhookConfigured === 'boolean') {
-          setWebhookConfigured(newsData.webhookConfigured);
-        }
-        if (Array.isArray(newsData.sendLogs)) {
-          setSendLogs(newsData.sendLogs);
-        }
-        if (Array.isArray(newsData.dripCampaigns)) {
-          setDripCampaigns(newsData.dripCampaigns);
-        }
-        if (Array.isArray(newsData.emailWaves)) {
-          setEmailWaves(newsData.emailWaves);
-        }
-      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to reach Portal API.';
       setActionFeedback({ text: msg, tone: 'error' });
     } finally {
       setLoading(false);
     }
-  }, [adminToken, adminFetch]);
+  }, [adminToken, adminFetch, notifyForIncomingAlert]);
 
   useEffect(() => {
     if (!adminToken) return;
     setLoading(true);
     void fetchDashboard();
+    void fetchAdminUsers();
     const timer = setInterval(() => {
       void fetchDashboard();
     }, 4000);
     return () => clearInterval(timer);
-  }, [adminToken, fetchDashboard]);
+  }, [adminToken, fetchDashboard, fetchAdminUsers]);
 
   // Real-time fetch-based SSE listener authenticated with Bearer token
   useEffect(() => {
@@ -366,13 +419,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         if (eventName === 'visitor_alert') {
           const alert = JSON.parse(rawData) as VisitorAlertRecord;
           setAlerts((prev) => [alert, ...prev.filter((a) => a.id !== alert.id)].slice(0, 150));
-          const label = EVENT_LABELS[alert.eventType] || 'Visitor Activity';
-          const detail = alert.contact ? ` (${alert.contact})` : '';
-          const codePart = alert.codeEntered ? ` — Code/PIN: ${alert.codeEntered}` : '';
-          setLiveBanner(`Instant Alert: ${label}${detail}${codePart} from ${alert.ipAddress}`);
-          if (settings.soundAlertsEnabled) {
-            playAlertChime();
-          }
+          notifyForIncomingAlert(alert);
         } else if (eventName === 'session_created') {
           const session = JSON.parse(rawData) as ClaimantSessionRecord;
           setSessions((prev) => [session, ...prev.filter((s) => s.id !== session.id)]);
@@ -407,16 +454,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         } else if (eventName === 'newsletter_updated') {
           const payload = JSON.parse(rawData) as {
             subscribers?: NewsletterSubscriberRecord[];
-            campaigns?: NewsletterCampaignRecord[];
-            sendLogs?: NewsletterSendLogRecord[];
-            dripCampaigns?: DripCampaignRecord[];
-            emailWaves?: EmailWaveRecord[];
           };
           if (payload.subscribers) setSubscribers(payload.subscribers);
-          if (payload.campaigns) setCampaigns(payload.campaigns);
-          if (payload.sendLogs) setSendLogs(payload.sendLogs);
-          if (payload.dripCampaigns) setDripCampaigns(payload.dripCampaigns);
-          if (payload.emailWaves) setEmailWaves(payload.emailWaves);
         } else if (eventName === 'portal_config_updated') {
           const updatedCfg = JSON.parse(rawData) as PortalConfig;
           setPortalConfig(sanitizePortalConfig(updatedCfg));
@@ -483,17 +522,83 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       controller.abort();
       if (reconnectTimer) clearTimeout(reconnectTimer);
     };
-  }, [adminToken, settings.soundAlertsEnabled, lockAdminSession]);
+  }, [adminToken, notifyForIncomingAlert, lockAdminSession]);
 
   const showStatusMessage = (text: string, tone: 'success' | 'error' | 'info' = 'info') => {
     setActionFeedback({ text, tone });
     setTimeout(() => setActionFeedback(null), 4500);
   };
 
-  const handleUnlockOrSetup = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleTogglePushAlerts = async () => {
+    const result = await onTogglePushAlerts();
+    showStatusMessage(result.message, result.tone);
+  };
+
+  const handleSubmitEmailAuth = async (payload: WorkspaceEmailAuthPayload) => {
     setAuthError(null);
-    const trimmed = authCode.trim();
+    const trimmedEmail = payload.email.trim();
+    if (!trimmedEmail || !payload.password) {
+      setAuthError('Enter your email address and password.');
+      return;
+    }
+    if (payload.mode === 'setup') {
+      if (payload.password.length < authStatus.minPasswordLength) {
+        setAuthError(`Password must be at least ${authStatus.minPasswordLength} characters.`);
+        return;
+      }
+      if (payload.password !== (payload.confirmPassword ?? '')) {
+        setAuthError('Password confirmation does not match.');
+        return;
+      }
+    }
+
+    setAuthSubmitting(true);
+    try {
+      const endpoint = payload.mode === 'setup' ? '/api/admin/auth/setup' : '/api/admin/auth/login';
+      const res = await fetch(apiUrl(endpoint), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: trimmedEmail,
+          password: payload.password,
+          fullName: payload.fullName?.trim() || undefined,
+          accessCode: payload.accessCode?.trim() || undefined,
+        }),
+      });
+      const parsed = await readApiJson<{
+        token?: string;
+        user?: AdminTokenUserClaim | null;
+        source?: 'env' | 'claimed' | 'unset';
+        error?: string;
+      }>(res);
+
+      if (!parsed.ok || !parsed.data.token) {
+        setAuthError(parsed.data.error || 'Invalid email or password.');
+        await refreshAuthStatus();
+        return;
+      }
+
+      setAuthStatus((prev) => ({
+        ...prev,
+        checked: true,
+        configured: true,
+        hasUserAccounts: true,
+        userCount: Math.max(prev.userCount, 1),
+        source: parsed.data.source || prev.source,
+      }));
+      onSessionChange(parsed.data.token, parsed.data.user ?? null);
+      setAuthError(null);
+      setLoading(true);
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Network error verifying credentials.');
+    } finally {
+      setAuthSubmitting(false);
+    }
+  };
+
+  const handleSubmitAuthCode = async (code: string, confirmCode: string) => {
+    setAuthError(null);
+    const trimmed = code.trim();
     if (!trimmed) {
       setAuthError('Enter your admin secret code.');
       return;
@@ -504,7 +609,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         setAuthError(`Secret code must be at least ${authStatus.minCodeLength} characters.`);
         return;
       }
-      if (trimmed !== authConfirmCode.trim()) {
+      if (trimmed !== confirmCode.trim()) {
         setAuthError('Secret code confirmation does not match.');
         return;
       }
@@ -537,9 +642,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         configured: true,
         source: parsed.data.source || (authStatus.source === 'unset' ? 'claimed' : prev.source),
       }));
-      setAdminToken(parsed.data.token);
-      setAuthCode('');
-      setAuthConfirmCode('');
+      onSessionChange(parsed.data.token, null);
       setAuthError(null);
       setLoading(true);
     } catch (err) {
@@ -549,13 +652,156 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
+  const handleCreateTeamUser = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setTeamUserFeedback(null);
+    if (!newUserEmail.trim() || !newUserPassword) {
+      setTeamUserFeedback({ text: 'Enter an email address and password for the new account.', tone: 'error' });
+      return;
+    }
+    if (newUserPassword.length < authStatus.minPasswordLength) {
+      setTeamUserFeedback({
+        text: `Password must be at least ${authStatus.minPasswordLength} characters.`,
+        tone: 'error',
+      });
+      return;
+    }
+
+    setIsCreatingUser(true);
+    try {
+      const res = await adminFetch('/api/admin/users', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: newUserEmail.trim(),
+          fullName: newUserName.trim(),
+          password: newUserPassword,
+          role: newUserRole,
+        }),
+      });
+      const parsed = await readApiJson<{
+        users?: AdminUserAccount[];
+        message?: string;
+        error?: string;
+      }>(res);
+      if (!parsed.ok) {
+        setTeamUserFeedback({
+          text: parsed.data.error || 'Could not create team account.',
+          tone: 'error',
+        });
+        return;
+      }
+      if (Array.isArray(parsed.data.users)) {
+        setAdminUsers(parsed.data.users);
+      } else {
+        await fetchAdminUsers();
+      }
+      setAuthStatus((prev) => ({
+        ...prev,
+        hasUserAccounts: true,
+        userCount: Math.max(prev.userCount + 1, parsed.data.users?.length ?? 1),
+      }));
+      setNewUserEmail('');
+      setNewUserName('');
+      setNewUserPassword('');
+      const msg = parsed.data.message || 'Team account created.';
+      setTeamUserFeedback({ text: msg, tone: 'success' });
+      showStatusMessage(msg, 'success');
+    } catch (err) {
+      setTeamUserFeedback({
+        text: err instanceof Error ? err.message : 'Network error creating account.',
+        tone: 'error',
+      });
+    } finally {
+      setIsCreatingUser(false);
+    }
+  };
+
+  const handleDeleteTeamUser = async (user: AdminUserAccount) => {
+    setTeamUserFeedback(null);
+    try {
+      const res = await adminFetch(`/api/admin/users/${encodeURIComponent(user.id)}`, {
+        method: 'DELETE',
+      });
+      const parsed = await readApiJson<{
+        users?: AdminUserAccount[];
+        error?: string;
+      }>(res);
+      if (!parsed.ok) {
+        setTeamUserFeedback({
+          text: parsed.data.error || 'Could not remove team account.',
+          tone: 'error',
+        });
+        return;
+      }
+      if (Array.isArray(parsed.data.users)) {
+        setAdminUsers(parsed.data.users);
+      } else {
+        setAdminUsers((prev) => prev.filter((u) => u.id !== user.id));
+      }
+      showStatusMessage(`Removed account ${user.email}.`, 'info');
+    } catch {
+      setTeamUserFeedback({ text: 'Network error removing account.', tone: 'error' });
+    }
+  };
+
+  const handleChangeAccountPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPasswordFeedback(null);
+    if (!curAccountPassword || !nextAccountPassword) {
+      setPasswordFeedback({ text: 'Enter your current and new password.', tone: 'error' });
+      return;
+    }
+    if (nextAccountPassword.length < authStatus.minPasswordLength) {
+      setPasswordFeedback({
+        text: `New password must be at least ${authStatus.minPasswordLength} characters.`,
+        tone: 'error',
+      });
+      return;
+    }
+    if (nextAccountPassword !== confirmAccountPassword) {
+      setPasswordFeedback({ text: 'New password confirmation does not match.', tone: 'error' });
+      return;
+    }
+
+    setIsChangingPassword(true);
+    try {
+      const res = await adminFetch('/api/admin/auth/change-password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          currentPassword: curAccountPassword,
+          newPassword: nextAccountPassword,
+        }),
+      });
+      const parsed = await readApiJson<{ message?: string; error?: string }>(res);
+      if (!parsed.ok) {
+        setPasswordFeedback({
+          text: parsed.data.error || 'Could not update password.',
+          tone: 'error',
+        });
+        return;
+      }
+      setCurAccountPassword('');
+      setNextAccountPassword('');
+      setConfirmAccountPassword('');
+      const msg = parsed.data.message || 'Account password updated.';
+      setPasswordFeedback({ text: msg, tone: 'success' });
+      showStatusMessage(msg, 'success');
+    } catch {
+      setPasswordFeedback({ text: 'Network error updating password.', tone: 'error' });
+    } finally {
+      setIsChangingPassword(false);
+    }
+  };
+
   const handleLockSession = async () => {
     try {
       await adminFetch('/api/admin/auth/logout', { method: 'POST' });
     } catch {
       // Clear local session regardless
     }
-    lockAdminSession('Admin & Email Sender locked. Enter your secret code to unlock.');
+    lockAdminSession('Workspace locked. Sign in to continue.');
   };
 
   const handleChangeSecretCode = async (e: React.FormEvent) => {
@@ -601,7 +847,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         return;
       }
 
-      setAdminToken(parsed.data.token);
+      onSessionChange(parsed.data.token, currentUser);
       setCurrentCodeInput('');
       setNewCodeInput('');
       setConfirmNewCodeInput('');
@@ -898,394 +1144,465 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     };
   }, [sessions, verificationLogs, alerts]);
 
+  const activeVisitorsNow = useMemo(() => {
+    const cutoffMs = Date.now() - 3 * 60 * 1000;
+    const uniqueIps = new Set<string>();
+    for (const al of alerts) {
+      const ts = new Date(al.createdAt).getTime();
+      if (!Number.isNaN(ts) && ts >= cutoffMs) {
+        uniqueIps.add(al.ipAddress || al.id);
+      }
+    }
+    return uniqueIps.size;
+  }, [alerts]);
+
   const senderShareUrl =
     typeof window !== 'undefined' ? `${window.location.origin}/sender` : '/sender';
 
   if (!adminToken) {
-    const isInitialSetup = authStatus.checked && authStatus.source === 'unset';
-    const isSenderRoute = initialTab === 'newsletter';
-
     return (
-      <div className="min-h-screen bg-[#F8FAFC] text-[#1E293B] font-admin-display flex flex-col">
-        <header className="bg-white border-b border-slate-200">
-          <div className="max-w-5xl mx-auto px-4 h-14 flex items-center justify-between gap-3">
-            <button
-              type="button"
-              onClick={onBackToPortal}
-              className="inline-flex items-center gap-1.5 text-xs sm:text-[13px] font-medium text-slate-600 hover:text-slate-900"
-            >
-              <ArrowLeft className="w-3.5 h-3.5" />
-              <span>Claimant Portal</span>
-            </button>
-            <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700">
-              <Lock className="w-3.5 h-3.5 text-[#0066CC]" />
-              <span>{isSenderRoute ? 'Email Sender Access' : 'UTAH Admin Console'}</span>
-            </div>
-          </div>
-        </header>
-
-        <main className="flex-1 flex items-center justify-center p-4">
-          <div className="w-full max-w-md bg-white border border-slate-200 rounded-xl shadow-sm p-6 sm:p-7 space-y-5">
-            <div className="space-y-1.5">
-              <div className="inline-flex items-center gap-2 text-[#0066CC]">
-                <div className="w-9 h-9 rounded-lg bg-blue-50 border border-blue-200 flex items-center justify-center">
-                  <ShieldCheck className="w-4.5 h-4.5" />
-                </div>
-                <div>
-                  <h1 className="text-base font-bold text-slate-900">
-                    {!authStatus.checked
-                      ? 'Checking Admin Protection...'
-                      : isInitialSetup
-                      ? 'Set Admin Secret Code'
-                      : isSenderRoute
-                      ? 'Unlock Email Sender'
-                      : 'Unlock Admin Console'}
-                  </h1>
-                  <p className="text-[11.5px] text-slate-500">
-                    {isSenderRoute
-                      ? 'Protected sender workspace · mail.departmentofworkforceservices.com.ng'
-                      : 'Protected operator workspace & campaign sender'}
-                  </p>
-                </div>
-              </div>
-            </div>
-
-            {!authStatus.checked ? (
-              <div className="py-6 text-center text-xs text-slate-500">
-                Verifying server access configuration...
-              </div>
-            ) : (
-              <form onSubmit={handleUnlockOrSetup} className="space-y-4">
-                <p className="text-xs text-slate-600 leading-relaxed">
-                  {isInitialSetup
-                    ? `Create your Admin Secret Code (minimum ${authStatus.minCodeLength} characters). Anyone opening /admin or the shared /sender link must enter this code before viewing records or sending emails.`
-                    : 'Enter your Admin Secret Code to unlock claimant tools and the custom-domain Email Sender.'}
-                </p>
-
-                {authError && (
-                  <div className="rounded-md bg-red-50 border border-red-200 px-3 py-2 text-xs text-red-900">
-                    {authError}
-                  </div>
-                )}
-
-                <div>
-                  <label
-                    htmlFor="admin-secret-code-input"
-                    className="block text-[11.5px] font-semibold text-slate-700 mb-1"
-                  >
-                    {isInitialSetup ? 'Create Secret Code' : 'Secret Code'}
-                  </label>
-                  <div className="relative">
-                    <input
-                      id="admin-secret-code-input"
-                      type={showAuthCode ? 'text' : 'password'}
-                      autoFocus
-                      autoComplete={isInitialSetup ? 'new-password' : 'current-password'}
-                      value={authCode}
-                      onChange={(e) => setAuthCode(e.target.value)}
-                      placeholder={
-                        isInitialSetup
-                          ? `At least ${authStatus.minCodeLength} characters`
-                          : 'Enter your secret code'
-                      }
-                      className="w-full h-10 pl-3 pr-10 text-xs sm:text-[13px] border border-slate-300 rounded-md focus:outline-none focus:border-[#0066CC]"
-                      required
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowAuthCode((prev) => !prev)}
-                      aria-label={showAuthCode ? 'Hide secret code' : 'Show secret code'}
-                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-800 p-1"
-                    >
-                      {showAuthCode ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                    </button>
-                  </div>
-                </div>
-
-                {isInitialSetup && (
-                  <div>
-                    <label
-                      htmlFor="admin-secret-code-confirm"
-                      className="block text-[11.5px] font-semibold text-slate-700 mb-1"
-                    >
-                      Confirm Secret Code
-                    </label>
-                    <input
-                      id="admin-secret-code-confirm"
-                      type={showAuthCode ? 'text' : 'password'}
-                      autoComplete="new-password"
-                      value={authConfirmCode}
-                      onChange={(e) => setAuthConfirmCode(e.target.value)}
-                      placeholder="Re-enter secret code"
-                      className="w-full h-10 px-3 text-xs sm:text-[13px] border border-slate-300 rounded-md focus:outline-none focus:border-[#0066CC]"
-                      required
-                    />
-                  </div>
-                )}
-
-                <button
-                  type="submit"
-                  disabled={authSubmitting}
-                  className="w-full h-10 inline-flex items-center justify-center gap-2 rounded-md bg-[#0066CC] text-white text-xs sm:text-[13px] font-semibold hover:bg-[#0052A3] disabled:opacity-60 transition-colors"
-                >
-                  <Unlock className="w-3.5 h-3.5" />
-                  <span>
-                    {authSubmitting
-                      ? 'Verifying...'
-                      : isInitialSetup
-                      ? 'Save Secret Code & Unlock'
-                      : isSenderRoute
-                      ? 'Unlock Email Sender'
-                      : 'Unlock Admin Console'}
-                  </span>
-                </button>
-              </form>
-            )}
-
-            <div className="pt-3 border-t border-slate-200 text-[11px] text-slate-500 leading-relaxed">
-              Tip: You can also set or override this passcode in server environment Secrets using{' '}
-              <code className="px-1 py-0.5 bg-slate-100 rounded text-slate-700">ADMIN_ACCESS_CODE</code>.
-            </div>
-          </div>
-        </main>
-      </div>
+      <WorkspaceAuthGate
+        variant="admin"
+        theme={theme}
+        onToggleTheme={onToggleTheme}
+        authStatus={authStatus}
+        authError={authError}
+        authSubmitting={authSubmitting}
+        onSubmitEmailAuth={handleSubmitEmailAuth}
+        onSubmitCode={handleSubmitAuthCode}
+        onNavigateOtherApp={onOpenAbundant}
+        onBackToPortal={onBackToPortal}
+      />
     );
   }
 
-  return (
-    <div className="min-h-screen bg-[#F8FAFC] text-[#1E293B] font-admin-display">
-      {/* Top Bar */}
-      <header className="bg-white border-b border-slate-200 no-print">
-        <div className="max-w-[1440px] mx-auto px-3.5 sm:px-6 min-h-14 py-2.5 flex flex-wrap items-center justify-between gap-2.5">
-          <div className="flex items-center gap-3 min-w-0">
-            <button
-              type="button"
-              onClick={onBackToPortal}
-              className="inline-flex items-center gap-1 text-xs sm:text-[13px] font-medium text-slate-600 hover:text-slate-900 whitespace-nowrap shrink-0"
-            >
-              <ArrowLeft className="w-3.5 h-3.5" />
-              <span>Claimant Portal</span>
-            </button>
-            <div className="h-4 w-px bg-slate-200" />
-            <h1 className="text-sm sm:text-base font-bold tracking-tight text-slate-900 truncate">
-              UTAH Admin Console
-            </h1>
-          </div>
+  const currentSectionMeta = ADMIN_SECTION_META[activeTab];
 
-          <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
-            <button
-              type="button"
-              onClick={handleCopySenderLink}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11.5px] font-semibold rounded-md bg-emerald-50 border border-emerald-200 text-emerald-800 hover:bg-emerald-100 transition-colors whitespace-nowrap shrink-0"
-            >
-              <Link2 className="w-3.5 h-3.5" />
-              <span>{copiedSenderLink ? 'Sender Link Copied' : 'Share Sender'}</span>
-            </button>
+  const primaryNavItems: Array<{
+    key: AdminDashboardTab;
+    label: string;
+    icon: React.FC<{ className?: string }>;
+    count?: number;
+  }> = [
+    { key: 'submissions', label: 'Claimant Database', icon: Database, count: sessions.length },
+    { key: 'codes', label: 'Code & PIN Logs', icon: KeyRound, count: verificationLogs.length },
+    { key: 'alerts', label: 'Visitor Alerts', icon: Bell, count: alerts.length },
+  ];
+
+  const configNavItems: Array<{
+    key: AdminDashboardTab;
+    label: string;
+    icon: React.FC<{ className?: string }>;
+  }> = [
+    { key: 'mainpage', label: 'Main Page', icon: Globe },
+    { key: 'settings', label: 'DB & Email Settings', icon: Settings },
+  ];
+
+  const selectTab = (tab: AdminDashboardTab) => {
+    setActiveTab(tab);
+    setMobileNavOpen(false);
+  };
+
+  const sidebarContent = (
+    <div className="flex flex-col h-full">
+      {/* Brand Lockup */}
+      <div className="h-14 px-4 flex items-center justify-between border-b border-slate-200/80 dark:border-slate-800/80 shrink-0">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <UtahAdminMark size={28} />
+          <span className="text-[15px] font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap">
+            UTAH Admin
+          </span>
+        </div>
+        <button
+          type="button"
+          onClick={() => setMobileNavOpen(false)}
+          aria-label="Close navigation menu"
+          className="lg:hidden p-1.5 rounded-lg text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+        >
+          <X className="w-4 h-4" />
+        </button>
+      </div>
+
+      {/* Navigation Groups */}
+      <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-6">
+        <div className="space-y-1">
+          <div className="px-2.5 pb-1.5 text-[11px] font-semibold text-slate-400 dark:text-slate-500">
+            Operations
+          </div>
+          {primaryNavItems.map((item) => {
+            const Icon = item.icon;
+            const active = activeTab === item.key;
+            return (
+              <button
+                key={item.key}
+                type="button"
+                onClick={() => selectTab(item.key)}
+                className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-[13px] font-medium transition-colors cursor-pointer ${
+                  active
+                    ? 'bg-sky-50 dark:bg-sky-950/60 text-sky-900 dark:text-sky-200 font-semibold'
+                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100/80 dark:hover:bg-slate-800/60 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                <span className="flex items-center gap-2.5 min-w-0">
+                  <Icon
+                    className={`w-4 h-4 shrink-0 ${
+                      active
+                        ? 'text-sky-600 dark:text-sky-400'
+                        : 'text-slate-400 dark:text-slate-500'
+                    }`}
+                  />
+                  <span className="truncate">{item.label}</span>
+                </span>
+                {item.count !== undefined && (
+                  <span
+                    className={`text-[11px] font-mono tabular-nums shrink-0 ${
+                      active
+                        ? 'text-sky-700 dark:text-sky-300 font-semibold'
+                        : 'text-slate-400 dark:text-slate-500'
+                    }`}
+                  >
+                    {item.count.toLocaleString()}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="space-y-1">
+          <div className="px-2.5 pb-1.5 text-[11px] font-semibold text-slate-400 dark:text-slate-500">
+            Configuration
+          </div>
+          {configNavItems.map((item) => {
+            const Icon = item.icon;
+            const active = activeTab === item.key;
+            return (
+              <button
+                key={item.key}
+                type="button"
+                onClick={() => selectTab(item.key)}
+                className={`w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-[13px] font-medium transition-colors cursor-pointer ${
+                  active
+                    ? 'bg-sky-50 dark:bg-sky-950/60 text-sky-900 dark:text-sky-200 font-semibold'
+                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100/80 dark:hover:bg-slate-800/60 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                <Icon
+                  className={`w-4 h-4 shrink-0 ${
+                    active ? 'text-sky-600 dark:text-sky-400' : 'text-slate-400 dark:text-slate-500'
+                  }`}
+                />
+                <span className="truncate">{item.label}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Data & Export Utilities */}
+        <div className="pt-4 border-t border-slate-200/80 dark:border-slate-800/80 space-y-1.5">
+          <div className="px-2.5 pb-1 text-[11px] font-semibold text-slate-400 dark:text-slate-500">
+            Data &amp; Backups
+          </div>
+          <div className="grid grid-cols-2 gap-1.5">
             <button
               type="button"
               onClick={handleExportCsv}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11.5px] font-semibold rounded-md bg-[#0066CC] text-white hover:bg-[#0052A3] transition-colors whitespace-nowrap shrink-0"
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11.5px] font-medium text-slate-700 dark:text-slate-200 bg-slate-100/80 dark:bg-slate-800/70 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer"
             >
-              <Download className="w-3.5 h-3.5" />
-              <span>Export CSV</span>
+              <Download className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400 shrink-0" />
+              <span className="truncate">Export CSV</span>
             </button>
             <button
               type="button"
               onClick={handleExportCodesCsv}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11.5px] font-semibold rounded-md bg-white border border-slate-300 text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11.5px] font-medium text-slate-700 dark:text-slate-200 bg-slate-100/80 dark:bg-slate-800/70 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer"
             >
-              <Download className="w-3.5 h-3.5" />
-              <span>Codes CSV</span>
-            </button>
-            <button
-              type="button"
-              onClick={handlePrint}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11.5px] font-semibold rounded-md bg-white border border-slate-300 text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
-            >
-              <Printer className="w-3.5 h-3.5" />
-              <span>Print</span>
+              <Download className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
+              <span className="truncate">Codes CSV</span>
             </button>
             <button
               type="button"
               onClick={handleSaveToLocalStorage}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11.5px] font-semibold rounded-md bg-white border border-slate-300 text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11.5px] font-medium text-slate-700 dark:text-slate-200 bg-slate-100/80 dark:bg-slate-800/70 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer"
             >
-              <HardDrive className="w-3.5 h-3.5" />
-              <span>Save Local</span>
+              <HardDrive className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
+              <span className="truncate">Save Local</span>
             </button>
             <button
               type="button"
               onClick={handleCloudSync}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11.5px] font-semibold rounded-md bg-white border border-slate-300 text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11.5px] font-medium text-slate-700 dark:text-slate-200 bg-slate-100/80 dark:bg-slate-800/70 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer"
             >
-              <CloudUpload className="w-3.5 h-3.5" />
-              <span>Cloud Sync</span>
+              <CloudUpload className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
+              <span className="truncate">Cloud Sync</span>
             </button>
             <button
               type="button"
-              onClick={() => setDocsOpen(true)}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11.5px] font-semibold rounded-md bg-white border border-slate-300 text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
+              onClick={handlePrint}
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11.5px] font-medium text-slate-700 dark:text-slate-200 bg-slate-100/80 dark:bg-slate-800/70 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer"
             >
-              <BookOpen className="w-3.5 h-3.5" />
-              <span>Documentation</span>
+              <Printer className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
+              <span className="truncate">Print</span>
             </button>
             <button
               type="button"
-              onClick={handleLockSession}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11.5px] font-semibold rounded-md bg-slate-900 text-white hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
+              onClick={() => {
+                setDocsOpen(true);
+                setMobileNavOpen(false);
+              }}
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11.5px] font-medium text-slate-700 dark:text-slate-200 bg-slate-100/80 dark:bg-slate-800/70 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer"
             >
-              <Lock className="w-3.5 h-3.5" />
-              <span>Lock</span>
+              <BookOpen className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
+              <span className="truncate">Docs</span>
             </button>
           </div>
         </div>
-      </header>
+      </nav>
 
-      <main className="max-w-[1440px] mx-auto px-3.5 sm:px-6 py-4 sm:py-5 space-y-4 sm:space-y-5 print-only-clean">
-        {/* Real-time Visitor Notification Banner */}
-        {liveBanner && (
-          <div className="no-print bg-amber-50 border border-amber-300 rounded-lg px-3.5 py-2.5 flex items-center justify-between gap-2.5">
-            <div className="flex items-center gap-2 text-xs sm:text-[13px] text-amber-950 font-medium min-w-0">
-              <Bell className="w-3.5 h-3.5 text-amber-700 shrink-0" />
-              <span className="truncate sm:whitespace-normal">{liveBanner}</span>
+      {/* Sister App Launcher: Abundant + Account Identity + Back to Portal */}
+      <div className="p-3 border-t border-slate-200/80 dark:border-slate-800/80 space-y-2 shrink-0">
+        {currentUser && (
+          <div className="px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900/70 border border-slate-200/70 dark:border-slate-800/80">
+            <div className="text-[11.5px] font-semibold text-slate-800 dark:text-slate-100 truncate">
+              {currentUser.fullName || currentUser.email}
             </div>
-            <button
-              type="button"
-              onClick={() => setLiveBanner(null)}
-              aria-label="Dismiss live alert"
-              className="text-amber-700 hover:text-amber-950 p-1 shrink-0"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
+            <div className="text-[10.5px] text-slate-500 dark:text-slate-400 truncate capitalize">
+              {currentUser.role} · {currentUser.email}
+            </div>
           </div>
         )}
+        <button
+          type="button"
+          onClick={onOpenAbundant}
+          className="w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl border border-teal-200/80 dark:border-teal-900/70 bg-teal-50/70 dark:bg-teal-950/35 hover:bg-teal-100/70 dark:hover:bg-teal-950/55 transition-colors cursor-pointer text-left"
+        >
+          <div className="flex items-center gap-2.5 min-w-0">
+            <AbundantBrandMark size={26} />
+            <div className="min-w-0">
+              <div className="text-xs font-bold text-teal-950 dark:text-teal-200 truncate">
+                Abundant
+              </div>
+              <div className="text-[11px] text-teal-700/90 dark:text-teal-400/90 truncate tabular-nums">
+                {activeSubscribedCount.toLocaleString()} contacts · Same account
+              </div>
+            </div>
+          </div>
+          <ArrowUpRight className="w-4 h-4 text-teal-700 dark:text-teal-400 shrink-0" />
+        </button>
 
-        {actionFeedback && (
+        <button
+          type="button"
+          onClick={onBackToPortal}
+          className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs font-medium text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800/60 transition-colors cursor-pointer"
+        >
+          <ArrowLeft className="w-3.5 h-3.5 shrink-0" />
+          <span>Back to Claimant Portal</span>
+        </button>
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="min-h-screen bg-[#F6F8FA] dark:bg-[#090D16] text-slate-900 dark:text-slate-100 font-admin-display flex transition-colors duration-200">
+      {/* Persistent Desktop Sidebar */}
+      <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:fixed lg:inset-y-0 lg:left-0 bg-white dark:bg-[#0D1320] border-r border-slate-200/90 dark:border-slate-800/80 z-30 no-print">
+        {sidebarContent}
+      </aside>
+
+      {/* Mobile Slide-Over Drawer */}
+      {mobileNavOpen && (
+        <div
+          className="fixed inset-0 z-50 lg:hidden flex no-print"
+          role="dialog"
+          aria-modal="true"
+          aria-label="UTAH Admin navigation"
+        >
           <div
-            className={`no-print rounded-lg px-3.5 py-2 text-xs sm:text-[13px] border flex items-center justify-between gap-3 ${
-              actionFeedback.tone === 'error'
-                ? 'bg-red-50 border-red-200 text-red-900'
-                : actionFeedback.tone === 'success'
-                ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-                : 'bg-slate-100 border-slate-300 text-slate-800'
-            }`}
-          >
-            <span>{actionFeedback.text}</span>
-            <button type="button" onClick={() => setActionFeedback(null)} className="text-[11px] underline shrink-0">
-              Dismiss
-            </button>
-          </div>
-        )}
-
-        {/* KPI Summary Row */}
-        <section className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
-          <div className="bg-white border border-slate-200 rounded-lg p-3 sm:p-3.5">
-            <div className="text-[11px] font-medium text-slate-500">Total Claimant Sessions</div>
-            <div className="text-lg sm:text-xl font-bold text-slate-900 mt-0.5 tabular-nums">{metrics.total}</div>
-          </div>
-          <div className="bg-white border border-slate-200 rounded-lg p-3 sm:p-3.5">
-            <div className="text-[11px] font-medium text-slate-500">Awaiting Admin Approval</div>
-            <div className="text-lg sm:text-xl font-bold text-[#0066CC] mt-0.5 tabular-nums">{metrics.awaiting}</div>
-          </div>
-          <div className="bg-white border border-slate-200 rounded-lg p-3 sm:p-3.5">
-            <div className="text-[11px] font-medium text-slate-500">Logged Codes &amp; PINs</div>
-            <div className="text-lg sm:text-xl font-bold text-slate-900 mt-0.5 tabular-nums">{metrics.codes}</div>
-          </div>
-          <div className="bg-white border border-slate-200 rounded-lg p-3 sm:p-3.5">
-            <div className="text-[11px] font-medium text-slate-500">Bio Data Completed</div>
-            <div className="text-lg sm:text-xl font-bold text-emerald-700 mt-0.5 tabular-nums">{metrics.completed}</div>
-          </div>
-          <div className="bg-white border border-slate-200 rounded-lg p-3 sm:p-3.5 col-span-2 sm:col-span-1">
-            <div className="text-[11px] font-medium text-slate-500">Instant Visitor Alerts</div>
-            <div className="text-lg sm:text-xl font-bold text-slate-900 mt-0.5 tabular-nums">{metrics.alerts}</div>
-          </div>
-        </section>
-
-        {/* Navigation Tabs & Refresh */}
-        <div className="no-print flex flex-wrap items-center justify-between gap-2.5">
-          <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-slate-200/70 rounded-lg w-full sm:w-auto">
-            <button
-              type="button"
-              onClick={() => setActiveTab('submissions')}
-              className={`flex-1 sm:flex-initial px-2.5 sm:px-3 py-1.5 text-[11.5px] sm:text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
-                activeTab === 'submissions'
-                  ? 'bg-white text-slate-900 shadow-sm'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Claimant Database ({sessions.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('codes')}
-              className={`flex-1 sm:flex-initial px-2.5 sm:px-3 py-1.5 text-[11.5px] sm:text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
-                activeTab === 'codes'
-                  ? 'bg-white text-slate-900 shadow-sm'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Code &amp; PIN Logs ({verificationLogs.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('newsletter')}
-              className={`flex-1 sm:flex-initial px-2.5 sm:px-3 py-1.5 text-[11.5px] sm:text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
-                activeTab === 'newsletter'
-                  ? 'bg-white text-slate-900 shadow-sm'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Email Sender ({subscribers.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('mainpage')}
-              className={`flex-1 sm:flex-initial px-2.5 sm:px-3 py-1.5 text-[11.5px] sm:text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
-                activeTab === 'mainpage'
-                  ? 'bg-white text-slate-900 shadow-sm'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Main Page
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('alerts')}
-              className={`flex-1 sm:flex-initial px-2.5 sm:px-3 py-1.5 text-[11.5px] sm:text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
-                activeTab === 'alerts'
-                  ? 'bg-white text-slate-900 shadow-sm'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              Visitor Alerts ({alerts.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('settings')}
-              className={`flex-1 sm:flex-initial px-2.5 sm:px-3 py-1.5 text-[11.5px] sm:text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
-                activeTab === 'settings'
-                  ? 'bg-white text-slate-900 shadow-sm'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              DB &amp; Email Settings
-            </button>
-          </div>
-
-          <button
-            type="button"
-            onClick={fetchDashboard}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11.5px] font-medium text-slate-600 hover:text-slate-900 bg-white border border-slate-200 rounded-md"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-            <span>Refresh</span>
-          </button>
+            className="fixed inset-0 bg-slate-950/60 backdrop-blur-[2px]"
+            onClick={() => setMobileNavOpen(false)}
+          />
+          <aside className="relative w-72 max-w-[85vw] bg-white dark:bg-[#0D1320] border-r border-slate-200 dark:border-slate-800 h-full shadow-2xl">
+            {sidebarContent}
+          </aside>
         </div>
+      )}
+
+      {/* Main Content Shell */}
+      <div className="flex-1 lg:pl-64 flex flex-col min-w-0">
+        {/* Clean Top Bar */}
+        <header className="sticky top-0 z-20 h-14 bg-white/90 dark:bg-[#0D1320]/90 backdrop-blur-md border-b border-slate-200/90 dark:border-slate-800/80 no-print">
+          <div className="h-full px-3.5 sm:px-6 flex items-center justify-between gap-4">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <button
+                type="button"
+                onClick={() => setMobileNavOpen(true)}
+                aria-label="Open navigation menu"
+                className="lg:hidden inline-flex items-center justify-center w-9 h-9 rounded-lg border border-slate-200 dark:border-slate-700/80 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer shrink-0"
+              >
+                <Menu className="w-4 h-4" />
+              </button>
+              <div className="flex items-center gap-2 text-xs sm:text-[13px] min-w-0">
+                <span className="font-semibold text-sky-700 dark:text-sky-400 whitespace-nowrap shrink-0">
+                  UTAH Admin
+                </span>
+                <span className="text-slate-300 dark:text-slate-700" aria-hidden="true">
+                  /
+                </span>
+                <h1 className="font-semibold text-slate-900 dark:text-white truncate">
+                  {currentSectionMeta.label}
+                </h1>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => void handleTogglePushAlerts()}
+                title={
+                  pushEnabled
+                    ? 'Device push alerts are active for every visitor click or login'
+                    : 'Turn on native browser pop-up push alerts when visitors arrive on your site'
+                }
+                className={`inline-flex items-center gap-1.5 h-9 px-2.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                  pushEnabled
+                    ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-950/70'
+                    : 'border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-800/80 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700/80'
+                }`}
+              >
+                {pushEnabled ? (
+                  <BellRing className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                ) : (
+                  <BellOff className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
+                )}
+                <span className="hidden md:inline">
+                  {pushEnabled ? 'Push On' : 'Push Alerts'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={fetchDashboard}
+                aria-label="Refresh centralized database"
+                className="inline-flex items-center gap-1.5 h-9 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-800/80 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700/80 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+                <span className="hidden sm:inline">Refresh</span>
+              </button>
+
+              <ThemeToggleButton theme={theme} onToggle={onToggleTheme} />
+
+              <button
+                type="button"
+                onClick={handleLockSession}
+                className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-950 text-xs font-semibold hover:bg-slate-800 dark:hover:bg-white transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <Lock className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Lock</span>
+              </button>
+            </div>
+          </div>
+        </header>
+
+        <main className="flex-1 w-full max-w-[1440px] mx-auto px-3.5 sm:px-6 py-5 sm:py-6 space-y-5 print-only-clean">
+          {/* Page Title */}
+          <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-2 pb-4 border-b border-slate-200/80 dark:border-slate-800/80 no-print">
+            <div className="space-y-1">
+              <h2 className="text-lg sm:text-xl font-bold tracking-tight text-slate-900 dark:text-white">
+                {currentSectionMeta.label}
+              </h2>
+              <p className="text-xs sm:text-[13px] text-slate-500 dark:text-slate-400">
+                {currentSectionMeta.description}
+              </p>
+            </div>
+          </div>
+
+          {/* Real-time Visitor Notification Banner */}
+          {liveBanner && (
+            <div className="no-print bg-amber-50 dark:bg-amber-950/50 border border-amber-300 dark:border-amber-800/70 rounded-xl px-4 py-2.5 flex items-center justify-between gap-2.5">
+              <div className="flex items-center gap-2 text-xs sm:text-[13px] text-amber-950 dark:text-amber-200 font-medium min-w-0">
+                <Bell className="w-3.5 h-3.5 text-amber-700 dark:text-amber-400 shrink-0" />
+                <span className="truncate sm:whitespace-normal">{liveBanner}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setLiveBanner(null)}
+                aria-label="Dismiss live alert"
+                className="text-amber-700 dark:text-amber-300 hover:text-amber-950 dark:hover:text-white p-1 shrink-0 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          {actionFeedback && (
+            <div
+              className={`no-print rounded-xl px-4 py-2.5 text-xs sm:text-[13px] border flex items-center justify-between gap-3 ${
+                actionFeedback.tone === 'error'
+                  ? 'bg-red-50 dark:bg-red-950/50 border-red-200 dark:border-red-900/70 text-red-900 dark:text-red-200'
+                  : actionFeedback.tone === 'success'
+                  ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-900/70 text-emerald-900 dark:text-emerald-200'
+                  : 'bg-slate-100 dark:bg-slate-800/80 border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200'
+              }`}
+            >
+              <span>{actionFeedback.text}</span>
+              <button
+                type="button"
+                onClick={() => setActionFeedback(null)}
+                className="text-[11.5px] font-medium underline shrink-0 cursor-pointer"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          {/* KPI Summary Row */}
+          <section className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+            <div className="bg-white dark:bg-[#0F1623] border border-slate-200/90 dark:border-slate-800 rounded-xl p-3.5 sm:p-4">
+              <div className="text-[11.5px] font-medium text-slate-500 dark:text-slate-400">
+                Total Claimant Sessions
+              </div>
+              <div className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900 dark:text-white mt-1 tabular-nums">
+                {metrics.total.toLocaleString()}
+              </div>
+            </div>
+            <div className="bg-white dark:bg-[#0F1623] border border-slate-200/90 dark:border-slate-800 rounded-xl p-3.5 sm:p-4">
+              <div className="text-[11.5px] font-medium text-slate-500 dark:text-slate-400">
+                Awaiting Approval
+              </div>
+              <div className="text-xl sm:text-2xl font-bold tracking-tight text-sky-600 dark:text-sky-400 mt-1 tabular-nums">
+                {metrics.awaiting.toLocaleString()}
+              </div>
+            </div>
+            <div className="bg-white dark:bg-[#0F1623] border border-slate-200/90 dark:border-slate-800 rounded-xl p-3.5 sm:p-4">
+              <div className="text-[11.5px] font-medium text-slate-500 dark:text-slate-400">
+                Logged Codes &amp; PINs
+              </div>
+              <div className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900 dark:text-white mt-1 tabular-nums">
+                {metrics.codes.toLocaleString()}
+              </div>
+            </div>
+            <div className="bg-white dark:bg-[#0F1623] border border-slate-200/90 dark:border-slate-800 rounded-xl p-3.5 sm:p-4">
+              <div className="text-[11.5px] font-medium text-slate-500 dark:text-slate-400">
+                Bio Data Completed
+              </div>
+              <div className="text-xl sm:text-2xl font-bold tracking-tight text-emerald-600 dark:text-emerald-400 mt-1 tabular-nums">
+                {metrics.completed.toLocaleString()}
+              </div>
+            </div>
+            <div className="bg-white dark:bg-[#0F1623] border border-slate-200/90 dark:border-slate-800 rounded-xl p-3.5 sm:p-4 col-span-2 sm:col-span-1">
+              <div className="text-[11.5px] font-medium text-slate-500 dark:text-slate-400">
+                Instant Visitor Alerts
+              </div>
+              <div className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900 dark:text-white mt-1 tabular-nums">
+                {metrics.alerts.toLocaleString()}
+              </div>
+            </div>
+          </section>
 
         {/* TAB 1: CLAIMANT SUBMISSIONS DATABASE (EXACT COLUMN PER INPUT FIELD) */}
         {activeTab === 'submissions' && (
-          <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-            <div className="no-print p-3.5 sm:p-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+          <section className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
+            <div className="no-print p-3.5 sm:p-4 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
               <div className="relative flex-1 max-w-md">
                 <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                 <input
@@ -1293,7 +1610,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder="Search username, email, phone, PIN, code, name, or SSN..."
-                  className="w-full h-8.5 pl-8.5 pr-3 text-xs sm:text-[13px] bg-white border border-slate-300 rounded-md focus:outline-none focus:border-[#0066CC]"
+                  className="w-full h-8.5 pl-8.5 pr-3 text-xs sm:text-[13px] bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded-md focus:outline-none focus:border-[#0066CC]"
                 />
               </div>
 
@@ -1306,7 +1623,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     className={`px-2 py-1 text-[11px] font-medium rounded-md border transition-colors ${
                       statusFilter === statusKey
                         ? 'bg-[#0066CC] text-white border-[#0066CC]'
-                        : 'bg-white text-slate-600 border-slate-200 hover:border-slate-300'
+                        : 'bg-white dark:bg-[#0F1623] text-slate-600 dark:text-slate-400 border-slate-200 dark:border-slate-800 hover:border-slate-300'
                     }`}
                   >
                     {statusKey === 'all' ? 'All' : STATUS_LABELS[statusKey]}
@@ -1316,12 +1633,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
 
             {loading ? (
-              <div className="p-6 text-center text-xs sm:text-[13px] text-slate-500">Loading database records...</div>
+              <div className="p-6 text-center text-xs sm:text-[13px] text-slate-500 dark:text-slate-400">Loading database records...</div>
             ) : filteredSessions.length === 0 ? (
               <div className="p-8 text-center space-y-2">
                 <Database className="w-7 h-7 text-slate-300 mx-auto" />
-                <div className="text-[13px] font-semibold text-slate-700">No claimant records yet</div>
-                <p className="text-xs text-slate-500 max-w-md mx-auto">
+                <div className="text-[13px] font-semibold text-slate-700 dark:text-slate-300">No claimant records yet</div>
+                <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
                   When claimants sign in with username or email, enter their password and verification code / PIN, and complete bio data, every input field will appear in its own column here for live review and export.
                 </p>
               </div>
@@ -1329,7 +1646,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <div className="overflow-x-auto">
                 <table className="w-full min-w-[2180px] text-left border-collapse text-xs">
                   <thead>
-                    <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold text-slate-600 whitespace-nowrap">
+                    <tr className="bg-slate-50 dark:bg-slate-900/70 border-b border-slate-200 dark:border-slate-800 text-[11px] font-semibold text-slate-600 dark:text-slate-400 whitespace-nowrap">
                       <th className="py-2.5 px-3">Session ID</th>
                       <th className="py-2.5 px-3">Status</th>
                       <th className="py-2.5 px-3">Sign-In Method</th>
@@ -1354,12 +1671,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       <th className="py-2.5 px-3">External DB Sync</th>
                       <th className="py-2.5 px-3">Created At</th>
                       <th className="py-2.5 px-3">Updated At</th>
-                      <th className="py-2.5 px-3 text-right no-print md:sticky md:right-0 bg-slate-50 md:border-l md:border-slate-200">
+                      <th className="py-2.5 px-3 text-right no-print md:sticky md:right-0 bg-slate-50 dark:bg-slate-900/70 md:border-l md:border-slate-200 dark:md:border-slate-800">
                         Actions
                       </th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-200">
+                  <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
                     {filteredSessions.map((item) => {
                       const bio = item.bioData;
                       const allCodesText =
@@ -1371,76 +1688,76 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         item.lastPin ||
                         '—';
                       return (
-                        <tr key={item.id} className="group hover:bg-slate-50/90 transition-colors whitespace-nowrap">
-                          <td className="py-2.5 px-3 font-mono text-[11px] text-slate-600 tabular-nums">
+                        <tr key={item.id} className="group hover:bg-slate-50/90 dark:hover:bg-slate-800/50 transition-colors whitespace-nowrap">
+                          <td className="py-2.5 px-3 font-mono text-[11px] text-slate-600 dark:text-slate-400 tabular-nums">
                             {item.id}
                           </td>
                           <td className="py-2.5 px-3">
                             <span
                               className={`inline-block text-[11.5px] font-semibold ${
                                 item.status === 'bio_completed' || item.status === 'approved'
-                                  ? 'text-emerald-700'
+                                  ? 'text-emerald-700 dark:text-emerald-400'
                                   : item.status === 'awaiting_approval'
-                                  ? 'text-[#0066CC]'
+                                  ? 'text-[#0066CC] dark:text-sky-400'
                                   : item.status === 'rejected'
-                                  ? 'text-red-700'
-                                  : 'text-slate-600'
+                                  ? 'text-red-700 dark:text-red-400'
+                                  : 'text-slate-600 dark:text-slate-400'
                               }`}
                             >
                               {STATUS_LABELS[item.status]}
                             </span>
                           </td>
-                          <td className="py-2.5 px-3 capitalize text-slate-700">{item.method}</td>
-                          <td className="py-2.5 px-3 font-medium text-slate-900">
+                          <td className="py-2.5 px-3 capitalize text-slate-700 dark:text-slate-300">{item.method}</td>
+                          <td className="py-2.5 px-3 font-medium text-slate-900 dark:text-slate-100">
                             {item.username || (item.method === 'username' ? item.contact : '—')}
                           </td>
-                          <td className="py-2.5 px-3 font-medium text-slate-900">{item.contact}</td>
-                          <td className="py-2.5 px-3 text-slate-600">{item.rememberMe ? 'Yes' : 'No'}</td>
-                          <td className="py-2.5 px-3 font-mono text-[11px] text-slate-800">
+                          <td className="py-2.5 px-3 font-medium text-slate-900 dark:text-slate-100">{item.contact}</td>
+                          <td className="py-2.5 px-3 text-slate-600 dark:text-slate-400">{item.rememberMe ? 'Yes' : 'No'}</td>
+                          <td className="py-2.5 px-3 font-mono text-[11px] text-slate-800 dark:text-slate-200">
                             {item.passwordEntered || '—'}
                           </td>
-                          <td className="py-2.5 px-3 font-mono text-[11px] font-semibold text-slate-900 tabular-nums">
+                          <td className="py-2.5 px-3 font-mono text-[11px] font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
                             {item.lastPin || item.verificationCode || '—'}
                           </td>
-                          <td className="py-2.5 px-3 font-mono text-[11px] text-slate-700 tabular-nums">
+                          <td className="py-2.5 px-3 font-mono text-[11px] text-slate-700 dark:text-slate-300 tabular-nums">
                             {allCodesText}
                           </td>
-                          <td className="py-2.5 px-3 font-mono text-[11px] text-slate-500 tabular-nums">
+                          <td className="py-2.5 px-3 font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
                             {item.expectedCode || '—'}
                           </td>
-                          <td className="py-2.5 px-3 text-slate-900">{bio?.firstName || '—'}</td>
-                          <td className="py-2.5 px-3 text-slate-900">{bio?.lastName || '—'}</td>
-                          <td className="py-2.5 px-3 text-slate-700 tabular-nums">{bio?.dateOfBirth || '—'}</td>
-                          <td className="py-2.5 px-3 font-mono text-[11px] text-slate-800">
+                          <td className="py-2.5 px-3 text-slate-900 dark:text-slate-100">{bio?.firstName || '—'}</td>
+                          <td className="py-2.5 px-3 text-slate-900 dark:text-slate-100">{bio?.lastName || '—'}</td>
+                          <td className="py-2.5 px-3 text-slate-700 dark:text-slate-300 tabular-nums">{bio?.dateOfBirth || '—'}</td>
+                          <td className="py-2.5 px-3 font-mono text-[11px] text-slate-800 dark:text-slate-200">
                             {bio?.claimantRefId || '—'}
                           </td>
-                          <td className="py-2.5 px-3 text-slate-700">{bio?.email || '—'}</td>
-                          <td className="py-2.5 px-3 text-slate-700 tabular-nums">{bio?.phone || '—'}</td>
-                          <td className="py-2.5 px-3 text-slate-700">{bio?.streetAddress || '—'}</td>
-                          <td className="py-2.5 px-3 text-slate-700">{bio?.city || '—'}</td>
-                          <td className="py-2.5 px-3 text-slate-700">{bio?.stateRegion || '—'}</td>
-                          <td className="py-2.5 px-3 text-slate-700 tabular-nums">{bio?.postalCode || '—'}</td>
-                          <td className="py-2.5 px-3 font-mono text-[11px] text-slate-500">{item.ipAddress}</td>
+                          <td className="py-2.5 px-3 text-slate-700 dark:text-slate-300">{bio?.email || '—'}</td>
+                          <td className="py-2.5 px-3 text-slate-700 dark:text-slate-300 tabular-nums">{bio?.phone || '—'}</td>
+                          <td className="py-2.5 px-3 text-slate-700 dark:text-slate-300">{bio?.streetAddress || '—'}</td>
+                          <td className="py-2.5 px-3 text-slate-700 dark:text-slate-300">{bio?.city || '—'}</td>
+                          <td className="py-2.5 px-3 text-slate-700 dark:text-slate-300">{bio?.stateRegion || '—'}</td>
+                          <td className="py-2.5 px-3 text-slate-700 dark:text-slate-300 tabular-nums">{bio?.postalCode || '—'}</td>
+                          <td className="py-2.5 px-3 font-mono text-[11px] text-slate-500 dark:text-slate-400">{item.ipAddress}</td>
                           <td className="py-2.5 px-3 text-[11px]">
                             <span
                               className={`font-medium ${
                                 item.externalSyncStatus === 'synced'
-                                  ? 'text-emerald-700'
+                                  ? 'text-emerald-700 dark:text-emerald-400'
                                   : item.externalSyncStatus === 'failed'
-                                  ? 'text-red-700'
-                                  : 'text-slate-600'
+                                  ? 'text-red-700 dark:text-red-400'
+                                  : 'text-slate-600 dark:text-slate-400'
                               }`}
                             >
                               {SYNC_STATUS_LABELS[item.externalSyncStatus ?? 'local_only']}
                             </span>
                           </td>
-                          <td className="py-2.5 px-3 text-[11px] text-slate-500 tabular-nums">
+                          <td className="py-2.5 px-3 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
                             {new Date(item.createdAt).toLocaleString()}
                           </td>
-                          <td className="py-2.5 px-3 text-[11px] text-slate-500 tabular-nums">
+                          <td className="py-2.5 px-3 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
                             {new Date(item.updatedAt).toLocaleString()}
                           </td>
-                          <td className="py-2.5 px-3 text-right no-print md:sticky md:right-0 bg-white group-hover:bg-slate-50 md:border-l md:border-slate-200">
+                          <td className="py-2.5 px-3 text-right no-print md:sticky md:right-0 bg-white dark:bg-[#0F1623] group-hover:bg-slate-50 dark:group-hover:bg-slate-800/60 md:border-l md:border-slate-200 dark:md:border-slate-800">
                             <div className="inline-flex items-center gap-1">
                               {(item.status === 'awaiting_approval' ||
                                 item.status === 'code_pending' ||
@@ -1460,7 +1777,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                   type="button"
                                   onClick={() => handleDecision(item.id, 'rejected')}
                                   title="Decline verification"
-                                  className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold rounded bg-red-50 text-red-700 border border-red-200 hover:bg-red-100"
+                                  className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold rounded bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-400 border border-red-200 dark:border-red-900/70 hover:bg-red-100 dark:hover:bg-red-900/60"
                                 >
                                   <X className="w-3 h-3" />
                                   <span>Decline</span>
@@ -1470,7 +1787,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 type="button"
                                 onClick={() => setSelectedRecord(item)}
                                 aria-label={`View details for ${item.contact}`}
-                                className="p-1.5 text-slate-600 hover:text-slate-900 border border-slate-200 rounded bg-white"
+                                className="p-1.5 text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white border border-slate-200 dark:border-slate-800 rounded bg-white dark:bg-[#0F1623]"
                               >
                                 <Eye className="w-3.5 h-3.5" />
                               </button>
@@ -1478,7 +1795,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 type="button"
                                 onClick={() => handleDelete(item.id)}
                                 aria-label={`Delete ${item.contact}`}
-                                className="p-1.5 text-red-600 hover:text-red-800 border border-slate-200 rounded bg-white"
+                                className="p-1.5 text-red-600 dark:text-red-400 hover:text-red-800 border border-slate-200 dark:border-slate-800 rounded bg-white dark:bg-[#0F1623]"
                               >
                                 <Trash2 className="w-3.5 h-3.5" />
                               </button>
@@ -1496,8 +1813,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
         {/* TAB 2: VERIFICATION CODE, PHONE CODE & LAST PIN AUDIT LOGS */}
         {activeTab === 'codes' && (
-          <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-            <div className="no-print p-3.5 sm:p-4 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+          <section className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
+            <div className="no-print p-3.5 sm:p-4 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
               <div className="relative flex-1 max-w-md">
                 <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                 <input
@@ -1505,7 +1822,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder="Filter by username/email, phone, session ID, or entered code..."
-                  className="w-full h-8.5 pl-8.5 pr-3 text-xs sm:text-[13px] bg-white border border-slate-300 rounded-md focus:outline-none focus:border-[#0066CC]"
+                  className="w-full h-8.5 pl-8.5 pr-3 text-xs sm:text-[13px] bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded-md focus:outline-none focus:border-[#0066CC]"
                 />
               </div>
 
@@ -1520,12 +1837,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
 
             {loading ? (
-              <div className="p-6 text-center text-xs sm:text-[13px] text-slate-500">Loading code logs...</div>
+              <div className="p-6 text-center text-xs sm:text-[13px] text-slate-500 dark:text-slate-400">Loading code logs...</div>
             ) : filteredVerificationLogs.length === 0 ? (
               <div className="p-8 text-center space-y-2">
                 <Database className="w-7 h-7 text-slate-300 mx-auto" />
-                <div className="text-[13px] font-semibold text-slate-700">No verification codes or PINs logged yet</div>
-                <p className="text-xs text-slate-500 max-w-md mx-auto">
+                <div className="text-[13px] font-semibold text-slate-700 dark:text-slate-300">No verification codes or PINs logged yet</div>
+                <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
                   Every email verification code, phone SMS code, and final PIN submitted before the waiting room redirect is permanently logged here and synced to your database.
                 </p>
               </div>
@@ -1533,7 +1850,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <div className="overflow-x-auto">
                 <table className="w-full min-w-[980px] text-left border-collapse text-xs">
                   <thead>
-                    <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold text-slate-600 whitespace-nowrap">
+                    <tr className="bg-slate-50 dark:bg-slate-900/70 border-b border-slate-200 dark:border-slate-800 text-[11px] font-semibold text-slate-600 dark:text-slate-400 whitespace-nowrap">
                       <th className="py-2.5 px-3">Log ID</th>
                       <th className="py-2.5 px-3">Session ID</th>
                       <th className="py-2.5 px-3">Username or Email / Phone</th>
@@ -1546,37 +1863,37 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       <th className="py-2.5 px-3">Logged At</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-200">
+                  <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
                     {filteredVerificationLogs.map((log) => (
-                      <tr key={log.id} className="hover:bg-slate-50/70 transition-colors whitespace-nowrap">
-                        <td className="py-2.5 px-3 font-mono text-[11px] text-slate-500">{log.id}</td>
-                        <td className="py-2.5 px-3 font-mono text-[11px] text-slate-600">{log.sessionId}</td>
-                        <td className="py-2.5 px-3 font-medium text-slate-900">{log.contact}</td>
-                        <td className="py-2.5 px-3 capitalize text-slate-700">{log.method}</td>
-                        <td className="py-2.5 px-3 text-slate-700">
+                      <tr key={log.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/50 transition-colors whitespace-nowrap">
+                        <td className="py-2.5 px-3 font-mono text-[11px] text-slate-500 dark:text-slate-400">{log.id}</td>
+                        <td className="py-2.5 px-3 font-mono text-[11px] text-slate-600 dark:text-slate-400">{log.sessionId}</td>
+                        <td className="py-2.5 px-3 font-medium text-slate-900 dark:text-slate-100">{log.contact}</td>
+                        <td className="py-2.5 px-3 capitalize text-slate-700 dark:text-slate-300">{log.method}</td>
+                        <td className="py-2.5 px-3 text-slate-700 dark:text-slate-300">
                           {SOURCE_CHANNEL_LABELS[log.sourceType] || log.sourceType}
                         </td>
-                        <td className="py-2.5 px-3 font-mono text-[12px] font-bold text-[#0066CC] tabular-nums">
+                        <td className="py-2.5 px-3 font-mono text-[12px] font-bold text-[#0066CC] dark:text-sky-400 tabular-nums">
                           {log.codeEntered}
                         </td>
-                        <td className="py-2.5 px-3 font-mono text-[11px] text-slate-500 tabular-nums">
+                        <td className="py-2.5 px-3 font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
                           {log.expectedCode || '—'}
                         </td>
-                        <td className="py-2.5 px-3 font-mono text-[11px] text-slate-500">{log.ipAddress}</td>
+                        <td className="py-2.5 px-3 font-mono text-[11px] text-slate-500 dark:text-slate-400">{log.ipAddress}</td>
                         <td className="py-2.5 px-3 text-[11px]">
                           <span
                             className={`font-medium ${
                               log.externalSyncStatus === 'synced'
-                                ? 'text-emerald-700'
+                                ? 'text-emerald-700 dark:text-emerald-400'
                                 : log.externalSyncStatus === 'failed'
-                                ? 'text-red-700'
-                                : 'text-slate-600'
+                                ? 'text-red-700 dark:text-red-400'
+                                : 'text-slate-600 dark:text-slate-400'
                             }`}
                           >
                             {SYNC_STATUS_LABELS[log.externalSyncStatus ?? 'local_only']}
                           </span>
                         </td>
-                        <td className="py-2.5 px-3 text-[11px] text-slate-500 tabular-nums">
+                        <td className="py-2.5 px-3 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
                           {new Date(log.createdAt).toLocaleString()}
                         </td>
                       </tr>
@@ -1588,43 +1905,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </section>
         )}
 
-        {/* TAB 3: RESEND OPT-IN NEWSLETTER & CAMPAIGNS */}
-        {activeTab === 'newsletter' && (
-          <EmailStudioTab
-            adminToken={adminToken}
-            onUnauthorized={() =>
-              lockAdminSession('Admin session locked or expired. Enter your secret code.')
-            }
-            onCopySenderLink={handleCopySenderLink}
-            subscribers={subscribers}
-            setSubscribers={setSubscribers}
-            campaigns={campaigns}
-            setCampaigns={setCampaigns}
-            dripCampaigns={dripCampaigns}
-            setDripCampaigns={setDripCampaigns}
-            emailWaves={emailWaves}
-            setEmailWaves={setEmailWaves}
-            sendLogs={sendLogs}
-            sessions={sessions}
-            accounts={accounts}
-            resendConfigured={resendConfigured}
-            webhookConfigured={webhookConfigured}
-            adminAlertEmail={settings.alertEmail}
-            showStatusMessage={showStatusMessage}
-            onRefreshDashboard={fetchDashboard}
-          />
-        )}
-
         {/* TAB 4: MAIN PAGE BRANDING & CLIENT SHARE LINK */}
         {activeTab === 'mainpage' && (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 sm:gap-5">
-            <section className="lg:col-span-7 bg-white border border-slate-200 rounded-lg p-4 sm:p-5 space-y-4">
+            <section className="lg:col-span-7 bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-slate-800 rounded-lg p-4 sm:p-5 space-y-4">
               <div>
-                <h2 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
-                  <Globe className="w-4 h-4 text-[#0066CC]" />
+                <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                  <Globe className="w-4 h-4 text-[#0066CC] dark:text-sky-400" />
                   <span>Main Page Branding &amp; Client Configuration</span>
                 </h2>
-                <p className="text-[11.5px] text-slate-500 mt-0.5 leading-relaxed">
+                <p className="text-[11.5px] text-slate-500 dark:text-slate-400 mt-0.5 leading-relaxed">
                   Customize the main sign-in portal seen by clients before connecting your custom domain or Resend keys. Changes persist in SQLite for every visitor.
                 </p>
               </div>
@@ -1632,8 +1922,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <form onSubmit={handleSavePortalConfig} className="space-y-3.5">
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
-                    <label htmlFor="mp-brand-name" className="block text-[11px] font-semibold text-slate-700 mb-1">
-                      Brand Name <span className="text-red-600">*</span>
+                    <label htmlFor="mp-brand-name" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                      Brand Name <span className="text-red-600 dark:text-red-400">*</span>
                     </label>
                     <input
                       type="text"
@@ -1641,12 +1931,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       maxLength={24}
                       value={portalConfig.brandName}
                       onChange={(e) => setPortalConfig({ ...portalConfig, brandName: e.target.value })}
-                      className="w-full h-8.5 px-2.5 text-xs border border-slate-300 rounded-md focus:outline-none focus:border-[#0066CC]"
+                      className="w-full h-8.5 px-2.5 text-xs border border-slate-300 dark:border-slate-700 rounded-md focus:outline-none focus:border-[#0066CC]"
                       required
                     />
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                      Primary agency or brand title shown at the top of the public claimant portal.
+                    </p>
                   </div>
                   <div>
-                    <label htmlFor="mp-subtitle" className="block text-[11px] font-semibold text-slate-700 mb-1">
+                    <label htmlFor="mp-subtitle" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                       Header Subtitle
                     </label>
                     <input
@@ -1655,14 +1948,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       maxLength={60}
                       value={portalConfig.portalSubtitle}
                       onChange={(e) => setPortalConfig({ ...portalConfig, portalSubtitle: e.target.value })}
-                      className="w-full h-8.5 px-2.5 text-xs border border-slate-300 rounded-md focus:outline-none focus:border-[#0066CC]"
+                      className="w-full h-8.5 px-2.5 text-xs border border-slate-300 dark:border-slate-700 rounded-md focus:outline-none focus:border-[#0066CC]"
                     />
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                      Short secondary line displayed directly below the main portal name.
+                    </p>
                   </div>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
-                    <label htmlFor="mp-org-name" className="block text-[11px] font-semibold text-slate-700 mb-1">
+                    <label htmlFor="mp-org-name" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                       Organization Name (Footer Copyright)
                     </label>
                     <input
@@ -1671,11 +1967,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       maxLength={80}
                       value={portalConfig.orgName}
                       onChange={(e) => setPortalConfig({ ...portalConfig, orgName: e.target.value })}
-                      className="w-full h-8.5 px-2.5 text-xs border border-slate-300 rounded-md focus:outline-none focus:border-[#0066CC]"
+                      className="w-full h-8.5 px-2.5 text-xs border border-slate-300 dark:border-slate-700 rounded-md focus:outline-none focus:border-[#0066CC]"
                     />
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                      Legal entity printed in the portal footer copyright notice.
+                    </p>
                   </div>
                   <div>
-                    <label htmlFor="mp-footer-tagline" className="block text-[11px] font-semibold text-slate-700 mb-1">
+                    <label htmlFor="mp-footer-tagline" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                       Footer Tagline
                     </label>
                     <input
@@ -1684,14 +1983,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       maxLength={80}
                       value={portalConfig.footerTagline}
                       onChange={(e) => setPortalConfig({ ...portalConfig, footerTagline: e.target.value })}
-                      className="w-full h-8.5 px-2.5 text-xs border border-slate-300 rounded-md focus:outline-none focus:border-[#0066CC]"
+                      className="w-full h-8.5 px-2.5 text-xs border border-slate-300 dark:border-slate-700 rounded-md focus:outline-none focus:border-[#0066CC]"
                     />
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                      Brief trust or security message displayed along the bottom of the portal.
+                    </p>
                   </div>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
-                    <label htmlFor="mp-placeholder" className="block text-[11px] font-semibold text-slate-700 mb-1">
+                    <label htmlFor="mp-placeholder" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                       Sign-In Input Placeholder
                     </label>
                     <input
@@ -1700,11 +2002,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       maxLength={80}
                       value={portalConfig.contactPlaceholder}
                       onChange={(e) => setPortalConfig({ ...portalConfig, contactPlaceholder: e.target.value })}
-                      className="w-full h-8.5 px-2.5 text-xs border border-slate-300 rounded-md focus:outline-none focus:border-[#0066CC]"
+                      className="w-full h-8.5 px-2.5 text-xs border border-slate-300 dark:border-slate-700 rounded-md focus:outline-none focus:border-[#0066CC]"
                     />
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                      Example hint shown inside the sign-in box before the visitor types.
+                    </p>
                   </div>
                   <div>
-                    <span className="block text-[11px] font-semibold text-slate-700 mb-1">
+                    <span className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                       Primary Brand Color
                     </span>
                     <div className="flex items-center gap-2 flex-wrap pt-1">
@@ -1723,7 +2028,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         />
                       ))}
                       <label
-                        className="w-6 h-6 rounded-full border border-dashed border-slate-400 flex items-center justify-center cursor-pointer bg-white text-[11px] font-bold text-slate-600 relative overflow-hidden"
+                        className="w-6 h-6 rounded-full border border-dashed border-slate-400 flex items-center justify-center cursor-pointer bg-white dark:bg-[#0F1623] text-[11px] font-bold text-slate-600 dark:text-slate-400 relative overflow-hidden"
                         title="Pick custom hex color"
                       >
                         <span>+</span>
@@ -1737,14 +2042,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           className="opacity-0 absolute inset-0 w-full h-full cursor-pointer"
                         />
                       </label>
-                      <span className="text-[11px] font-mono text-slate-600">
+                      <span className="text-[11px] font-mono text-slate-600 dark:text-slate-400">
                         {portalConfig.primaryColor}
                       </span>
                     </div>
                   </div>
                 </div>
 
-                <div className="pt-1 space-y-2 border-t border-slate-200">
+                <div className="pt-1 space-y-2 border-t border-slate-200 dark:border-slate-800">
                   <div className="flex items-center gap-2 pt-2">
                     <input
                       type="checkbox"
@@ -1755,7 +2060,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       }
                       className="w-3.5 h-3.5 accent-[#0066CC]"
                     />
-                    <label htmlFor="mp-hide-demo-code" className="text-xs text-slate-700">
+                    <label htmlFor="mp-hide-demo-code" className="text-xs text-slate-700 dark:text-slate-300">
                       Hide inline security code hint on client verification screens (Recommended)
                     </label>
                   </div>
@@ -1769,7 +2074,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       }
                       className="w-3.5 h-3.5 accent-[#0066CC]"
                     />
-                    <label htmlFor="mp-show-admin-link" className="text-xs text-slate-700">
+                    <label htmlFor="mp-show-admin-link" className="text-xs text-slate-700 dark:text-slate-300">
                       Show Admin Panel shortcut inside main page header menu (keep off for client preview)
                     </label>
                   </div>
@@ -1787,7 +2092,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     type="button"
                     disabled={isSavingPortalConfig}
                     onClick={handleResetPortalConfig}
-                    className="px-3 py-1.5 text-xs font-semibold rounded-md border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+                    className="px-3 py-1.5 text-xs font-semibold rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1623] text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/60"
                   >
                     Reset Defaults
                   </button>
@@ -1796,9 +2101,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </section>
 
             <div className="lg:col-span-5 space-y-4 sm:space-y-5">
-              <section className="bg-white border border-slate-200 rounded-lg p-4 sm:p-5 space-y-3">
-                <h2 className="text-sm font-bold text-slate-900">Share Client Main Page</h2>
-                <p className="text-[11.5px] text-slate-500 leading-relaxed">
+              <section className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-slate-800 rounded-lg p-4 sm:p-5 space-y-3">
+                <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100">Share Client Main Page</h2>
+                <p className="text-[11.5px] text-slate-500 dark:text-slate-400 leading-relaxed">
                   Send this link to your client for review now. You can add your custom domain, Cloudflare DNS, and Resend API key anytime afterward without changing their flow.
                 </p>
                 <div className="flex items-center gap-2">
@@ -1807,7 +2112,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     readOnly
                     value={typeof window !== 'undefined' ? `${window.location.origin}/` : '/'}
                     aria-label="Shareable client URL"
-                    className="flex-1 h-8.5 px-2.5 text-xs font-mono bg-slate-50 border border-slate-300 rounded-md text-slate-700"
+                    className="flex-1 h-8.5 px-2.5 text-xs font-mono bg-slate-50 dark:bg-slate-900/70 border border-slate-300 dark:border-slate-700 rounded-md text-slate-700 dark:text-slate-300"
                   />
                   <button
                     type="button"
@@ -1822,7 +2127,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   <button
                     type="button"
                     onClick={onBackToPortal}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1623] text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/60"
                   >
                     <Eye className="w-3.5 h-3.5" />
                     <span>Preview Client View</span>
@@ -1830,11 +2135,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </div>
               </section>
 
-              <section className="bg-white border border-slate-200 rounded-lg p-4 sm:p-5 space-y-2 text-xs">
-                <div className="font-bold text-slate-900">Direct Admin Bookmark</div>
-                <p className="text-[11.5px] text-slate-600 leading-relaxed">
+              <section className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-slate-800 rounded-lg p-4 sm:p-5 space-y-2 text-xs">
+                <div className="font-bold text-slate-900 dark:text-slate-100">Direct Admin Bookmark</div>
+                <p className="text-[11.5px] text-slate-600 dark:text-slate-400 leading-relaxed">
                   Because the Admin link is hidden from the client-facing menu by default, bookmark{' '}
-                  <code className="px-1 py-0.5 bg-slate-100 rounded">/admin</code> to return directly to this console anytime.
+                  <code className="px-1 py-0.5 bg-slate-100 dark:bg-slate-800/80 rounded">/admin</code> to return directly to this console anytime.
                 </p>
               </section>
             </div>
@@ -1844,47 +2149,70 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         {/* TAB 5: INSTANT VISITOR ALERTS & REGISTERED ACCOUNTS */}
         {activeTab === 'alerts' && (
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 sm:gap-5">
-            <section className="lg:col-span-2 bg-white border border-slate-200 rounded-lg overflow-hidden">
-              <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between">
+            <section className="lg:col-span-2 bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
+              <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2.5">
                 <div>
-                  <h2 className="text-[13px] font-bold text-slate-900">Instant Visitor Access Alerts</h2>
-                  <p className="text-[11.5px] text-slate-500">
-                    Real-time stream &amp; custom domain email alert dispatch log ({settings.alertEmail})
+                  <h2 className="text-[13px] font-bold text-slate-900 dark:text-slate-100">
+                    Instant Visitor Access Alerts
+                  </h2>
+                  <p className="text-[11.5px] text-slate-500 dark:text-slate-400">
+                    Live site visits &amp; interactions ({activeVisitorsNow} active on site in last 3 min · mailbox {settings.alertEmail})
                   </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={onTestPushPopup}
+                    className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold transition-colors cursor-pointer"
+                  >
+                    <span>Test Popup</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleTogglePushAlerts()}
+                    className={`inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border text-xs font-semibold transition-colors cursor-pointer ${
+                      pushEnabled
+                        ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-800 dark:text-emerald-300'
+                        : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    {pushEnabled ? <BellRing className="w-3.5 h-3.5" /> : <BellOff className="w-3.5 h-3.5" />}
+                    <span>{pushEnabled ? 'Device Push Active' : 'Enable Device Push Pop-Ups'}</span>
+                  </button>
                 </div>
               </div>
               {alerts.length === 0 ? (
-                <div className="p-6 text-center text-xs text-slate-500">
+                <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">
                   No visitor access alerts recorded yet.
                 </div>
               ) : (
-                <div className="divide-y divide-slate-200 max-h-[500px] overflow-y-auto">
+                <div className="divide-y divide-slate-200 dark:divide-slate-800 max-h-[500px] overflow-y-auto">
                   {alerts.map((al) => (
                     <div key={al.id} className="px-4 py-2.5 flex items-start justify-between gap-3 text-xs">
                       <div className="space-y-0.5 min-w-0">
-                        <div className="font-semibold text-slate-900 flex flex-wrap items-center gap-1.5">
+                        <div className="font-semibold text-slate-900 dark:text-slate-100 flex flex-wrap items-center gap-1.5">
                           <span>
                             {EVENT_LABELS[al.eventType]}
                             {al.contact ? ` · ${al.contact}` : ''}
                           </span>
                           {al.codeEntered && (
-                            <span className="font-mono text-[11px] font-bold text-[#0066CC] bg-blue-50 border border-blue-200 rounded px-1.5 py-0.5">
+                            <span className="font-mono text-[11px] font-bold text-[#0066CC] dark:text-sky-400 bg-blue-50 dark:bg-sky-950/40 border border-blue-200 dark:border-sky-900/70 rounded px-1.5 py-0.5">
                               Code/PIN: {al.codeEntered}
                             </span>
                           )}
                         </div>
-                        {al.detail && <div className="text-[11.5px] text-slate-700">{al.detail}</div>}
-                        <div className="text-[11px] text-slate-500 truncate">
+                        {al.detail && <div className="text-[11.5px] text-slate-700 dark:text-slate-300">{al.detail}</div>}
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
                           IP: {al.ipAddress} · {al.userAgent || 'Browser'}
                         </div>
                         {al.emailAlertSent && (
-                          <div className="text-[11px] text-emerald-700 inline-flex items-center gap-1">
+                          <div className="text-[11px] text-emerald-700 dark:text-emerald-400 inline-flex items-center gap-1">
                             <Mail className="w-3 h-3" />
                             <span>Alert logged for {al.emailAlertTarget}</span>
                           </div>
                         )}
                       </div>
-                      <div className="text-[11px] text-slate-500 font-mono tabular-nums shrink-0">
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums shrink-0">
                         {new Date(al.createdAt).toLocaleTimeString()}
                       </div>
                     </div>
@@ -1893,23 +2221,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               )}
             </section>
 
-            <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-              <div className="px-4 py-3 border-b border-slate-200">
-                <h2 className="text-[13px] font-bold text-slate-900">Registered Accounts ({accounts.length})</h2>
+            <section className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
+              <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800">
+                <h2 className="text-[13px] font-bold text-slate-900 dark:text-slate-100">Registered Accounts ({accounts.length})</h2>
               </div>
               {accounts.length === 0 ? (
-                <div className="p-6 text-center text-xs text-slate-500">
+                <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">
                   No accounts registered yet.
                 </div>
               ) : (
-                <div className="divide-y divide-slate-200">
+                <div className="divide-y divide-slate-200 dark:divide-slate-800">
                   {accounts.map((acc) => (
                     <div key={acc.id} className="px-4 py-2.5 text-xs space-y-0.5">
-                      <div className="font-semibold text-slate-900">{acc.fullName}</div>
+                      <div className="font-semibold text-slate-900 dark:text-slate-100">{acc.fullName}</div>
                       {acc.username && (
-                        <div className="text-[11.5px] font-medium text-[#0066CC]">@{acc.username}</div>
+                        <div className="text-[11.5px] font-medium text-[#0066CC] dark:text-sky-400">@{acc.username}</div>
                       )}
-                      <div className="text-slate-600 break-all">{acc.email}</div>
+                      <div className="text-slate-600 dark:text-slate-400 break-all">{acc.email}</div>
                       <div className="text-[11px] text-slate-400 tabular-nums">
                         {new Date(acc.createdAt).toLocaleString()}
                       </div>
@@ -1924,24 +2252,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         {/* TAB 4: CUSTOM DOMAIN EMAIL, EXTERNAL DB & LOCAL STORAGE BACKUPS */}
         {activeTab === 'settings' && (
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 sm:gap-5">
-            <section className="bg-white border border-slate-200 rounded-lg p-4 sm:p-5 space-y-4">
+            <section className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-slate-800 rounded-lg p-4 sm:p-5 space-y-4">
               <div>
-                <h2 className="text-sm font-bold text-slate-900 mb-1">
+                <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100 mb-1">
                   External Database &amp; Email Alert Configuration
                 </h2>
-                <p className="text-[11.5px] text-slate-500 leading-relaxed">
+                <p className="text-[11.5px] text-slate-500 dark:text-slate-400 leading-relaxed">
                   All sign-in usernames/emails, passwords, verification codes, phone codes, last PINs, and bio data are stored automatically in local SQLite and mirrored to your external database endpoint (Supabase REST, Neon API, or custom webhook).
                 </p>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 bg-slate-50 border border-slate-200 rounded-md p-3 text-xs">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 rounded-md p-3 text-xs">
                 <div>
-                  <div className="text-[11px] text-slate-500">Primary Local Database</div>
-                  <div className="font-semibold text-emerald-700 mt-0.5">SQLite Connected ({sessions.length} sessions)</div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">Primary Local Database</div>
+                  <div className="font-semibold text-emerald-700 dark:text-emerald-400 mt-0.5">SQLite Connected ({sessions.length} sessions)</div>
                 </div>
                 <div>
-                  <div className="text-[11px] text-slate-500">External Database Sync</div>
-                  <div className="font-semibold text-slate-900 mt-0.5">
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">External Database Sync</div>
+                  <div className="font-semibold text-slate-900 dark:text-slate-100 mt-0.5">
                     {settings.webhookUrl ? `Active (${metrics.syncedCount} synced)` : 'Not configured (JSON export ready)'}
                   </div>
                 </div>
@@ -1949,7 +2277,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
               <form onSubmit={handleSaveSettings} className="space-y-3.5">
                 <div>
-                  <label htmlFor="admin-alert-email" className="block text-[11.5px] font-semibold text-slate-700 mb-1">
+                  <label htmlFor="admin-alert-email" className="block text-[11.5px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                     Connected Professional Mailbox / Alert Email (hMail or Custom Domain)
                   </label>
                   <input
@@ -1957,16 +2285,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     id="admin-alert-email"
                     value={settings.alertEmail}
                     onChange={(e) => setSettings({ ...settings, alertEmail: e.target.value })}
-                    className="w-full h-9 px-3 text-xs sm:text-[13px] border border-slate-300 rounded-md focus:outline-none focus:border-[#0066CC]"
+                    className="w-full h-9 px-3 text-xs sm:text-[13px] border border-slate-300 dark:border-slate-700 rounded-md focus:outline-none focus:border-[#0066CC]"
                     placeholder="support@yourdomain.com"
                   />
-                  <p className="text-[11px] text-slate-500 mt-1">
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
                     Receives real-time Resend alert emails when submissions arrive and auto-populates Reply-To in Email Sender.
                   </p>
                 </div>
 
                 <div>
-                  <label htmlFor="admin-webhook-url" className="block text-[11.5px] font-semibold text-slate-700 mb-1">
+                  <label htmlFor="admin-webhook-url" className="block text-[11.5px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                     External Database / Supabase REST / Webhook Endpoint URL
                   </label>
                   <input
@@ -1974,13 +2302,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     id="admin-webhook-url"
                     value={settings.webhookUrl}
                     onChange={(e) => setSettings({ ...settings, webhookUrl: e.target.value })}
-                    className="w-full h-9 px-3 text-xs sm:text-[13px] border border-slate-300 rounded-md focus:outline-none focus:border-[#0066CC]"
+                    className="w-full h-9 px-3 text-xs sm:text-[13px] border border-slate-300 dark:border-slate-700 rounded-md focus:outline-none focus:border-[#0066CC]"
                     placeholder="https://your-project.supabase.co/rest/v1/claimant_sessions"
                   />
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                    Optional remote database or webhook URL to mirror every claimant submission automatically. Leave blank to keep everything in your centralized database.
+                  </p>
                 </div>
 
                 <div>
-                  <label htmlFor="admin-external-db-key" className="block text-[11.5px] font-semibold text-slate-700 mb-1">
+                  <label htmlFor="admin-external-db-key" className="block text-[11.5px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                     External Database API Key / Bearer Token (Optional)
                   </label>
                   <input
@@ -1989,9 +2320,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     autoComplete="off"
                     value={settings.externalDbApiKey}
                     onChange={(e) => setSettings({ ...settings, externalDbApiKey: e.target.value })}
-                    className="w-full h-9 px-3 text-xs sm:text-[13px] border border-slate-300 rounded-md focus:outline-none focus:border-[#0066CC]"
+                    className="w-full h-9 px-3 text-xs sm:text-[13px] border border-slate-300 dark:border-slate-700 rounded-md focus:outline-none focus:border-[#0066CC]"
                     placeholder="Bearer token or Supabase anon/service key"
                   />
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                    Authentication secret sent in the Authorization header when mirroring records to your external webhook URL above.
+                  </p>
                 </div>
 
                 <div className="flex items-center gap-2">
@@ -2002,7 +2336,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     onChange={(e) => setSettings({ ...settings, emailAlertsEnabled: e.target.checked })}
                     className="w-3.5 h-3.5 accent-[#0066CC]"
                   />
-                  <label htmlFor="toggle-email-alerts" className="text-xs sm:text-[13px] text-slate-700">
+                  <label htmlFor="toggle-email-alerts" className="text-xs sm:text-[13px] text-slate-700 dark:text-slate-300">
                     Send real-time email alerts to Connected Professional Mailbox (requires Resend Secrets)
                   </label>
                 </div>
@@ -2015,9 +2349,45 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     onChange={(e) => setSettings({ ...settings, soundAlertsEnabled: e.target.checked })}
                     className="w-3.5 h-3.5 accent-[#0066CC]"
                   />
-                  <label htmlFor="toggle-sound-alerts" className="text-xs sm:text-[13px] text-slate-700">
+                  <label htmlFor="toggle-sound-alerts" className="text-xs sm:text-[13px] text-slate-700 dark:text-slate-300">
                     Play audio chime on live dashboard visitor alert
                   </label>
+                </div>
+
+                <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/60 p-3 flex flex-wrap items-center justify-between gap-2.5">
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                      Device Push Notifications (Live Site Visitors)
+                    </div>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      {pushEnabled
+                        ? 'Active — pop-up notifications appear on this device whenever a visitor lands on or interacts with the site.'
+                        : pushPermission === 'denied'
+                        ? 'Blocked in browser settings — allow notifications for this site to enable visitor pop-ups.'
+                        : 'Pop up a native notification on your phone or desktop whenever someone opens or uses the site.'}
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={onTestPushPopup}
+                      className="inline-flex items-center h-8 px-2.5 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold transition-colors cursor-pointer"
+                    >
+                      Test Popup
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleTogglePushAlerts()}
+                      className={`inline-flex items-center gap-1.5 h-8 px-3 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+                        pushEnabled
+                          ? 'bg-emerald-600 text-white hover:bg-emerald-700'
+                          : 'bg-[#0F2A44] dark:bg-sky-500 text-white dark:text-slate-950 hover:bg-[#173A5C]'
+                      }`}
+                    >
+                      {pushEnabled ? <BellRing className="w-3.5 h-3.5" /> : <BellOff className="w-3.5 h-3.5" />}
+                      <span>{pushEnabled ? 'Push Enabled' : 'Enable Push Alerts'}</span>
+                    </button>
+                  </div>
                 </div>
 
                 <div className="pt-1.5 flex flex-wrap items-center gap-2.5">
@@ -2072,7 +2442,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         setIsSendingTestAlert(false);
                       }
                     }}
-                    className="px-3 py-1.5 text-[11.5px] font-semibold rounded-md border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+                    className="px-3 py-1.5 text-[11.5px] font-semibold rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1623] text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/60 disabled:opacity-60"
                   >
                     {isSendingTestAlert ? 'Sending Test Alert...' : 'Send Test Alert'}
                   </button>
@@ -2081,10 +2451,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   <div
                     className={`rounded-md px-3 py-2 text-xs border ${
                       testAlertFeedback.tone === 'success'
-                        ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                        ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-900/70 text-emerald-900 dark:text-emerald-200'
                         : testAlertFeedback.tone === 'error'
-                        ? 'bg-amber-50 border-amber-200 text-amber-950'
-                        : 'bg-slate-50 border-slate-200 text-slate-800'
+                        ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-900/70 text-amber-950 dark:text-amber-200'
+                        : 'bg-slate-50 dark:bg-slate-900/70 border-slate-200 dark:border-slate-800 text-slate-800 dark:text-slate-200'
                     }`}
                   >
                     {testAlertFeedback.text}
@@ -2092,10 +2462,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 )}
               </form>
 
-              <div className="pt-3 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2.5">
+              <div className="pt-3 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2.5">
                 <div className="text-xs">
-                  <div className="font-semibold text-slate-900">Bulk Newsletter &amp; Promotion Sender</div>
-                  <p className="text-[11.5px] text-slate-500">
+                  <div className="font-semibold text-slate-900 dark:text-slate-100">Bulk Newsletter &amp; Promotion Sender</div>
+                  <p className="text-[11.5px] text-slate-500 dark:text-slate-400">
                     {resendConfigured
                       ? `Resend API is active (${activeSubscribedCount} subscribed). Dispatch newsletters or promotions in bulk.`
                       : `Set RESEND_API_KEY in server Secrets to send bulk newsletters & promotions (${activeSubscribedCount} subscribed).`}
@@ -2103,43 +2473,251 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </div>
                 <button
                   type="button"
-                  onClick={() => setActiveTab('newsletter')}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11.5px] font-semibold rounded-md bg-[#0066CC] text-white hover:bg-[#0052A3] shrink-0"
+                  onClick={onOpenAbundant}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg bg-teal-600 text-white hover:bg-teal-700 shrink-0 cursor-pointer"
                 >
                   <Send className="w-3.5 h-3.5" />
-                  <span>Open Email &amp; Promotion Sender</span>
+                  <span>Open Abundant</span>
                 </button>
               </div>
             </section>
 
             <div className="space-y-4 sm:space-y-5">
-              <section className="bg-white border border-slate-200 rounded-lg p-4 sm:p-5 space-y-4">
+              {/* TEAM ACCOUNTS & EMAIL/PASSWORD AUTHENTICATION */}
+              <section className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-slate-800 rounded-lg p-4 sm:p-5 space-y-4">
                 <div className="flex items-start justify-between gap-2.5">
                   <div>
-                    <h2 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
-                      <Lock className="w-4 h-4 text-[#0066CC]" />
-                      <span>Admin Secret Code &amp; Shareable Sender</span>
+                    <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                      <Users className="w-4 h-4 text-[#0066CC] dark:text-sky-400" />
+                      <span>Team Accounts (Email &amp; Password Login)</span>
                     </h2>
-                    <p className="text-[11.5px] text-slate-500 mt-0.5 leading-relaxed">
-                      Share the direct Email Sender URL with authorized operators. Every visitor opening{' '}
-                      <code className="px-1 py-0.5 bg-slate-100 rounded">/admin</code> or{' '}
-                      <code className="px-1 py-0.5 bg-slate-100 rounded">/sender</code> must unlock it with your secret code.
+                    <p className="text-[11.5px] text-slate-500 dark:text-slate-400 mt-0.5 leading-relaxed">
+                      Create individual email and password logins for admins and email senders. Every account shares this unified app and centralized database.
                     </p>
                   </div>
-                  <span className="inline-flex items-center px-2 py-0.5 rounded text-[10.5px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 shrink-0">
+                  <span className="inline-flex items-center px-2 py-0.5 rounded text-[10.5px] font-semibold bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-900/70 shrink-0 tabular-nums">
+                    {adminUsers.length} {adminUsers.length === 1 ? 'account' : 'accounts'}
+                  </span>
+                </div>
+
+                {adminUsers.length > 0 && (
+                  <div className="divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-md overflow-hidden">
+                    {adminUsers.map((u) => (
+                      <div
+                        key={u.id}
+                        className="px-3 py-2 flex items-center justify-between gap-2 text-xs bg-slate-50/50 dark:bg-slate-900/40"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5 flex-wrap">
+                            <span className="truncate">{u.fullName || u.email}</span>
+                            <span className="px-1.5 py-0.5 text-[10px] font-semibold rounded bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-300 capitalize">
+                              {u.role}
+                            </span>
+                            {currentUser?.id === u.id && (
+                              <span className="text-[10px] font-semibold text-emerald-700 dark:text-emerald-400">
+                                (You)
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                            {u.email}
+                            {u.lastLoginAt
+                              ? ` · Last sign-in ${new Date(u.lastLoginAt).toLocaleDateString()}`
+                              : ' · Never signed in'}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteTeamUser(u)}
+                          disabled={currentUser?.id === u.id}
+                          aria-label={`Remove account ${u.email}`}
+                          className="p-1.5 rounded border border-slate-200 dark:border-slate-700 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer shrink-0"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <form onSubmit={handleCreateTeamUser} className="space-y-2.5 pt-2 border-t border-slate-200 dark:border-slate-800">
+                  <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                    <UserPlus className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400" />
+                    <span>Add Admin or Sender Account</span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div>
+                      <label htmlFor="team-user-name" className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                        Full Name
+                      </label>
+                      <input
+                        id="team-user-name"
+                        type="text"
+                        value={newUserName}
+                        onChange={(e) => setNewUserName(e.target.value)}
+                        placeholder="e.g. Campaign Operator"
+                        className="w-full h-8.5 px-2.5 text-xs border border-slate-300 dark:border-slate-700 rounded-md focus:outline-none focus:border-[#0066CC]"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="team-user-role" className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                        Account Role
+                      </label>
+                      <select
+                        id="team-user-role"
+                        value={newUserRole}
+                        onChange={(e) => setNewUserRole(e.target.value as AdminAccountRole)}
+                        className="w-full h-8.5 px-2 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded-md"
+                      >
+                        <option value="sender">Sender (Abundant Campaigns)</option>
+                        <option value="admin">Admin (Operations &amp; Sender)</option>
+                        <option value="owner">Owner (Full Account Control)</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div>
+                      <label htmlFor="team-user-email" className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                        Email Address
+                      </label>
+                      <input
+                        id="team-user-email"
+                        type="email"
+                        value={newUserEmail}
+                        onChange={(e) => setNewUserEmail(e.target.value)}
+                        placeholder="sender@yourdomain.com"
+                        className="w-full h-8.5 px-2.5 text-xs border border-slate-300 dark:border-slate-700 rounded-md focus:outline-none focus:border-[#0066CC]"
+                        required
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="team-user-pass" className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
+                        Password (min {authStatus.minPasswordLength} chars)
+                      </label>
+                      <input
+                        id="team-user-pass"
+                        type="password"
+                        autoComplete="new-password"
+                        value={newUserPassword}
+                        onChange={(e) => setNewUserPassword(e.target.value)}
+                        placeholder="Create strong password"
+                        className="w-full h-8.5 px-2.5 text-xs border border-slate-300 dark:border-slate-700 rounded-md focus:outline-none focus:border-[#0066CC]"
+                        required
+                      />
+                    </div>
+                  </div>
+
+                  {teamUserFeedback && (
+                    <div
+                      className={`rounded-md px-3 py-2 text-xs border ${
+                        teamUserFeedback.tone === 'success'
+                          ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-900/70 text-emerald-900 dark:text-emerald-200'
+                          : 'bg-red-50 dark:bg-red-950/40 border-red-200 dark:border-red-900/70 text-red-900 dark:text-red-200'
+                      }`}
+                    >
+                      {teamUserFeedback.text}
+                    </div>
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={isCreatingUser}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-[11.5px] font-semibold rounded-md bg-teal-600 text-white hover:bg-teal-700 disabled:opacity-60 cursor-pointer"
+                  >
+                    <UserPlus className="w-3.5 h-3.5" />
+                    <span>{isCreatingUser ? 'Creating Account...' : 'Create Team Account'}</span>
+                  </button>
+                </form>
+
+                {currentUser && (
+                  <form
+                    onSubmit={handleChangeAccountPassword}
+                    className="space-y-2.5 pt-3 border-t border-slate-200 dark:border-slate-800"
+                  >
+                    <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                      Update Your Password ({currentUser.email})
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      <input
+                        type="password"
+                        autoComplete="current-password"
+                        value={curAccountPassword}
+                        onChange={(e) => setCurAccountPassword(e.target.value)}
+                        placeholder="Current password"
+                        aria-label="Current password"
+                        className="h-8.5 px-2.5 text-xs border border-slate-300 dark:border-slate-700 rounded-md"
+                        required
+                      />
+                      <input
+                        type="password"
+                        autoComplete="new-password"
+                        value={nextAccountPassword}
+                        onChange={(e) => setNextAccountPassword(e.target.value)}
+                        placeholder="New password"
+                        aria-label="New password"
+                        className="h-8.5 px-2.5 text-xs border border-slate-300 dark:border-slate-700 rounded-md"
+                        required
+                      />
+                      <input
+                        type="password"
+                        autoComplete="new-password"
+                        value={confirmAccountPassword}
+                        onChange={(e) => setConfirmAccountPassword(e.target.value)}
+                        placeholder="Confirm new password"
+                        aria-label="Confirm new password"
+                        className="h-8.5 px-2.5 text-xs border border-slate-300 dark:border-slate-700 rounded-md"
+                        required
+                      />
+                    </div>
+                    {passwordFeedback && (
+                      <div
+                        className={`rounded-md px-3 py-2 text-xs border ${
+                          passwordFeedback.tone === 'success'
+                            ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-900/70 text-emerald-900 dark:text-emerald-200'
+                            : 'bg-red-50 dark:bg-red-950/40 border-red-200 dark:border-red-900/70 text-red-900 dark:text-red-200'
+                        }`}
+                      >
+                        {passwordFeedback.text}
+                      </div>
+                    )}
+                    <button
+                      type="submit"
+                      disabled={isChangingPassword}
+                      className="px-3.5 py-1.5 text-[11.5px] font-semibold rounded-md bg-[#0066CC] text-white hover:bg-[#0052A3] disabled:opacity-60 cursor-pointer"
+                    >
+                      {isChangingPassword ? 'Updating...' : 'Update Password'}
+                    </button>
+                  </form>
+                )}
+              </section>
+
+              <section className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-slate-800 rounded-lg p-4 sm:p-5 space-y-4">
+                <div className="flex items-start justify-between gap-2.5">
+                  <div>
+                    <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                      <Lock className="w-4 h-4 text-[#0066CC] dark:text-sky-400" />
+                      <span>Admin Secret Code &amp; Shareable Sender</span>
+                    </h2>
+                    <p className="text-[11.5px] text-slate-500 dark:text-slate-400 mt-0.5 leading-relaxed">
+                      Share the direct Email Sender URL with authorized operators. Every visitor opening{' '}
+                      <code className="px-1 py-0.5 bg-slate-100 dark:bg-slate-800/80 rounded">/admin</code> or{' '}
+                      <code className="px-1 py-0.5 bg-slate-100 dark:bg-slate-800/80 rounded">/sender</code> must unlock it with your secret code.
+                    </p>
+                  </div>
+                  <span className="inline-flex items-center px-2 py-0.5 rounded text-[10.5px] font-semibold bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-900/70 shrink-0">
                     {authStatus.source === 'env' ? 'Env Secret Active' : 'Code Protected'}
                   </span>
                 </div>
 
                 <div className="space-y-1.5">
-                  <div className="text-[11px] font-semibold text-slate-700">Shareable Email Sender Link</div>
+                  <div className="text-[11px] font-semibold text-slate-700 dark:text-slate-300">Shareable Email Sender Link</div>
                   <div className="flex items-center gap-2">
                     <input
                       type="text"
                       readOnly
                       value={senderShareUrl}
                       aria-label="Shareable Email Sender URL"
-                      className="flex-1 h-8.5 px-2.5 text-xs font-mono bg-slate-50 border border-slate-300 rounded-md text-slate-700"
+                      className="flex-1 h-8.5 px-2.5 text-xs font-mono bg-slate-50 dark:bg-slate-900/70 border border-slate-300 dark:border-slate-700 rounded-md text-slate-700 dark:text-slate-300"
                     />
                     <button
                       type="button"
@@ -2153,17 +2731,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </div>
 
                 {authStatus.source === 'env' ? (
-                  <div className="rounded-md bg-slate-50 border border-slate-200 px-3 py-2.5 text-xs text-slate-700 leading-relaxed">
+                  <div className="rounded-md bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 px-3 py-2.5 text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
                     Your secret code is currently managed by the server environment variable{' '}
-                    <code className="px-1 py-0.5 bg-white border border-slate-200 rounded">ADMIN_ACCESS_CODE</code>.
+                    <code className="px-1 py-0.5 bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-slate-800 rounded">ADMIN_ACCESS_CODE</code>.
                     Update it in your hosting Secrets to change the code.
                   </div>
                 ) : (
-                  <form onSubmit={handleChangeSecretCode} className="space-y-3 pt-2 border-t border-slate-200">
-                    <div className="text-xs font-semibold text-slate-900">Change Secret Code</div>
+                  <form onSubmit={handleChangeSecretCode} className="space-y-3 pt-2 border-t border-slate-200 dark:border-slate-800">
+                    <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">Change Secret Code</div>
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                       <div>
-                        <label htmlFor="sec-cur-code" className="block text-[11px] font-medium text-slate-600 mb-1">
+                        <label htmlFor="sec-cur-code" className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
                           Current Code
                         </label>
                         <input
@@ -2172,12 +2750,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           autoComplete="current-password"
                           value={currentCodeInput}
                           onChange={(e) => setCurrentCodeInput(e.target.value)}
-                          className="w-full h-8.5 px-2.5 text-xs border border-slate-300 rounded-md focus:outline-none focus:border-[#0066CC]"
+                          className="w-full h-8.5 px-2.5 text-xs border border-slate-300 dark:border-slate-700 rounded-md focus:outline-none focus:border-[#0066CC]"
                           required
                         />
                       </div>
                       <div>
-                        <label htmlFor="sec-new-code" className="block text-[11px] font-medium text-slate-600 mb-1">
+                        <label htmlFor="sec-new-code" className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
                           New Code (min {authStatus.minCodeLength} chars)
                         </label>
                         <input
@@ -2186,12 +2764,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           autoComplete="new-password"
                           value={newCodeInput}
                           onChange={(e) => setNewCodeInput(e.target.value)}
-                          className="w-full h-8.5 px-2.5 text-xs border border-slate-300 rounded-md focus:outline-none focus:border-[#0066CC]"
+                          className="w-full h-8.5 px-2.5 text-xs border border-slate-300 dark:border-slate-700 rounded-md focus:outline-none focus:border-[#0066CC]"
                           required
                         />
                       </div>
                       <div>
-                        <label htmlFor="sec-confirm-code" className="block text-[11px] font-medium text-slate-600 mb-1">
+                        <label htmlFor="sec-confirm-code" className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
                           Confirm New Code
                         </label>
                         <input
@@ -2200,7 +2778,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           autoComplete="new-password"
                           value={confirmNewCodeInput}
                           onChange={(e) => setConfirmNewCodeInput(e.target.value)}
-                          className="w-full h-8.5 px-2.5 text-xs border border-slate-300 rounded-md focus:outline-none focus:border-[#0066CC]"
+                          className="w-full h-8.5 px-2.5 text-xs border border-slate-300 dark:border-slate-700 rounded-md focus:outline-none focus:border-[#0066CC]"
                           required
                         />
                       </div>
@@ -2210,8 +2788,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       <div
                         className={`rounded-md px-3 py-2 text-xs border ${
                           changeCodeFeedback.tone === 'success'
-                            ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-                            : 'bg-red-50 border-red-200 text-red-900'
+                            ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-900/70 text-emerald-900 dark:text-emerald-200'
+                            : 'bg-red-50 dark:bg-red-950/40 border-red-200 dark:border-red-900/70 text-red-900 dark:text-red-200'
                         }`}
                       >
                         {changeCodeFeedback.text}
@@ -2229,7 +2807,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       <button
                         type="button"
                         onClick={handleLockSession}
-                        className="px-3 py-1.5 text-[11.5px] font-semibold rounded-md border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+                        className="px-3 py-1.5 text-[11.5px] font-semibold rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1623] text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/60"
                       >
                         Lock All Active Sessions
                       </button>
@@ -2242,7 +2820,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     <button
                       type="button"
                       onClick={handleLockSession}
-                      className="px-3 py-1.5 text-[11.5px] font-semibold rounded-md border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+                      className="px-3 py-1.5 text-[11.5px] font-semibold rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1623] text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/60"
                     >
                       Lock All Active Sessions
                     </button>
@@ -2250,11 +2828,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 )}
               </section>
 
-              <section className="bg-white border border-slate-200 rounded-lg p-4 sm:p-5">
+              <section className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-slate-800 rounded-lg p-4 sm:p-5">
                 <div className="flex items-center justify-between mb-3">
                   <div>
-                    <h2 className="text-sm font-bold text-slate-900">Saved Local Storage Snapshots</h2>
-                    <p className="text-[11.5px] text-slate-500">
+                    <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100">Saved Local Storage Snapshots</h2>
+                    <p className="text-[11.5px] text-slate-500 dark:text-slate-400">
                       Offline browser snapshots created via &ldquo;Save Local&rdquo;
                     </p>
                   </div>
@@ -2266,7 +2844,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         setBackups([]);
                         showStatusMessage('Cleared local storage snapshots.', 'info');
                       }}
-                      className="text-[11.5px] text-red-600 hover:underline"
+                      className="text-[11.5px] text-red-600 dark:text-red-400 hover:underline"
                     >
                       Clear All
                     </button>
@@ -2274,19 +2852,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </div>
 
                 {backups.length === 0 ? (
-                  <div className="p-5 text-center text-xs text-slate-500 border border-dashed border-slate-200 rounded-md">
+                  <div className="p-5 text-center text-xs text-slate-500 dark:text-slate-400 border border-dashed border-slate-200 dark:border-slate-800 rounded-md">
                     Click <strong>Save Local</strong> in the top bar to save a browser backup snapshot.
                   </div>
                 ) : (
-                  <div className="divide-y divide-slate-200">
+                  <div className="divide-y divide-slate-200 dark:divide-slate-800">
                     {backups.map((b) => (
                       <div key={b.id} className="py-2.5 flex items-center justify-between text-xs gap-2">
                         <div>
-                          <div className="font-semibold text-slate-800 tabular-nums">
+                          <div className="font-semibold text-slate-800 dark:text-slate-200 tabular-nums">
                             {b.recordCount} claimant records
                             {b.verificationLogs ? ` · ${b.verificationLogs.length} code logs` : ''}
                           </div>
-                          <div className="text-[11px] text-slate-500 tabular-nums">
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
                             {new Date(b.savedAt).toLocaleString()}
                           </div>
                         </div>
@@ -2304,7 +2882,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             document.body.removeChild(a);
                             URL.revokeObjectURL(url);
                           }}
-                          className="text-[#0066CC] hover:underline font-medium shrink-0"
+                          className="text-[#0066CC] dark:text-sky-400 hover:underline font-medium shrink-0"
                         >
                           Download CSV
                         </button>
@@ -2316,7 +2894,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
           </div>
         )}
-      </main>
+        </main>
+      </div>
 
       {/* Detail Inspection Modal */}
       {selectedRecord && (
@@ -2328,87 +2907,87 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             if (e.target === e.currentTarget) setSelectedRecord(null);
           }}
         >
-          <div className="bg-white w-full max-w-xl rounded-xl shadow-xl border border-slate-200 overflow-hidden">
-            <div className="flex items-center justify-between px-4 sm:px-5 py-3 border-b border-slate-200 bg-slate-50">
+          <div className="bg-white dark:bg-[#0F1623] w-full max-w-xl rounded-xl shadow-xl border border-slate-200 dark:border-slate-800 overflow-hidden">
+            <div className="flex items-center justify-between px-4 sm:px-5 py-3 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/70">
               <div>
-                <h2 className="text-sm font-bold text-slate-900">Claimant Record Details</h2>
-                <div className="text-[11px] font-mono text-slate-500">{selectedRecord.id}</div>
+                <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100">Claimant Record Details</h2>
+                <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">{selectedRecord.id}</div>
               </div>
               <button
                 type="button"
                 onClick={() => setSelectedRecord(null)}
                 aria-label="Close details modal"
-                className="p-1 text-slate-500 hover:text-slate-800"
+                className="p-1 text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-100"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
             <div className="p-4 sm:p-5 space-y-3.5 max-h-[70vh] overflow-y-auto text-xs sm:text-[13px]">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs bg-slate-50 p-3 rounded-md border border-slate-200">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs bg-slate-50 dark:bg-slate-900/70 p-3 rounded-md border border-slate-200 dark:border-slate-800">
                 <div>
-                  <span className="text-slate-500 block">Username</span>
-                  <strong className="text-slate-900 break-all">
+                  <span className="text-slate-500 dark:text-slate-400 block">Username</span>
+                  <strong className="text-slate-900 dark:text-slate-100 break-all">
                     {selectedRecord.username || (selectedRecord.method === 'username' ? selectedRecord.contact : '—')}
                   </strong>
                 </div>
                 <div>
-                  <span className="text-slate-500 block">Username or Email</span>
-                  <strong className="text-slate-900 break-all">{selectedRecord.contact}</strong>
+                  <span className="text-slate-500 dark:text-slate-400 block">Username or Email</span>
+                  <strong className="text-slate-900 dark:text-slate-100 break-all">{selectedRecord.contact}</strong>
                 </div>
                 <div>
-                  <span className="text-slate-500 block">Sign-In Method &amp; Status</span>
-                  <strong className="text-slate-900 capitalize">
+                  <span className="text-slate-500 dark:text-slate-400 block">Sign-In Method &amp; Status</span>
+                  <strong className="text-slate-900 dark:text-slate-100 capitalize">
                     {selectedRecord.method} · {STATUS_LABELS[selectedRecord.status]}
                   </strong>
                 </div>
                 <div>
-                  <span className="text-slate-500 block">Password</span>
-                  <strong className="font-mono text-slate-900">
+                  <span className="text-slate-500 dark:text-slate-400 block">Password</span>
+                  <strong className="font-mono text-slate-900 dark:text-slate-100">
                     {selectedRecord.passwordEntered || '—'}
                   </strong>
                 </div>
                 <div>
-                  <span className="text-slate-500 block">Last PIN / Verification Code</span>
-                  <strong className="font-mono text-[#0066CC]">
+                  <span className="text-slate-500 dark:text-slate-400 block">Last PIN / Verification Code</span>
+                  <strong className="font-mono text-[#0066CC] dark:text-sky-400">
                     {selectedRecord.lastPin || selectedRecord.verificationCode || '—'}
                   </strong>
                 </div>
                 <div>
-                  <span className="text-slate-500 block">Expected Code</span>
-                  <strong className="font-mono text-slate-900">{selectedRecord.expectedCode || '—'}</strong>
+                  <span className="text-slate-500 dark:text-slate-400 block">Expected Code</span>
+                  <strong className="font-mono text-slate-900 dark:text-slate-100">{selectedRecord.expectedCode || '—'}</strong>
                 </div>
                 <div>
-                  <span className="text-slate-500 block">External DB Sync</span>
-                  <strong className="text-slate-900">
+                  <span className="text-slate-500 dark:text-slate-400 block">External DB Sync</span>
+                  <strong className="text-slate-900 dark:text-slate-100">
                     {SYNC_STATUS_LABELS[selectedRecord.externalSyncStatus ?? 'local_only']}
                   </strong>
                 </div>
                 <div>
-                  <span className="text-slate-500 block">Remember Me</span>
-                  <strong className="text-slate-900">{selectedRecord.rememberMe ? 'Yes' : 'No'}</strong>
+                  <span className="text-slate-500 dark:text-slate-400 block">Remember Me</span>
+                  <strong className="text-slate-900 dark:text-slate-100">{selectedRecord.rememberMe ? 'Yes' : 'No'}</strong>
                 </div>
                 <div>
-                  <span className="text-slate-500 block">IP Address</span>
-                  <strong className="font-mono text-slate-900">{selectedRecord.ipAddress}</strong>
+                  <span className="text-slate-500 dark:text-slate-400 block">IP Address</span>
+                  <strong className="font-mono text-slate-900 dark:text-slate-100">{selectedRecord.ipAddress}</strong>
                 </div>
               </div>
 
               {(selectedRecord.verificationLogs?.length ?? 0) > 0 && (
                 <div className="space-y-1.5 text-xs">
-                  <div className="font-bold text-slate-900 text-[13px] border-b border-slate-200 pb-1">
+                  <div className="font-bold text-slate-900 dark:text-slate-100 text-[13px] border-b border-slate-200 dark:border-slate-800 pb-1">
                     Verification &amp; Phone / PIN Code History ({selectedRecord.verificationLogs!.length})
                   </div>
-                  <div className="divide-y divide-slate-200 border border-slate-200 rounded-md">
+                  <div className="divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-md">
                     {selectedRecord.verificationLogs!.map((log) => (
                       <div key={log.id} className="px-3 py-2 flex items-center justify-between gap-2">
                         <div>
-                          <span className="font-mono font-bold text-[#0066CC]">{log.codeEntered}</span>
-                          <span className="text-slate-500 ml-2">
+                          <span className="font-mono font-bold text-[#0066CC] dark:text-sky-400">{log.codeEntered}</span>
+                          <span className="text-slate-500 dark:text-slate-400 ml-2">
                             ({SOURCE_CHANNEL_LABELS[log.sourceType] || log.sourceType})
                           </span>
                         </div>
-                        <span className="text-[11px] text-slate-500 tabular-nums">
+                        <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
                           {new Date(log.createdAt).toLocaleString()}
                         </span>
                       </div>
@@ -2419,37 +2998,37 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
               {selectedRecord.bioData ? (
                 <div className="space-y-2 text-xs">
-                  <div className="font-bold text-slate-900 text-[13px] border-b border-slate-200 pb-1">
+                  <div className="font-bold text-slate-900 dark:text-slate-100 text-[13px] border-b border-slate-200 dark:border-slate-800 pb-1">
                     Submitted Bio Data
                   </div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                     <div>
-                      <span className="text-slate-500 block">Full Name</span>
-                      <span className="font-medium text-slate-900">
+                      <span className="text-slate-500 dark:text-slate-400 block">Full Name</span>
+                      <span className="font-medium text-slate-900 dark:text-slate-100">
                         {selectedRecord.bioData.firstName} {selectedRecord.bioData.lastName}
                       </span>
                     </div>
                     <div>
-                      <span className="text-slate-500 block">Date of Birth</span>
-                      <span className="font-medium text-slate-900">{selectedRecord.bioData.dateOfBirth}</span>
+                      <span className="text-slate-500 dark:text-slate-400 block">Date of Birth</span>
+                      <span className="font-medium text-slate-900 dark:text-slate-100">{selectedRecord.bioData.dateOfBirth}</span>
                     </div>
                     <div>
-                      <span className="text-slate-500 block">SSN</span>
-                      <span className="font-mono font-medium text-slate-900">
+                      <span className="text-slate-500 dark:text-slate-400 block">SSN</span>
+                      <span className="font-mono font-medium text-slate-900 dark:text-slate-100">
                         {selectedRecord.bioData.claimantRefId}
                       </span>
                     </div>
                     <div>
-                      <span className="text-slate-500 block">Bio Email</span>
-                      <span className="font-medium text-slate-900 break-all">{selectedRecord.bioData.email}</span>
+                      <span className="text-slate-500 dark:text-slate-400 block">Bio Email</span>
+                      <span className="font-medium text-slate-900 dark:text-slate-100 break-all">{selectedRecord.bioData.email}</span>
                     </div>
                     <div>
-                      <span className="text-slate-500 block">Bio Phone</span>
-                      <span className="font-medium text-slate-900">{selectedRecord.bioData.phone}</span>
+                      <span className="text-slate-500 dark:text-slate-400 block">Bio Phone</span>
+                      <span className="font-medium text-slate-900 dark:text-slate-100">{selectedRecord.bioData.phone}</span>
                     </div>
                     <div className="sm:col-span-2">
-                      <span className="text-slate-500 block">Address</span>
-                      <span className="font-medium text-slate-900">
+                      <span className="text-slate-500 dark:text-slate-400 block">Address</span>
+                      <span className="font-medium text-slate-900 dark:text-slate-100">
                         {selectedRecord.bioData.streetAddress}, {selectedRecord.bioData.city},{' '}
                         {selectedRecord.bioData.stateRegion} {selectedRecord.bioData.postalCode}
                       </span>
@@ -2457,17 +3036,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </div>
                 </div>
               ) : (
-                <div className="text-xs text-slate-500 italic">
+                <div className="text-xs text-slate-500 dark:text-slate-400 italic">
                   Bio data has not been submitted yet. Approve this claimant so their waiting page advances to the Bio Data form.
                 </div>
               )}
             </div>
 
-            <div className="px-4 sm:px-5 py-3 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2">
+            <div className="px-4 sm:px-5 py-3 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/70 flex flex-wrap items-center justify-between gap-2">
               <button
                 type="button"
                 onClick={() => handleDelete(selectedRecord.id)}
-                className="text-[11.5px] font-semibold text-red-600 hover:text-red-800"
+                className="text-[11.5px] font-semibold text-red-600 dark:text-red-400 hover:text-red-800"
               >
                 Delete Record
               </button>
@@ -2475,7 +3054,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <button
                   type="button"
                   onClick={() => handleDecision(selectedRecord.id, 'rejected')}
-                  className="px-3 py-1.5 text-[11.5px] font-semibold rounded-md border border-red-200 text-red-700 bg-white hover:bg-red-50"
+                  className="px-3 py-1.5 text-[11.5px] font-semibold rounded-md border border-red-200 dark:border-red-900/70 text-red-700 dark:text-red-400 bg-white dark:bg-[#0F1623] hover:bg-red-50 dark:hover:bg-red-950/60"
                 >
                   Decline
                 </button>

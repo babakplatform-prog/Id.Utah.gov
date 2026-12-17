@@ -389,3 +389,13 @@ export interface PreDispatchCheckReport {
   contentSpamStatus?: 'pass' | 'warn' | 'fail';
 }
 
+export type AdminAccountRole = 'owner' | 'admin' | 'sender';
+
+export interface AdminUserAccount {
+  id: string;
+  email: string;
+  fullName: string;
+  role: AdminAccountRole;
+  createdAt: string;
+  lastLoginAt?: string;
+}

@@ -238,7 +238,7 @@ export const EmailPreviewModal: React.FC<EmailPreviewModalProps> = ({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-6xl max-h-[92vh] flex flex-col overflow-hidden">
+      <div className="bg-white dark:bg-[#0F1623] rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-800 w-full max-w-6xl max-h-[92vh] flex flex-col overflow-hidden">
         {/* Top Modal Header */}
         <div className="px-5 py-4 bg-[#0F2A44] text-white flex flex-wrap items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
@@ -274,23 +274,23 @@ export const EmailPreviewModal: React.FC<EmailPreviewModalProps> = ({
         {/* Modal Body — Split Layout */}
         <div className="flex-1 overflow-y-auto grid grid-cols-1 lg:grid-cols-12 min-h-0">
           {/* Left Rail: Recipient Switcher + Variable Substitution Inspector */}
-          <aside className="lg:col-span-4 border-b lg:border-b-0 lg:border-r border-slate-200 bg-slate-50/80 p-4 space-y-4 overflow-y-auto">
+          <aside className="lg:col-span-4 border-b lg:border-b-0 lg:border-r border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900/70 p-4 space-y-4 overflow-y-auto">
             {/* Recipient Selector Card */}
-            <div className="bg-white rounded-xl border border-slate-200 p-3.5 space-y-3 shadow-2xs">
+            <div className="bg-white dark:bg-[#0F1623] rounded-xl border border-slate-200 dark:border-slate-800 p-3.5 space-y-3 shadow-2xs">
               <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800 uppercase tracking-wider">
-                  <User className="w-3.5 h-3.5 text-[#0066CC]" />
+                <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800 dark:text-slate-200 uppercase tracking-wider">
+                  <User className="w-3.5 h-3.5 text-[#0066CC] dark:text-sky-400" />
                   Preview As Recipient
                 </div>
-                <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-[11px] font-semibold">
+                <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-800/80 p-0.5 text-[11px] font-semibold">
                   <button
                     type="button"
                     onClick={() => setRecipientSource('subscriber')}
                     disabled={eligibleSubscribers.length === 0}
                     className={`px-2 py-0.5 rounded-md transition-colors cursor-pointer disabled:opacity-40 ${
                       recipientSource === 'subscriber'
-                        ? 'bg-white text-slate-900 shadow-2xs'
-                        : 'text-slate-600 hover:text-slate-900'
+                        ? 'bg-white dark:bg-[#0F1623] text-slate-900 dark:text-slate-100 shadow-2xs'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                     }`}
                   >
                     Subscriber ({eligibleSubscribers.length})
@@ -300,8 +300,8 @@ export const EmailPreviewModal: React.FC<EmailPreviewModalProps> = ({
                     onClick={() => setRecipientSource('custom')}
                     className={`px-2 py-0.5 rounded-md transition-colors cursor-pointer ${
                       recipientSource === 'custom'
-                        ? 'bg-white text-slate-900 shadow-2xs'
-                        : 'text-slate-600 hover:text-slate-900'
+                        ? 'bg-white dark:bg-[#0F1623] text-slate-900 dark:text-slate-100 shadow-2xs'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                     }`}
                   >
                     Custom
@@ -320,14 +320,14 @@ export const EmailPreviewModal: React.FC<EmailPreviewModalProps> = ({
                         )
                       }
                       title="Previous subscriber"
-                      className="p-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 cursor-pointer"
+                      className="p-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1623] hover:bg-slate-50 dark:hover:bg-slate-800/60 text-slate-700 dark:text-slate-300 cursor-pointer"
                     >
                       <ChevronLeft className="w-4 h-4" />
                     </button>
                     <select
                       value={Math.min(selectedSubIndex, eligibleSubscribers.length - 1)}
                       onChange={(e) => setSelectedSubIndex(Number(e.target.value))}
-                      className="flex-1 min-w-0 text-xs px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-800 font-medium"
+                      className="flex-1 min-w-0 text-xs px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1623] text-slate-800 dark:text-slate-200 font-medium"
                     >
                       {eligibleSubscribers.slice(0, 150).map((sub, idx) => (
                         <option key={sub.id} value={idx}>
@@ -341,18 +341,18 @@ export const EmailPreviewModal: React.FC<EmailPreviewModalProps> = ({
                         setSelectedSubIndex((prev) => (prev + 1) % eligibleSubscribers.length)
                       }
                       title="Next subscriber"
-                      className="p-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 cursor-pointer"
+                      className="p-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1623] hover:bg-slate-50 dark:hover:bg-slate-800/60 text-slate-700 dark:text-slate-300 cursor-pointer"
                     >
                       <ChevronRight className="w-4 h-4" />
                     </button>
                   </div>
-                  <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] text-slate-500">
+                  <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] text-slate-500 dark:text-slate-400">
                     <span>
                       Record {Math.min(selectedSubIndex, eligibleSubscribers.length - 1) + 1} of{' '}
                       {eligibleSubscribers.length}
                     </span>
                     {activeSample.waveTag && (
-                      <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 font-mono font-semibold border border-indigo-200">
+                      <span className="px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 font-mono font-semibold border border-indigo-200 dark:border-indigo-900/70">
                         #{activeSample.waveTag}
                       </span>
                     )}
@@ -361,7 +361,7 @@ export const EmailPreviewModal: React.FC<EmailPreviewModalProps> = ({
               ) : (
                 <div className="space-y-2">
                   <div>
-                    <label className="block text-[11px] font-semibold text-slate-600 mb-0.5">
+                    <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-0.5">
                       Sample Name
                     </label>
                     <input
@@ -369,23 +369,23 @@ export const EmailPreviewModal: React.FC<EmailPreviewModalProps> = ({
                       value={customName}
                       onChange={(e) => setCustomName(e.target.value)}
                       placeholder="Leave blank to test fallback"
-                      className="w-full text-xs px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-800"
+                      className="w-full text-xs px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1623] text-slate-800 dark:text-slate-200"
                     />
                   </div>
                   <div className="grid grid-cols-2 gap-2">
                     <div>
-                      <label className="block text-[11px] font-semibold text-slate-600 mb-0.5">
+                      <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-0.5">
                         Sample Email
                       </label>
                       <input
                         type="email"
                         value={customEmail}
                         onChange={(e) => setCustomEmail(e.target.value)}
-                        className="w-full text-xs px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-800"
+                        className="w-full text-xs px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1623] text-slate-800 dark:text-slate-200"
                       />
                     </div>
                     <div>
-                      <label className="block text-[11px] font-semibold text-slate-600 mb-0.5">
+                      <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-400 mb-0.5">
                         Wave Tag
                       </label>
                       <input
@@ -393,7 +393,7 @@ export const EmailPreviewModal: React.FC<EmailPreviewModalProps> = ({
                         value={customWave}
                         onChange={(e) => setCustomWave(e.target.value)}
                         placeholder="wave-1"
-                        className="w-full text-xs px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-800 font-mono"
+                        className="w-full text-xs px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1623] text-slate-800 dark:text-slate-200 font-mono"
                       />
                     </div>
                   </div>
@@ -403,7 +403,7 @@ export const EmailPreviewModal: React.FC<EmailPreviewModalProps> = ({
                       setCustomName('');
                       setCustomWave('');
                     }}
-                    className="w-full text-[11px] font-semibold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-lg py-1.5 px-2.5 transition-colors cursor-pointer"
+                    className="w-full text-[11px] font-semibold text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100 dark:hover:bg-amber-900/60 border border-amber-200 dark:border-amber-900/70 rounded-lg py-1.5 px-2.5 transition-colors cursor-pointer"
                   >
                     Test Blank Name &amp; Wave Fallbacks
                   </button>
@@ -412,19 +412,19 @@ export const EmailPreviewModal: React.FC<EmailPreviewModalProps> = ({
             </div>
 
             {/* Variable Substitution Inspector */}
-            <div className="bg-white rounded-xl border border-slate-200 p-3.5 space-y-3 shadow-2xs">
+            <div className="bg-white dark:bg-[#0F1623] rounded-xl border border-slate-200 dark:border-slate-800 p-3.5 space-y-3 shadow-2xs">
               <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800 uppercase tracking-wider">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800 dark:text-slate-200 uppercase tracking-wider">
                   <Sparkles className="w-3.5 h-3.5 text-[#C8A24A]" />
                   Variable Substitution
                 </div>
-                <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md bg-slate-100 text-slate-700">
+                <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800/80 text-slate-700 dark:text-slate-300">
                   {inspectedVariables.length} token{inspectedVariables.length === 1 ? '' : 's'}
                 </span>
               </div>
 
               {unknownVariables.length > 0 && (
-                <div className="rounded-lg border border-amber-300 bg-amber-50 p-2.5 text-xs text-amber-900 flex items-start gap-2">
+                <div className="rounded-lg border border-amber-300 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/40 p-2.5 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2">
                   <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
                   <div>
                     <div className="font-bold">Unrecognized merge token detected</div>
@@ -446,13 +446,13 @@ export const EmailPreviewModal: React.FC<EmailPreviewModalProps> = ({
                       className={`rounded-lg border p-2.5 text-xs ${
                         entry.known
                           ? entry.usedFallback
-                            ? 'border-amber-200 bg-amber-50/40'
-                            : 'border-emerald-200 bg-emerald-50/40'
+                            ? 'border-amber-200 dark:border-amber-900/70 bg-amber-50/40 dark:bg-amber-950/30'
+                            : 'border-emerald-200 dark:border-emerald-900/70 bg-emerald-50/40 dark:bg-emerald-950/35'
                           : 'border-rose-200 bg-rose-50/50'
                       }`}
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <code className="font-mono text-[11.5px] font-bold text-slate-900">
+                        <code className="font-mono text-[11.5px] font-bold text-slate-900 dark:text-slate-100">
                           {entry.token}
                         </code>
                         <span
@@ -460,8 +460,8 @@ export const EmailPreviewModal: React.FC<EmailPreviewModalProps> = ({
                             !entry.known
                               ? 'bg-rose-100 text-rose-800'
                               : entry.usedFallback
-                              ? 'bg-amber-100 text-amber-800'
-                              : 'bg-emerald-100 text-emerald-800'
+                              ? 'bg-amber-100 text-amber-800 dark:text-amber-300'
+                              : 'bg-emerald-100 text-emerald-800 dark:text-emerald-300'
                           }`}
                         >
                           {!entry.known
@@ -471,15 +471,15 @@ export const EmailPreviewModal: React.FC<EmailPreviewModalProps> = ({
                             : 'Resolved'}
                         </span>
                       </div>
-                      <div className="mt-1 text-[11.5px] text-slate-700 break-words">
+                      <div className="mt-1 text-[11.5px] text-slate-700 dark:text-slate-300 break-words">
                         <span className="text-slate-400 font-semibold mr-1">&rarr;</span>
-                        <span className="font-semibold text-slate-900">{entry.resolvedValue}</span>
+                        <span className="font-semibold text-slate-900 dark:text-slate-100">{entry.resolvedValue}</span>
                       </div>
                       <div className="mt-1 flex flex-wrap gap-1">
                         {entry.locations.map((field) => (
                           <span
                             key={field}
-                            className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-white/90 border border-slate-200 text-slate-500"
+                            className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-white/90 dark:bg-[#0F1623]/90 border border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400"
                           >
                             {field}
                           </span>
@@ -489,14 +489,14 @@ export const EmailPreviewModal: React.FC<EmailPreviewModalProps> = ({
                   ))}
                 </div>
               ) : (
-                <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600 space-y-2">
-                  <div className="flex items-center gap-1.5 font-semibold text-slate-700">
+                <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/70 p-3 text-xs text-slate-600 dark:text-slate-400 space-y-2">
+                  <div className="flex items-center gap-1.5 font-semibold text-slate-700 dark:text-slate-300">
                     <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
                     No explicit merge tokens in draft
                   </div>
                   <p className="text-[11px] leading-relaxed">
                     The template automatically greets{' '}
-                    <strong className="text-slate-800">
+                    <strong className="text-slate-800 dark:text-slate-200">
                       {activeSample.name.trim() || 'Subscriber'}
                     </strong>{' '}
                     in the email header. You can also place supported tokens anywhere in your subject or body:
@@ -506,7 +506,7 @@ export const EmailPreviewModal: React.FC<EmailPreviewModalProps> = ({
                       <code
                         key={v.key}
                         title={v.description}
-                        className="text-[10.5px] font-mono px-1.5 py-0.5 rounded bg-white border border-slate-200 text-slate-700"
+                        className="text-[10.5px] font-mono px-1.5 py-0.5 rounded bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300"
                       >
                         {v.token}
                       </code>
@@ -517,45 +517,45 @@ export const EmailPreviewModal: React.FC<EmailPreviewModalProps> = ({
             </div>
 
             {/* Envelope & Headers Card */}
-            <div className="bg-white rounded-xl border border-slate-200 p-3.5 space-y-2 shadow-2xs text-xs">
-              <div className="flex items-center gap-1.5 font-bold text-slate-800 uppercase tracking-wider">
-                <Mail className="w-3.5 h-3.5 text-[#0F2A44]" />
+            <div className="bg-white dark:bg-[#0F1623] rounded-xl border border-slate-200 dark:border-slate-800 p-3.5 space-y-2 shadow-2xs text-xs">
+              <div className="flex items-center gap-1.5 font-bold text-slate-800 dark:text-slate-200 uppercase tracking-wider">
+                <Mail className="w-3.5 h-3.5 text-[#0F2A44] dark:text-teal-400" />
                 Resolved Envelope Headers
               </div>
               <dl className="space-y-1.5 text-[11.5px]">
                 <div className="grid grid-cols-3 gap-1">
-                  <dt className="text-slate-500 font-medium">From</dt>
-                  <dd className="col-span-2 text-slate-900 font-medium break-all">{payload.from}</dd>
+                  <dt className="text-slate-500 dark:text-slate-400 font-medium">From</dt>
+                  <dd className="col-span-2 text-slate-900 dark:text-slate-100 font-medium break-all">{payload.from}</dd>
                 </div>
                 <div className="grid grid-cols-3 gap-1">
-                  <dt className="text-slate-500 font-medium">To</dt>
-                  <dd className="col-span-2 text-slate-900 font-mono text-[11px] break-all">
+                  <dt className="text-slate-500 dark:text-slate-400 font-medium">To</dt>
+                  <dd className="col-span-2 text-slate-900 dark:text-slate-100 font-mono text-[11px] break-all">
                     {payload.to[0]}
                   </dd>
                 </div>
                 <div className="grid grid-cols-3 gap-1">
-                  <dt className="text-slate-500 font-medium">Reply-To</dt>
-                  <dd className="col-span-2 text-slate-800 font-mono text-[11px] break-all">
+                  <dt className="text-slate-500 dark:text-slate-400 font-medium">Reply-To</dt>
+                  <dd className="col-span-2 text-slate-800 dark:text-slate-200 font-mono text-[11px] break-all">
                     {payload.reply_to}
                   </dd>
                 </div>
                 <div className="grid grid-cols-3 gap-1">
-                  <dt className="text-slate-500 font-medium">Subject</dt>
-                  <dd className="col-span-2 text-slate-900 font-bold break-words">
+                  <dt className="text-slate-500 dark:text-slate-400 font-medium">Subject</dt>
+                  <dd className="col-span-2 text-slate-900 dark:text-slate-100 font-bold break-words">
                     {payload.subject}
                   </dd>
                 </div>
                 {previewText.trim() && (
                   <div className="grid grid-cols-3 gap-1">
-                    <dt className="text-slate-500 font-medium">Preheader</dt>
-                    <dd className="col-span-2 text-slate-600 break-words">
+                    <dt className="text-slate-500 dark:text-slate-400 font-medium">Preheader</dt>
+                    <dd className="col-span-2 text-slate-600 dark:text-slate-400 break-words">
                       {resolvedPreheader}
                     </dd>
                   </div>
                 )}
-                <div className="grid grid-cols-3 gap-1 pt-1 border-t border-slate-100">
-                  <dt className="text-slate-500 font-medium">RFC-8058</dt>
-                  <dd className="col-span-2 text-emerald-700 font-semibold">
+                <div className="grid grid-cols-3 gap-1 pt-1 border-t border-slate-100 dark:border-slate-800/70">
+                  <dt className="text-slate-500 dark:text-slate-400 font-medium">RFC-8058</dt>
+                  <dd className="col-span-2 text-emerald-700 dark:text-emerald-400 font-semibold">
                     List-Unsubscribe + One-Click POST attached
                   </dd>
                 </div>
@@ -564,17 +564,17 @@ export const EmailPreviewModal: React.FC<EmailPreviewModalProps> = ({
           </aside>
 
           {/* Right Pane: Sandboxed HTML / Mobile / Plain Text / Raw Source */}
-          <div className="lg:col-span-8 flex flex-col bg-slate-100/80 min-h-[460px]">
+          <div className="lg:col-span-8 flex flex-col bg-slate-100/80 dark:bg-slate-800/70 min-h-[460px]">
             {/* View Mode Toolbar */}
-            <div className="px-4 py-2.5 bg-white border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 shrink-0">
-              <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-xs font-semibold">
+            <div className="px-4 py-2.5 bg-white dark:bg-[#0F1623] border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 shrink-0">
+              <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-800/80 p-0.5 text-xs font-semibold">
                 <button
                   type="button"
                   onClick={() => setViewMode('desktop')}
                   className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md transition-colors cursor-pointer ${
                     viewMode === 'desktop'
                       ? 'bg-[#0F2A44] text-white shadow-2xs'
-                      : 'text-slate-600 hover:text-slate-900'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                   }`}
                 >
                   <Monitor className="w-3.5 h-3.5" />
@@ -586,7 +586,7 @@ export const EmailPreviewModal: React.FC<EmailPreviewModalProps> = ({
                   className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md transition-colors cursor-pointer ${
                     viewMode === 'mobile'
                       ? 'bg-[#0F2A44] text-white shadow-2xs'
-                      : 'text-slate-600 hover:text-slate-900'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                   }`}
                 >
                   <Smartphone className="w-3.5 h-3.5" />
@@ -598,7 +598,7 @@ export const EmailPreviewModal: React.FC<EmailPreviewModalProps> = ({
                   className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md transition-colors cursor-pointer ${
                     viewMode === 'text'
                       ? 'bg-[#0F2A44] text-white shadow-2xs'
-                      : 'text-slate-600 hover:text-slate-900'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                   }`}
                 >
                   <FileText className="w-3.5 h-3.5" />
@@ -610,7 +610,7 @@ export const EmailPreviewModal: React.FC<EmailPreviewModalProps> = ({
                   className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md transition-colors cursor-pointer ${
                     viewMode === 'html'
                       ? 'bg-[#0F2A44] text-white shadow-2xs'
-                      : 'text-slate-600 hover:text-slate-900'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                   }`}
                 >
                   <Code2 className="w-3.5 h-3.5" />
@@ -621,7 +621,7 @@ export const EmailPreviewModal: React.FC<EmailPreviewModalProps> = ({
               <button
                 type="button"
                 onClick={handleCopyHtml}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1623] hover:bg-slate-50 dark:hover:bg-slate-800/60 text-xs font-semibold text-slate-700 dark:text-slate-300 cursor-pointer"
               >
                 {copiedHtml ? (
                   <>
@@ -640,7 +640,7 @@ export const EmailPreviewModal: React.FC<EmailPreviewModalProps> = ({
             {/* Rendered Preview Canvas */}
             <div className="flex-1 p-4 overflow-auto flex justify-center items-start">
               {viewMode === 'desktop' && (
-                <div className="w-full max-w-[660px] bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+                <div className="w-full max-w-[660px] bg-white dark:bg-[#0F1623] rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
                   <iframe
                     title="Desktop Email HTML Preview"
                     sandbox=""
@@ -653,7 +653,7 @@ export const EmailPreviewModal: React.FC<EmailPreviewModalProps> = ({
               {viewMode === 'mobile' && (
                 <div className="w-[344px] bg-slate-900 rounded-[28px] p-3 shadow-lg border-4 border-slate-800">
                   <div className="w-20 h-1.5 bg-slate-700 rounded-full mx-auto mb-2.5" />
-                  <div className="rounded-2xl overflow-hidden bg-white">
+                  <div className="rounded-2xl overflow-hidden bg-white dark:bg-[#0F1623]">
                     <iframe
                       title="Mobile Email HTML Preview"
                       sandbox=""
@@ -665,11 +665,11 @@ export const EmailPreviewModal: React.FC<EmailPreviewModalProps> = ({
               )}
 
               {viewMode === 'text' && (
-                <div className="w-full max-w-[660px] bg-white rounded-xl border border-slate-200 shadow-sm p-5">
-                  <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-3 pb-2 border-b border-slate-200">
+                <div className="w-full max-w-[660px] bg-white dark:bg-[#0F1623] rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-3 pb-2 border-b border-slate-200 dark:border-slate-800">
                     Multipart Plain-Text Fallback (text/plain)
                   </div>
-                  <pre className="whitespace-pre-wrap break-words font-mono text-xs text-slate-800 leading-relaxed">
+                  <pre className="whitespace-pre-wrap break-words font-mono text-xs text-slate-800 dark:text-slate-200 leading-relaxed">
                     {payload.text}
                   </pre>
                 </div>
@@ -690,11 +690,11 @@ export const EmailPreviewModal: React.FC<EmailPreviewModalProps> = ({
         </div>
 
         {/* Bottom Action Footer */}
-        <div className="px-5 py-3.5 bg-white border-t border-slate-200 flex flex-wrap items-center justify-between gap-3 shrink-0">
-          <div className="text-xs text-slate-500">
-            Previewing as <strong className="text-slate-800">{activeSample.label}</strong>
+        <div className="px-5 py-3.5 bg-white dark:bg-[#0F1623] border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3 shrink-0">
+          <div className="text-xs text-slate-500 dark:text-slate-400">
+            Previewing as <strong className="text-slate-800 dark:text-slate-200">{activeSample.label}</strong>
             {unknownVariables.length > 0 && (
-              <span className="ml-2 text-amber-700 font-semibold">
+              <span className="ml-2 text-amber-700 dark:text-amber-300 font-semibold">
                 &bull; Fix unknown variable tokens before dispatching
               </span>
             )}
@@ -703,7 +703,7 @@ export const EmailPreviewModal: React.FC<EmailPreviewModalProps> = ({
             <button
               type="button"
               onClick={onClose}
-              className="px-4 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 cursor-pointer"
+              className="px-4 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1623] hover:bg-slate-50 dark:hover:bg-slate-800/60 text-xs font-semibold text-slate-700 dark:text-slate-300 cursor-pointer"
             >
               Back to Editor
             </button>
@@ -715,7 +715,7 @@ export const EmailPreviewModal: React.FC<EmailPreviewModalProps> = ({
                   onClose();
                   onSendTest();
                 }}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-[#0066CC] text-[#0066CC] hover:bg-blue-50 text-xs font-semibold disabled:opacity-40 cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-[#0066CC] text-[#0066CC] dark:text-sky-400 hover:bg-blue-50 text-xs font-semibold disabled:opacity-40 cursor-pointer"
               >
                 <Mail className="w-3.5 h-3.5" />
                 Send Seed Test

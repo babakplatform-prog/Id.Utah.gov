@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 :root {
   --color-primary: #0066CC;
@@ -16,6 +17,47 @@
   --color-border: #767676;
   --color-divider: #E5E7EB;
   --color-footer-bg: #4A4A4A;
+}
+
+@layer base {
+  .dark body {
+    background-color: #090D16;
+    color: #F1F5F9;
+    color-scheme: dark;
+  }
+
+  .dark input:not([type="checkbox"]):not([type="radio"]):not([type="color"]):not([type="range"]),
+  .dark select,
+  .dark textarea {
+    background-color: #0B1220;
+    color: #F1F5F9;
+    border-color: #334155;
+  }
+
+  .dark input::placeholder,
+  .dark textarea::placeholder {
+    color: #64748B;
+  }
+
+  .dark option {
+    background-color: #0F172A;
+    color: #F1F5F9;
+  }
+
+  .dark .proto-input {
+    color: #F1F5F9;
+    background-color: #0F172A;
+    border-color: #334155;
+  }
+
+  .dark .proto-input:focus {
+    border-color: #38BDF8;
+    box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.18);
+  }
+
+  .dark .proto-input::placeholder {
+    color: #64748B;
+  }
 }
 
 * {

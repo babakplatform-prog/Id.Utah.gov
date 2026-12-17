@@ -79,10 +79,20 @@ import {
 } from '../utils/subscriberImport';
 import { apiUrl, readApiJson } from '../utils/apiClient';
 
+export type AbundantWorkspaceSection =
+  | 'all'
+  | 'audience'
+  | 'compose'
+  | 'waves'
+  | 'deliverability'
+  | 'history';
+
 interface EmailStudioTabProps {
   adminToken: string;
   onUnauthorized: () => void;
   onCopySenderLink?: () => void;
+  activeSection?: AbundantWorkspaceSection;
+  onRequestSectionChange?: (section: AbundantWorkspaceSection) => void;
   subscribers: NewsletterSubscriberRecord[];
   setSubscribers: React.Dispatch<React.SetStateAction<NewsletterSubscriberRecord[]>>;
   campaigns: NewsletterCampaignRecord[];
@@ -102,19 +112,19 @@ interface EmailStudioTabProps {
 }
 
 const SUBSCRIBER_STATUS_BADGE: Record<SubscriberStatus, string> = {
-  subscribed: 'bg-emerald-50 text-emerald-700 border-emerald-200',
-  pending: 'bg-sky-50 text-sky-700 border-sky-200',
-  unsubscribed: 'bg-slate-100 text-slate-600 border-slate-200',
-  bounced: 'bg-amber-50 text-amber-800 border-amber-200',
-  complained: 'bg-red-50 text-red-700 border-red-200',
+  subscribed: 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 border-emerald-200 dark:border-emerald-900/70',
+  pending: 'bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300 border-sky-200 dark:border-sky-900/70',
+  unsubscribed: 'bg-slate-100 dark:bg-slate-800/80 text-slate-600 dark:text-slate-400 border-slate-200 dark:border-slate-800',
+  bounced: 'bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-900/70',
+  complained: 'bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-400 border-red-200 dark:border-red-900/70',
 };
 
 const PREVIEW_ROW_BADGE: Record<ParsedImportPreviewRow['status'], { label: string; cls: string }> = {
-  ready: { label: 'Ready', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
-  duplicate_in_batch: { label: 'Duplicate', cls: 'bg-slate-100 text-slate-600 border-slate-200' },
-  already_subscribed: { label: 'Existing', cls: 'bg-blue-50 text-blue-700 border-blue-200' },
-  suppressed: { label: 'Suppressed', cls: 'bg-red-50 text-red-700 border-red-200' },
-  invalid: { label: 'Invalid', cls: 'bg-amber-50 text-amber-800 border-amber-200' },
+  ready: { label: 'Ready', cls: 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 border-emerald-200 dark:border-emerald-900/70' },
+  duplicate_in_batch: { label: 'Duplicate', cls: 'bg-slate-100 dark:bg-slate-800/80 text-slate-600 dark:text-slate-400 border-slate-200 dark:border-slate-800' },
+  already_subscribed: { label: 'Existing', cls: 'bg-blue-50 dark:bg-sky-950/40 text-blue-700 dark:text-sky-300 border-blue-200 dark:border-sky-900/70' },
+  suppressed: { label: 'Suppressed', cls: 'bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-400 border-red-200 dark:border-red-900/70' },
+  invalid: { label: 'Invalid', cls: 'bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-900/70' },
 };
 
 function triggerCsvDownload(filename: string, csvText: string) {
@@ -133,6 +143,8 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
   adminToken,
   onUnauthorized,
   onCopySenderLink,
+  activeSection = 'all',
+  onRequestSectionChange,
   subscribers,
   setSubscribers,
   campaigns,
@@ -251,6 +263,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
   // Subscriber table filter
   const [subSearch, setSubSearch] = useState('');
   const [subStatusFilter, setSubStatusFilter] = useState<'all' | SubscriberStatus>('all');
+  const [subTagFilter, setSubTagFilter] = useState<string>('all');
 
   // Composer & Sending state
   const [campType, setCampType] = useState<'newsletter' | 'promotion'>('newsletter');
@@ -521,11 +534,23 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
     );
   };
 
+  // All unique tags across every subscriber (for Audience directory filter + filtered CSV export)
+  const allSubscriberTags = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const s of subscribers) {
+      for (const tag of s.tags ?? []) {
+        counts.set(tag, (counts.get(tag) ?? 0) + 1);
+      }
+    }
+    return Array.from(counts.entries()).sort((a, b) => b[1] - a[1]);
+  }, [subscribers]);
+
   // Filtered subscriber directory
   const filteredSubscribers = useMemo(() => {
     const q = subSearch.trim().toLowerCase();
     return subscribers.filter((s) => {
       if (subStatusFilter !== 'all' && s.status !== subStatusFilter) return false;
+      if (subTagFilter !== 'all' && !(s.tags ?? []).includes(subTagFilter)) return false;
       if (!q) return true;
       return (
         s.email.toLowerCase().includes(q) ||
@@ -534,7 +559,28 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
         (s.tags ?? []).some((t) => t.toLowerCase().includes(q))
       );
     });
-  }, [subscribers, subSearch, subStatusFilter]);
+  }, [subscribers, subSearch, subStatusFilter, subTagFilter]);
+
+  const handleExportFilteredSubscribersCsv = () => {
+    if (filteredSubscribers.length === 0) {
+      showStatusMessage('No subscribers match the current filters to export.', 'info');
+      return;
+    }
+    const statusSlug = subStatusFilter === 'all' ? 'all' : subStatusFilter;
+    const tagSlug =
+      subTagFilter === 'all'
+        ? 'all-tags'
+        : subTagFilter.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').slice(0, 32);
+    const dateStamp = new Date().toISOString().slice(0, 10);
+    const filename = `abundant-subscribers-${statusSlug}-${tagSlug}-${dateStamp}.csv`;
+    triggerCsvDownload(filename, buildSubscribersCsv(filteredSubscribers));
+    showStatusMessage(
+      `Exported ${filteredSubscribers.length.toLocaleString()} filtered subscriber${
+        filteredSubscribers.length === 1 ? '' : 's'
+      } to ${filename}.`,
+      'success'
+    );
+  };
 
   // ---------------------------------------------------------------------------
   // Import Handlers
@@ -1461,35 +1507,68 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
 
   const maxColumns = Math.max(...fileRows.slice(0, 10).map((r) => r.length), 1);
 
+  const showKpis =
+    activeSection === 'all' || activeSection === 'audience' || activeSection === 'compose';
+  const showAudience = activeSection === 'all' || activeSection === 'audience';
+  const showComposer = activeSection === 'all' || activeSection === 'compose';
+  const showDeliverability = activeSection === 'all' || activeSection === 'deliverability';
+  const showWaves = activeSection === 'all' || activeSection === 'waves';
+  const showHistory = activeSection === 'all' || activeSection === 'history';
+  const showPrimaryGrid = showAudience || showComposer || showDeliverability;
+
   return (
     <div className="space-y-5">
       {/* 5 COMPLIANCE & LIST HEALTH KPI CARDS */}
-      <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
-        {[
-          { label: 'Total Subscribers', val: kpiStats.total, cls: 'text-slate-900 border-slate-200 bg-white' },
-          { label: 'Active (Sendable)', val: kpiStats.active, cls: 'text-emerald-700 border-emerald-200 bg-emerald-50/50' },
-          { label: 'Unsubscribed', val: kpiStats.unsubscribed, cls: 'text-slate-700 border-slate-200 bg-white' },
-          { label: 'Hard Bounces', val: kpiStats.bounced, cls: 'text-amber-800 border-amber-200 bg-amber-50/40' },
-          { label: 'Spam Complaints', val: kpiStats.complained, cls: 'text-red-700 border-red-200 bg-red-50/40' },
-        ].map((card) => (
-          <div key={card.label} className={`rounded-lg border px-3.5 py-2.5 ${card.cls}`}>
-            <div className="text-[11px] font-semibold uppercase tracking-wide opacity-80">{card.label}</div>
-            <div className="text-xl font-bold tabular-nums mt-0.5">{card.val.toLocaleString()}</div>
-          </div>
-        ))}
-      </div>
+      {showKpis && (
+        <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+          {[
+            {
+              label: 'Total Subscribers',
+              val: kpiStats.total,
+              cls: 'text-slate-900 dark:text-white border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F1623]',
+            },
+            {
+              label: 'Active (Sendable)',
+              val: kpiStats.active,
+              cls: 'text-emerald-700 dark:text-emerald-400 border-emerald-200/80 dark:border-emerald-900/60 bg-emerald-50/50 dark:bg-emerald-950/30',
+            },
+            {
+              label: 'Unsubscribed',
+              val: kpiStats.unsubscribed,
+              cls: 'text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F1623]',
+            },
+            {
+              label: 'Hard Bounces',
+              val: kpiStats.bounced,
+              cls: 'text-amber-800 dark:text-amber-300 border-amber-200/80 dark:border-amber-900/60 bg-amber-50/40 dark:bg-amber-950/25',
+            },
+            {
+              label: 'Spam Complaints',
+              val: kpiStats.complained,
+              cls: 'text-red-700 dark:text-red-400 border-red-200/80 dark:border-red-900/60 bg-red-50/40 dark:bg-red-950/25',
+            },
+          ].map((card) => (
+            <div key={card.label} className={`rounded-xl border px-3.5 py-3 ${card.cls}`}>
+              <div className="text-[11px] font-medium opacity-80">{card.label}</div>
+              <div className="text-xl font-bold tabular-nums mt-0.5">{card.val.toLocaleString()}</div>
+            </div>
+          ))}
+        </div>
+      )}
 
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-        {/* LEFT COLUMN: 3-PATH SUBSCRIBER IMPORTER + SUBSCRIBER DIRECTORY */}
-        <div className="lg:col-span-5 space-y-5">
-          <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-            <div className="p-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+      {showPrimaryGrid && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+          {/* LEFT COLUMN: 4-PATH SUBSCRIBER IMPORTER + SUBSCRIBER DIRECTORY */}
+          {showAudience && (
+            <div className={activeSection === 'audience' ? 'lg:col-span-12 space-y-5' : 'lg:col-span-5 space-y-5'}>
+              <section className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+            <div className="p-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h2 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
-                  <UserPlus className="w-4 h-4 text-[#0F2A44]" />
+                <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                  <UserPlus className="w-4 h-4 text-[#0F2A44] dark:text-teal-400" />
                   <span>Bulk CSV &amp; Subscriber Import</span>
                 </h2>
-                <p className="text-[11px] text-slate-500 mt-0.5">
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
                   Only an <strong>Email</strong> column is required (Name, Last Name &amp; Tags are optional — claimants enter full Bio Data after sign-in).
                 </p>
               </div>
@@ -1498,7 +1577,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                   type="button"
                   disabled={isImportingPortal}
                   onClick={handleImportPortalEmails}
-                  className="px-2 py-1 text-[11px] font-semibold rounded border border-blue-200 bg-blue-50 text-[#0F2A44] hover:bg-blue-100 disabled:opacity-60"
+                  className="px-2 py-1 text-[11px] font-semibold rounded border border-blue-200 dark:border-sky-900/70 bg-blue-50 dark:bg-sky-950/40 text-[#0F2A44] dark:text-teal-400 hover:bg-blue-100 dark:hover:bg-sky-900/60 disabled:opacity-60"
                 >
                   {isImportingPortal ? 'Importing...' : 'Import Portal Emails'}
                 </button>
@@ -1506,7 +1585,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                   type="button"
                   disabled={isSyncingResend}
                   onClick={handleSyncResendContacts}
-                  className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold rounded border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 disabled:opacity-60"
+                  className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold rounded border border-emerald-200 dark:border-emerald-900/70 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 disabled:opacity-60"
                 >
                   <RefreshCw className={`w-3 h-3 ${isSyncingResend ? 'animate-spin' : ''}`} />
                   <span>{isSyncingResend ? 'Syncing...' : 'Sync Resend'}</span>
@@ -1514,23 +1593,23 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
               </div>
             </div>
 
-            <div className="p-4 space-y-3.5 bg-slate-50/50 border-b border-slate-200">
+            <div className="p-4 space-y-3.5 bg-slate-50/50 border-b border-slate-200 dark:border-slate-800">
               {importActionStatus && (
                 <div
                   role="status"
                   className={`px-3 py-2 rounded-md border text-[11.5px] font-medium ${
                     importActionStatus.tone === 'success'
-                      ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                      ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-900/70 text-emerald-800 dark:text-emerald-300'
                       : importActionStatus.tone === 'error'
-                      ? 'bg-red-50 border-red-200 text-red-700'
-                      : 'bg-blue-50 border-blue-200 text-[#0F2A44]'
+                      ? 'bg-red-50 dark:bg-red-950/40 border-red-200 dark:border-red-900/70 text-red-700 dark:text-red-400'
+                      : 'bg-blue-50 dark:bg-sky-950/40 border-blue-200 dark:border-sky-900/70 text-[#0F2A44] dark:text-teal-400'
                   }`}
                 >
                   {importActionStatus.text}
                 </div>
               )}
               {/* Entry Method Switcher */}
-              <div className="grid grid-cols-4 gap-1 p-1 bg-slate-200/70 rounded-md text-[11px] font-semibold">
+              <div className="grid grid-cols-4 gap-1 p-1 bg-slate-200/70 dark:bg-slate-800 rounded-md text-[11px] font-semibold">
                 {[
                   { id: 'file', label: 'Bulk CSV' },
                   { id: 'manual', label: 'Single Entry' },
@@ -1545,7 +1624,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                       setImportSummary(null);
                     }}
                     className={`py-1.5 px-2 rounded transition-colors ${
-                      importPath === tab.id ? 'bg-white text-[#0F2A44] shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                      importPath === tab.id ? 'bg-white dark:bg-[#0F1623] text-[#0F2A44] dark:text-teal-400 shadow-xs' : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                     }`}
                   >
                     {tab.label}
@@ -1556,7 +1635,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
               {/* Shared Batch Source & Tags */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <div>
-                  <label htmlFor="imp-source" className="block text-[11px] font-semibold text-slate-700 mb-1">
+                  <label htmlFor="imp-source" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                     Batch Source Label
                   </label>
                   <input
@@ -1565,11 +1644,14 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                     value={batchSource}
                     onChange={(e) => setBatchSource(e.target.value)}
                     placeholder="e.g. Excel Export / Signup Form"
-                    className="w-full h-8 px-2.5 text-xs bg-white border border-slate-300 rounded focus:outline-none focus:border-[#0F2A44]"
+                    className="w-full h-8 px-2.5 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded focus:outline-none focus:border-[#0F2A44]"
                   />
+                  <p className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-1">
+                    Internal note recording where this contact list came from (for compliance and tracking).
+                  </p>
                 </div>
                 <div>
-                  <label htmlFor="imp-tags" className="block text-[11px] font-semibold text-slate-700 mb-1">
+                  <label htmlFor="imp-tags" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                     Batch Tags (comma-separated)
                   </label>
                   <input
@@ -1578,8 +1660,11 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                     value={batchTagsInput}
                     onChange={(e) => setBatchTagsInput(e.target.value)}
                     placeholder="wave-1, december-2026"
-                    className="w-full h-8 px-2.5 text-xs bg-white border border-slate-300 rounded focus:outline-none focus:border-[#0F2A44]"
+                    className="w-full h-8 px-2.5 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded focus:outline-none focus:border-[#0F2A44]"
                   />
+                  <p className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-1">
+                    Labels attached to every imported contact so you can filter, export, or email one group at a time.
+                  </p>
                 </div>
               </div>
 
@@ -1601,14 +1686,14 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                     className={`border-2 border-dashed rounded-lg p-4 text-center transition-colors ${
                       isDraggingFile
                         ? 'border-[#0F2A44] bg-blue-50/70'
-                        : 'border-slate-300 bg-white hover:border-slate-400'
+                        : 'border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1623] hover:border-slate-400'
                     }`}
                   >
-                    <FileSpreadsheet className="w-6 h-6 text-[#0F2A44] mx-auto mb-1.5" />
-                    <p className="text-xs font-semibold text-slate-800">
+                    <FileSpreadsheet className="w-6 h-6 text-[#0F2A44] dark:text-teal-400 mx-auto mb-1.5" />
+                    <p className="text-xs font-semibold text-slate-800 dark:text-slate-200">
                       Drag &amp; drop a CSV or spreadsheet to validate &amp; deduplicate
                     </p>
-                    <p className="text-[11px] text-slate-500 mt-0.5">
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
                       Supports <code>.csv</code>, <code>.tsv</code>, <code>.txt</code>, and <code>.xlsx</code> (10,000+ rows processed in 200-row batches)
                     </p>
                     <div className="mt-2.5 flex flex-wrap items-center justify-center gap-2">
@@ -1629,7 +1714,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                       <button
                         type="button"
                         onClick={handleDownloadSampleCsv}
-                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11.5px] font-semibold rounded border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11.5px] font-semibold rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1623] text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/60"
                       >
                         <Download className="w-3.5 h-3.5" />
                         <span>Sample CSV</span>
@@ -1638,14 +1723,14 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                   </div>
 
                   {fileRows.length > 0 && (
-                    <div className="bg-white border border-slate-200 rounded-md p-3 space-y-2.5">
+                    <div className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-slate-800 rounded-md p-3 space-y-2.5">
                       <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                        <span className="font-bold text-slate-800 truncate max-w-[200px]" title={uploadedFileName}>
+                        <span className="font-bold text-slate-800 dark:text-slate-200 truncate max-w-[200px]" title={uploadedFileName}>
                           Column Mapping ({uploadedFileName})
                         </span>
                         <div className="flex flex-wrap items-center gap-2.5">
                           {uploadedRawText && (
-                            <label className="inline-flex items-center gap-1 text-slate-600">
+                            <label className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-400">
                               <span>Delimiter</span>
                               <select
                                 value={csvDelimiter}
@@ -1653,7 +1738,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                                   handleCsvDelimiterChange(e.target.value as 'auto' | ImportDelimiter)
                                 }
                                 aria-label="CSV delimiter"
-                                className="h-6 px-1 text-[10.5px] border border-slate-300 rounded bg-white"
+                                className="h-6 px-1 text-[10.5px] border border-slate-300 dark:border-slate-700 rounded bg-white dark:bg-[#0F1623]"
                               >
                                 <option value="auto">Auto</option>
                                 <option value=",">Comma (,)</option>
@@ -1663,7 +1748,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                               </select>
                             </label>
                           )}
-                          <label className="inline-flex items-center gap-1 text-slate-600 cursor-pointer">
+                          <label className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-400 cursor-pointer">
                             <input
                               type="checkbox"
                               checked={fileMapping.hasHeader}
@@ -1676,7 +1761,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                           <button
                             type="button"
                             onClick={handleClearUploadedFile}
-                            className="text-red-600 hover:underline font-medium"
+                            className="text-red-600 dark:text-red-400 hover:underline font-medium"
                           >
                             Clear
                           </button>
@@ -1685,15 +1770,15 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
 
                       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                         <div>
-                          <label className="block text-[10.5px] font-semibold text-slate-600 mb-1">
-                            Email Col <span className="text-red-600">*</span>
+                          <label className="block text-[10.5px] font-semibold text-slate-600 dark:text-slate-400 mb-1">
+                            Email Col <span className="text-red-600 dark:text-red-400">*</span>
                           </label>
                           <select
                             value={fileMapping.emailCol}
                             onChange={(e) =>
                               setFileMapping((m) => ({ ...m, emailCol: Number(e.target.value) }))
                             }
-                            className="w-full h-7 px-1.5 text-[11px] border border-slate-300 rounded bg-white"
+                            className="w-full h-7 px-1.5 text-[11px] border border-slate-300 dark:border-slate-700 rounded bg-white dark:bg-[#0F1623]"
                           >
                             {Array.from({ length: maxColumns }).map((_, idx) => (
                               <option key={idx} value={idx}>
@@ -1704,7 +1789,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                           </select>
                         </div>
                         <div>
-                          <label className="block text-[10.5px] font-semibold text-slate-600 mb-1">
+                          <label className="block text-[10.5px] font-semibold text-slate-600 dark:text-slate-400 mb-1">
                             First / Full Name
                           </label>
                           <select
@@ -1713,7 +1798,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                               const val = Number(e.target.value);
                               setFileMapping((m) => ({ ...m, nameCol: val >= 0 ? val : null }));
                             }}
-                            className="w-full h-7 px-1.5 text-[11px] border border-slate-300 rounded bg-white"
+                            className="w-full h-7 px-1.5 text-[11px] border border-slate-300 dark:border-slate-700 rounded bg-white dark:bg-[#0F1623]"
                           >
                             <option value={-1}>None</option>
                             {Array.from({ length: maxColumns }).map((_, idx) => (
@@ -1725,7 +1810,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                           </select>
                         </div>
                         <div>
-                          <label className="block text-[10.5px] font-semibold text-slate-600 mb-1">
+                          <label className="block text-[10.5px] font-semibold text-slate-600 dark:text-slate-400 mb-1">
                             Last Name Col
                           </label>
                           <select
@@ -1734,7 +1819,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                               const val = Number(e.target.value);
                               setFileMapping((m) => ({ ...m, lastNameCol: val >= 0 ? val : null }));
                             }}
-                            className="w-full h-7 px-1.5 text-[11px] border border-slate-300 rounded bg-white"
+                            className="w-full h-7 px-1.5 text-[11px] border border-slate-300 dark:border-slate-700 rounded bg-white dark:bg-[#0F1623]"
                           >
                             <option value={-1}>None</option>
                             {Array.from({ length: maxColumns }).map((_, idx) => (
@@ -1746,7 +1831,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                           </select>
                         </div>
                         <div>
-                          <label className="block text-[10.5px] font-semibold text-slate-600 mb-1">
+                          <label className="block text-[10.5px] font-semibold text-slate-600 dark:text-slate-400 mb-1">
                             Tags Col
                           </label>
                           <select
@@ -1755,7 +1840,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                               const val = Number(e.target.value);
                               setFileMapping((m) => ({ ...m, tagsCol: val >= 0 ? val : null }));
                             }}
-                            className="w-full h-7 px-1.5 text-[11px] border border-slate-300 rounded bg-white"
+                            className="w-full h-7 px-1.5 text-[11px] border border-slate-300 dark:border-slate-700 rounded bg-white dark:bg-[#0F1623]"
                           >
                             <option value={-1}>None</option>
                             {Array.from({ length: maxColumns }).map((_, idx) => (
@@ -1791,11 +1876,11 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
 
               {/* PATH 4b: MANUAL SINGLE ENTRY (inline validation, duplicate warning, persistent focus, session list) */}
               {importPath === 'manual' && (
-                <form onSubmit={handleManualSingleSubmit} className="space-y-2.5 bg-white border border-slate-200 rounded-md p-3">
+                <form onSubmit={handleManualSingleSubmit} className="space-y-2.5 bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-slate-800 rounded-md p-3">
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                     <div className="sm:col-span-1">
-                      <label htmlFor="manual-email" className="block text-[11px] font-semibold text-slate-700 mb-1">
-                        Email <span className="text-red-600">*</span>
+                      <label htmlFor="manual-email" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                        Email <span className="text-red-600 dark:text-red-400">*</span>
                       </label>
                       <input
                         ref={singleEmailRef}
@@ -1806,16 +1891,16 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                         placeholder="claimant@example.com"
                         className={`w-full h-8 px-2.5 text-xs border rounded focus:outline-none ${
                           singleEmail.trim() && !singleSyntaxValid
-                            ? 'border-red-400 bg-red-50/40'
+                            ? 'border-red-400 bg-red-50/40 dark:bg-red-950/30'
                             : singleExistingStatus
-                            ? 'border-amber-400 bg-amber-50/40'
-                            : 'border-slate-300 focus:border-[#0F2A44]'
+                            ? 'border-amber-400 bg-amber-50/40 dark:bg-amber-950/30'
+                            : 'border-slate-300 dark:border-slate-700 focus:border-[#0F2A44]'
                         }`}
                         required
                       />
                     </div>
                     <div>
-                      <label htmlFor="manual-name" className="block text-[11px] font-semibold text-slate-700 mb-1">
+                      <label htmlFor="manual-name" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                         Name (Optional)
                       </label>
                       <input
@@ -1824,11 +1909,11 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                         value={singleName}
                         onChange={(e) => setSingleName(e.target.value)}
                         placeholder="Full name"
-                        className="w-full h-8 px-2.5 text-xs border border-slate-300 rounded focus:outline-none focus:border-[#0F2A44]"
+                        className="w-full h-8 px-2.5 text-xs border border-slate-300 dark:border-slate-700 rounded focus:outline-none focus:border-[#0F2A44]"
                       />
                     </div>
                     <div>
-                      <label htmlFor="manual-tag" className="block text-[11px] font-semibold text-slate-700 mb-1">
+                      <label htmlFor="manual-tag" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                         Tag (Optional)
                       </label>
                       <input
@@ -1837,14 +1922,14 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                         value={singleTag}
                         onChange={(e) => setSingleTag(e.target.value)}
                         placeholder="priority"
-                        className="w-full h-8 px-2.5 text-xs border border-slate-300 rounded focus:outline-none focus:border-[#0F2A44]"
+                        className="w-full h-8 px-2.5 text-xs border border-slate-300 dark:border-slate-700 rounded focus:outline-none focus:border-[#0F2A44]"
                       />
                     </div>
                   </div>
 
                   {/* Inline Live Feedback */}
                   {singleEmail.trim() && !singleSyntaxValid && (
-                    <p className="text-[11px] text-red-600 font-medium">
+                    <p className="text-[11px] text-red-600 dark:text-red-400 font-medium">
                       Invalid email syntax — please verify before submitting.
                     </p>
                   )}
@@ -1852,8 +1937,8 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                     <div
                       className={`text-[11px] px-2.5 py-1.5 rounded border font-medium ${
                         SUPPRESSED_SUBSCRIBER_STATUSES.has(singleExistingStatus)
-                          ? 'bg-red-50 border-red-200 text-red-700'
-                          : 'bg-amber-50 border-amber-200 text-amber-800'
+                          ? 'bg-red-50 dark:bg-red-950/40 border-red-200 dark:border-red-900/70 text-red-700 dark:text-red-400'
+                          : 'bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-900/70 text-amber-800 dark:text-amber-300'
                       }`}
                     >
                       {SUPPRESSED_SUBSCRIBER_STATUSES.has(singleExistingStatus)
@@ -1863,8 +1948,8 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                   )}
 
                   <div className="flex items-center justify-between pt-1">
-                    <span className="text-[11px] text-slate-500 font-medium">
-                      Added this session: <strong className="text-[#0F2A44]">{sessionAddedList.length}</strong>
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400 font-medium">
+                      Added this session: <strong className="text-[#0F2A44] dark:text-teal-400">{sessionAddedList.length}</strong>
                     </span>
                     <button
                       type="submit"
@@ -1876,12 +1961,12 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                   </div>
 
                   {sessionAddedList.length > 0 && (
-                    <div className="pt-2 border-t border-slate-100 space-y-1">
-                      <div className="text-[10.5px] font-semibold text-slate-500 uppercase">
+                    <div className="pt-2 border-t border-slate-100 dark:border-slate-800/70 space-y-1">
+                      <div className="text-[10.5px] font-semibold text-slate-500 dark:text-slate-400 uppercase">
                         Recent Session Entries
                       </div>
                       {sessionAddedList.slice(0, 5).map((item, idx) => (
-                        <div key={`${item.email}-${idx}`} className="text-[11px] text-slate-700 flex justify-between">
+                        <div key={`${item.email}-${idx}`} className="text-[11px] text-slate-700 dark:text-slate-300 flex justify-between">
                           <span className="truncate font-mono">{item.email}</span>
                           <span className="text-slate-400 truncate ml-2">{item.name || '—'}</span>
                         </div>
@@ -1893,8 +1978,8 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
 
               {/* PATH 4c: PASTE A LIST */}
               {importPath === 'paste' && (
-                <div className="space-y-2.5 bg-white border border-slate-200 rounded-md p-3">
-                  <label htmlFor="paste-list-area" className="block text-[11px] font-semibold text-slate-700">
+                <div className="space-y-2.5 bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-slate-800 rounded-md p-3">
+                  <label htmlFor="paste-list-area" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300">
                     Paste addresses separated by commas, semicolons, spaces, or newlines
                   </label>
                   <textarea
@@ -1903,7 +1988,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                     value={pasteText}
                     onChange={(e) => setPasteText(e.target.value)}
                     placeholder={'alice@example.com, bob@example.com\n"Carol Reed" <carol@example.com>; dave@example.org'}
-                    className="w-full p-2.5 text-xs font-mono border border-slate-300 rounded focus:outline-none focus:border-[#0F2A44]"
+                    className="w-full p-2.5 text-xs font-mono border border-slate-300 dark:border-slate-700 rounded focus:outline-none focus:border-[#0F2A44]"
                   />
                   {pasteImportPlan && (
                     <ImportPreviewTable
@@ -1926,8 +2011,8 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
 
               {/* PATH D: GOOGLE DRIVE / SHEETS PUBLIC URL */}
               {importPath === 'url' && (
-                <form onSubmit={handleUrlImport} className="space-y-2 bg-white border border-slate-200 rounded-md p-3">
-                  <label htmlFor="drive-url-input" className="block text-[11px] font-semibold text-slate-700">
+                <form onSubmit={handleUrlImport} className="space-y-2 bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-slate-800 rounded-md p-3">
+                  <label htmlFor="drive-url-input" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300">
                     Public Google Sheets / Drive CSV URL
                   </label>
                   <div className="flex gap-2">
@@ -1939,7 +2024,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                         value={importUrl}
                         onChange={(e) => setImportUrl(e.target.value)}
                         placeholder="https://docs.google.com/spreadsheets/d/..."
-                        className="w-full h-8 pl-8 pr-2.5 text-xs border border-slate-300 rounded focus:outline-none focus:border-[#0F2A44]"
+                        className="w-full h-8 pl-8 pr-2.5 text-xs border border-slate-300 dark:border-slate-700 rounded focus:outline-none focus:border-[#0F2A44]"
                         required
                       />
                     </div>
@@ -1956,28 +2041,28 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
 
               {/* POST-IMPORT SUMMARY & REJECTED ROWS DOWNLOAD */}
               {importSummary && (
-                <div className="bg-white border border-slate-300 rounded-md p-3 space-y-2 text-xs">
-                  <div className="font-bold text-slate-900">Import Summary</div>
+                <div className="bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded-md p-3 space-y-2 text-xs">
+                  <div className="font-bold text-slate-900 dark:text-slate-100">Import Summary</div>
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
-                    <div className="p-2 rounded bg-emerald-50 border border-emerald-200">
-                      <div className="text-emerald-700 font-semibold">Added</div>
-                      <div className="text-sm font-bold text-emerald-900 tabular-nums">{importSummary.added}</div>
+                    <div className="p-2 rounded bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900/70">
+                      <div className="text-emerald-700 dark:text-emerald-400 font-semibold">Added</div>
+                      <div className="text-sm font-bold text-emerald-900 dark:text-emerald-200 tabular-nums">{importSummary.added}</div>
                     </div>
-                    <div className="p-2 rounded bg-slate-50 border border-slate-200">
-                      <div className="text-slate-600 font-semibold">Duplicates</div>
-                      <div className="text-sm font-bold text-slate-900 tabular-nums">
+                    <div className="p-2 rounded bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800">
+                      <div className="text-slate-600 dark:text-slate-400 font-semibold">Duplicates</div>
+                      <div className="text-sm font-bold text-slate-900 dark:text-slate-100 tabular-nums">
                         {importSummary.skippedDuplicate}
                       </div>
                     </div>
-                    <div className="p-2 rounded bg-red-50 border border-red-200">
-                      <div className="text-red-700 font-semibold">Suppressed</div>
-                      <div className="text-sm font-bold text-red-900 tabular-nums">
+                    <div className="p-2 rounded bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/70">
+                      <div className="text-red-700 dark:text-red-400 font-semibold">Suppressed</div>
+                      <div className="text-sm font-bold text-red-900 dark:text-red-200 tabular-nums">
                         {importSummary.skippedSuppressed}
                       </div>
                     </div>
-                    <div className="p-2 rounded bg-amber-50 border border-amber-200">
-                      <div className="text-amber-800 font-semibold">Invalid</div>
-                      <div className="text-sm font-bold text-amber-950 tabular-nums">
+                    <div className="p-2 rounded bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900/70">
+                      <div className="text-amber-800 dark:text-amber-300 font-semibold">Invalid</div>
+                      <div className="text-sm font-bold text-amber-950 dark:text-amber-200 tabular-nums">
                         {importSummary.rejectedInvalid}
                       </div>
                     </div>
@@ -1991,7 +2076,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                           buildRejectedImportCsv(importSummary.rejectedRows)
                         )
                       }
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-semibold rounded border border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100"
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-semibold rounded border border-amber-300 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/60"
                     >
                       <Download className="w-3.5 h-3.5" />
                       <span>Download Rejected Rows CSV ({importSummary.rejectedRows.length})</span>
@@ -2001,49 +2086,81 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
               )}
             </div>
 
-            {/* SUBSCRIBER DIRECTORY WITH STATUS FILTER & EXPORT */}
-            <div className="p-3 border-b border-slate-200 flex flex-wrap items-center gap-2">
-              <div className="relative flex-1 min-w-[160px]">
-                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  value={subSearch}
-                  onChange={(e) => setSubSearch(e.target.value)}
-                  placeholder="Search email, name, tag, source..."
-                  className="w-full h-8 pl-8 pr-2.5 text-xs border border-slate-300 rounded focus:outline-none focus:border-[#0F2A44]"
-                />
+            {/* SUBSCRIBER DIRECTORY WITH STATUS + TAG FILTER & FILTERED CSV EXPORT */}
+            <div className="p-3 border-b border-slate-200 dark:border-slate-800 space-y-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative flex-1 min-w-[160px]">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={subSearch}
+                    onChange={(e) => setSubSearch(e.target.value)}
+                    placeholder="Search email, name, tag, source..."
+                    className="w-full h-8 pl-8 pr-2.5 text-xs border border-slate-300 dark:border-slate-700 rounded focus:outline-none focus:border-[#0F2A44]"
+                  />
+                </div>
+                <select
+                  value={subStatusFilter}
+                  onChange={(e) => setSubStatusFilter(e.target.value as 'all' | SubscriberStatus)}
+                  className="h-8 px-2 text-xs border border-slate-300 dark:border-slate-700 rounded bg-white dark:bg-[#0F1623]"
+                  aria-label="Filter subscribers by status"
+                >
+                  <option value="all">All Statuses ({subscribers.length})</option>
+                  <option value="subscribed">Subscribed ({kpiStats.active})</option>
+                  <option value="pending">Pending</option>
+                  <option value="unsubscribed">Unsubscribed ({kpiStats.unsubscribed})</option>
+                  <option value="bounced">Bounced ({kpiStats.bounced})</option>
+                  <option value="complained">Complained ({kpiStats.complained})</option>
+                </select>
+                {allSubscriberTags.length > 0 && (
+                  <select
+                    value={subTagFilter}
+                    onChange={(e) => setSubTagFilter(e.target.value)}
+                    className="h-8 px-2 text-xs border border-slate-300 dark:border-slate-700 rounded bg-white dark:bg-[#0F1623]"
+                    aria-label="Filter subscribers by tag or wave"
+                  >
+                    <option value="all">All Tags / Waves</option>
+                    {allSubscriberTags.map(([tag, count]) => (
+                      <option key={tag} value={tag}>
+                        #{tag} ({count})
+                      </option>
+                    ))}
+                  </select>
+                )}
+                <button
+                  type="button"
+                  onClick={handleExportFilteredSubscribersCsv}
+                  disabled={filteredSubscribers.length === 0}
+                  className="inline-flex items-center gap-1.5 h-8 px-3 text-[11.5px] font-semibold rounded bg-teal-600 dark:bg-teal-500 text-white dark:text-slate-950 hover:bg-teal-700 dark:hover:bg-teal-400 disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Export Filtered CSV ({filteredSubscribers.length.toLocaleString()})</span>
+                </button>
               </div>
-              <select
-                value={subStatusFilter}
-                onChange={(e) => setSubStatusFilter(e.target.value as 'all' | SubscriberStatus)}
-                className="h-8 px-2 text-xs border border-slate-300 rounded bg-white"
-                aria-label="Filter subscribers by status"
-              >
-                <option value="all">All ({subscribers.length})</option>
-                <option value="subscribed">Subscribed ({kpiStats.active})</option>
-                <option value="pending">Pending</option>
-                <option value="unsubscribed">Unsubscribed ({kpiStats.unsubscribed})</option>
-                <option value="bounced">Bounced ({kpiStats.bounced})</option>
-                <option value="complained">Complained ({kpiStats.complained})</option>
-              </select>
-              <button
-                type="button"
-                onClick={() =>
-                  triggerCsvDownload(
-                    `dws-subscribers-${new Date().toISOString().slice(0, 10)}.csv`,
-                    buildSubscribersCsv(filteredSubscribers)
-                  )
-                }
-                className="inline-flex items-center gap-1 h-8 px-2.5 text-[11px] font-semibold rounded border border-slate-300 bg-white text-slate-700 hover:bg-slate-50"
-              >
-                <Download className="w-3.5 h-3.5" />
-                <span>CSV</span>
-              </button>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                <span>
+                  Showing <strong className="text-slate-700 dark:text-slate-200 tabular-nums">{filteredSubscribers.length.toLocaleString()}</strong> of{' '}
+                  <span className="tabular-nums">{subscribers.length.toLocaleString()}</span> contacts — CSV export downloads only the filtered rows shown below.
+                </span>
+                {(subSearch.trim() || subStatusFilter !== 'all' || subTagFilter !== 'all') && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSubSearch('');
+                      setSubStatusFilter('all');
+                      setSubTagFilter('all');
+                    }}
+                    className="text-teal-700 dark:text-teal-400 hover:underline font-medium cursor-pointer"
+                  >
+                    Clear filters
+                  </button>
+                )}
+              </div>
             </div>
 
-            <div className="divide-y divide-slate-200 max-h-[420px] overflow-y-auto">
+            <div className="divide-y divide-slate-200 dark:divide-slate-800 max-h-[420px] overflow-y-auto">
               {filteredSubscribers.length === 0 ? (
-                <div className="p-6 text-center text-xs text-slate-500">
+                <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">
                   No subscribers match your current filter.
                 </div>
               ) : (
@@ -2051,7 +2168,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                   <div key={sub.id} className="px-4 py-2.5 flex items-center justify-between gap-2 text-xs">
                     <div className="min-w-0 space-y-0.5">
                       <div className="flex items-center gap-1.5 flex-wrap">
-                        <span className="font-medium text-slate-900 truncate">{sub.email}</span>
+                        <span className="font-medium text-slate-900 dark:text-slate-100 truncate">{sub.email}</span>
                         <span
                           className={`px-1.5 py-0.5 text-[10px] font-semibold rounded border ${
                             SUBSCRIBER_STATUS_BADGE[sub.status]
@@ -2060,7 +2177,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                           {sub.status}
                         </span>
                       </div>
-                      <div className="text-[11px] text-slate-500 truncate">
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
                         {sub.name ? `${sub.name} · ` : ''}
                         {sub.source || sub.consentSource}
                         {sub.sendCount > 0 ? ` · ${sub.sendCount} sent` : ''}
@@ -2070,7 +2187,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                           {sub.tags.map((t) => (
                             <span
                               key={t}
-                              className="px-1.5 py-0.5 text-[10px] rounded bg-slate-100 text-slate-700 border border-slate-200"
+                              className="px-1.5 py-0.5 text-[10px] rounded bg-slate-100 dark:bg-slate-800/80 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-800"
                             >
                               #{t}
                             </span>
@@ -2082,7 +2199,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                       <button
                         type="button"
                         onClick={() => handleToggleSubscriberStatus(sub)}
-                        className="px-2 py-1 text-[11px] font-medium rounded border border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+                        className="px-2 py-1 text-[11px] font-medium rounded border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F1623] text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/60"
                       >
                         {sub.status === 'subscribed' ? 'Unsubscribe' : 'Resubscribe'}
                       </button>
@@ -2090,7 +2207,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                         type="button"
                         onClick={() => handleDeleteSubscriber(sub.id)}
                         aria-label={`Delete ${sub.email}`}
-                        className="p-1 text-red-600 hover:text-red-800 border border-slate-200 rounded bg-white"
+                        className="p-1 text-red-600 dark:text-red-400 hover:text-red-800 border border-slate-200 dark:border-slate-800 rounded bg-white dark:bg-[#0F1623]"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
@@ -2100,21 +2217,25 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
               )}
             </div>
           </section>
-        </div>
+            </div>
+          )}
 
         {/* RIGHT COLUMN: COMPLIANT CAMPAIGN COMPOSER, DESKTOP/MOBILE LIVE PREVIEW & PRE-FLIGHT */}
-        <div className="lg:col-span-7 space-y-5">
+        {(showComposer || showDeliverability) && (
+        <div className={activeSection === 'all' ? 'lg:col-span-7 space-y-5' : 'lg:col-span-12 space-y-5'}>
+          {showComposer && (
+          <>
           <section
             ref={composerSectionRef}
-            className="bg-white border border-slate-200 rounded-lg p-4 sm:p-5 space-y-4"
+            className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-slate-800 rounded-xl p-4 sm:p-5 space-y-4"
           >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h2 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
-                  <Send className="w-4 h-4 text-[#0F2A44]" />
+                <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                  <Send className="w-4 h-4 text-[#0F2A44] dark:text-teal-400" />
                   <span>Compliant Bulk Email Composer (Resend Subdomain)</span>
                 </h2>
-                <p className="text-[11.5px] text-slate-500 mt-0.5">
+                <p className="text-[11.5px] text-slate-500 dark:text-slate-400 mt-0.5">
                   Sends exclusively from <code>mail.departmentofworkforceservices.com.ng</code> with HMAC-SHA256 RFC-8058 one-click unsubscribe headers.
                 </p>
               </div>
@@ -2130,7 +2251,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                 <button
                   type="button"
                   onClick={handleLoadClaimTemplate}
-                  className="inline-flex items-center gap-1 text-[11px] font-semibold px-2.5 py-0.5 rounded border border-blue-200 bg-blue-50 text-[#0F2A44] hover:bg-blue-100 cursor-pointer"
+                  className="inline-flex items-center gap-1 text-[11px] font-semibold px-2.5 py-0.5 rounded border border-blue-200 dark:border-sky-900/70 bg-blue-50 dark:bg-sky-950/40 text-[#0F2A44] dark:text-teal-400 hover:bg-blue-100 dark:hover:bg-sky-900/60 cursor-pointer"
                 >
                   <span>Load Benefit Notice Template</span>
                 </button>
@@ -2138,7 +2259,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                   <button
                     type="button"
                     onClick={onCopySenderLink}
-                    className="inline-flex items-center gap-1 text-[11px] font-semibold px-2.5 py-0.5 rounded border border-slate-300 bg-white text-[#0F2A44] hover:bg-slate-50 cursor-pointer"
+                    className="inline-flex items-center gap-1 text-[11px] font-semibold px-2.5 py-0.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1623] text-[#0F2A44] dark:text-teal-400 hover:bg-slate-50 dark:hover:bg-slate-800/60 cursor-pointer"
                   >
                     <Copy className="w-3 h-3" />
                     <span>Share Sender Link</span>
@@ -2147,8 +2268,8 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                 <span
                   className={`text-[11px] font-semibold px-2 py-0.5 rounded border ${
                     resendConfigured
-                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                      : 'bg-amber-50 text-amber-800 border-amber-200'
+                      ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 border-emerald-200 dark:border-emerald-900/70'
+                      : 'bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-900/70'
                   }`}
                 >
                   {resendConfigured ? 'Resend API Ready' : 'Missing RESEND_API_KEY'}
@@ -2156,8 +2277,8 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                 <span
                   className={`text-[11px] font-semibold px-2 py-0.5 rounded border ${
                     webhookConfigured
-                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                      : 'bg-slate-100 text-slate-600 border-slate-200'
+                      ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 border-emerald-200 dark:border-emerald-900/70'
+                      : 'bg-slate-100 dark:bg-slate-800/80 text-slate-600 dark:text-slate-400 border-slate-200 dark:border-slate-800'
                   }`}
                 >
                   {webhookConfigured ? 'Webhook Verified' : 'Webhook Secret Optional'}
@@ -2168,7 +2289,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
             {/* Sender Identity */}
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div>
-                <label htmlFor="cmp-from-name" className="block text-[11px] font-semibold text-slate-700 mb-1">
+                <label htmlFor="cmp-from-name" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                   From Name
                 </label>
                 <input
@@ -2176,11 +2297,14 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                   type="text"
                   value={campFromName}
                   onChange={(e) => setCampFromName(e.target.value)}
-                  className="w-full h-8.5 px-2.5 text-xs border border-slate-300 rounded focus:outline-none focus:border-[#0F2A44]"
+                  className="w-full h-8.5 px-2.5 text-xs border border-slate-300 dark:border-slate-700 rounded focus:outline-none focus:border-[#0F2A44]"
                 />
+                <p className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-1">
+                  The sender display name recipients see in their inbox before opening.
+                </p>
               </div>
               <div>
-                <label htmlFor="cmp-from-email" className="block text-[11px] font-semibold text-slate-700 mb-1">
+                <label htmlFor="cmp-from-email" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                   Sending Address (<code>mail.</code> subdomain only)
                 </label>
                 <input
@@ -2189,15 +2313,19 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                   value={campFromEmail}
                   onChange={(e) => setCampFromEmail(e.target.value)}
                   className={`w-full h-8.5 px-2.5 text-xs border rounded focus:outline-none ${
-                    subdomainCheck.ok ? 'border-slate-300 focus:border-[#0F2A44]' : 'border-red-400 bg-red-50/40'
+                    subdomainCheck.ok ? 'border-slate-300 dark:border-slate-700 focus:border-[#0F2A44]' : 'border-red-400 bg-red-50/40 dark:bg-red-950/30'
                   }`}
                 />
-                {!subdomainCheck.ok && (
-                  <p className="text-[10.5px] text-red-600 mt-1">{subdomainCheck.error}</p>
+                {!subdomainCheck.ok ? (
+                  <p className="text-[10.5px] text-red-600 dark:text-red-400 mt-1">{subdomainCheck.error}</p>
+                ) : (
+                  <p className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-1">
+                    Verified Resend sender address on your dedicated mail subdomain.
+                  </p>
                 )}
               </div>
               <div>
-                <label htmlFor="cmp-reply-to" className="block text-[11px] font-semibold text-slate-700 mb-1">
+                <label htmlFor="cmp-reply-to" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                   Reply-To (HmailPlus Mailbox)
                 </label>
                 <input
@@ -2205,22 +2333,25 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                   type="email"
                   value={campReplyTo}
                   onChange={(e) => setCampReplyTo(e.target.value)}
-                  className="w-full h-8.5 px-2.5 text-xs border border-slate-300 rounded focus:outline-none focus:border-[#0F2A44]"
+                  className="w-full h-8.5 px-2.5 text-xs border border-slate-300 dark:border-slate-700 rounded focus:outline-none focus:border-[#0F2A44]"
                 />
+                <p className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-1">
+                  Inbox that receives replies whenever a recipient hits &ldquo;Reply&rdquo;.
+                </p>
               </div>
             </div>
 
             {/* Audience, Type, Batch Throttle */}
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-slate-50 border border-slate-200 rounded-md p-3">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 rounded-md p-3">
               <div>
-                <label htmlFor="cmp-audience" className="block text-[11px] font-semibold text-slate-700 mb-1">
+                <label htmlFor="cmp-audience" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                   Target Audience ({targetAudienceCount} eligible)
                 </label>
                 <select
                   id="cmp-audience"
                   value={audienceTag}
                   onChange={(e) => setAudienceTag(e.target.value)}
-                  className="w-full h-8 px-2 text-xs bg-white border border-slate-300 rounded"
+                  className="w-full h-8 px-2 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded"
                 >
                   <option value="">All Active Subscribers ({kpiStats.active})</option>
                   {availableTags.map(([tag, count]) => (
@@ -2229,17 +2360,20 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                     </option>
                   ))}
                 </select>
+                <p className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-1">
+                  Choose everyone subscribed or narrow delivery to one tag or wave.
+                </p>
               </div>
               <div>
-                <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                   Template Style
                 </label>
-                <div className="grid grid-cols-2 gap-1 p-0.5 bg-slate-200/70 rounded h-8">
+                <div className="grid grid-cols-2 gap-1 p-0.5 bg-slate-200/70 dark:bg-slate-800 rounded h-8">
                   <button
                     type="button"
                     onClick={() => setCampType('newsletter')}
                     className={`text-[11px] font-semibold rounded ${
-                      campType === 'newsletter' ? 'bg-white text-[#0F2A44]' : 'text-slate-600'
+                      campType === 'newsletter' ? 'bg-white dark:bg-[#0F1623] text-[#0F2A44] dark:text-teal-400' : 'text-slate-600 dark:text-slate-400'
                     }`}
                   >
                     Newsletter
@@ -2248,35 +2382,41 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                     type="button"
                     onClick={() => setCampType('promotion')}
                     className={`text-[11px] font-semibold rounded ${
-                      campType === 'promotion' ? 'bg-white text-[#0F2A44]' : 'text-slate-600'
+                      campType === 'promotion' ? 'bg-white dark:bg-[#0F1623] text-[#0F2A44] dark:text-teal-400' : 'text-slate-600 dark:text-slate-400'
                     }`}
                   >
                     Announcement
                   </button>
                 </div>
+                <p className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-1">
+                  Switches the email layout header between formal notice and announcement styling.
+                </p>
               </div>
               <div>
-                <label htmlFor="cmp-throttle" className="block text-[11px] font-semibold text-slate-700 mb-1">
+                <label htmlFor="cmp-throttle" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                   Batch Rate Limit
                 </label>
                 <select
                   id="cmp-throttle"
                   value={batchDelayMs}
                   onChange={(e) => setBatchDelayMs(Number(e.target.value))}
-                  className="w-full h-8 px-2 text-xs bg-white border border-slate-300 rounded"
+                  className="w-full h-8 px-2 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded"
                 >
                   <option value={600}>Standard (100 / 0.6s)</option>
                   <option value={1000}>Safe Warmup (100 / 1.0s)</option>
                   <option value={1500}>Conservative (100 / 1.5s)</option>
                 </select>
+                <p className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-1">
+                  Pause between API batches to protect domain reputation and avoid spam throttling.
+                </p>
               </div>
             </div>
 
             {/* Delivery Mode: Immediate Broadcast vs Batch Automation Schedule */}
-            <div className="rounded-md border border-slate-200 bg-slate-50 p-3 space-y-3">
+            <div className="rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/70 p-3 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="text-[11.5px] font-bold text-slate-900 flex items-center gap-1.5">
-                  <Clock className="w-3.5 h-3.5 text-[#0F2A44]" />
+                <div className="text-[11.5px] font-bold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                  <Clock className="w-3.5 h-3.5 text-[#0F2A44] dark:text-teal-400" />
                   <span>Batch Sending Automation &amp; Interval Setup</span>
                 </div>
                 <div className="inline-grid grid-cols-2 gap-1 p-0.5 bg-slate-200/80 rounded text-[11px] font-semibold">
@@ -2284,7 +2424,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                     type="button"
                     onClick={() => setDeliveryMode('drip')}
                     className={`px-2.5 py-1 rounded cursor-pointer ${
-                      deliveryMode === 'drip' ? 'bg-white text-[#0F2A44]' : 'text-slate-600'
+                      deliveryMode === 'drip' ? 'bg-white dark:bg-[#0F1623] text-[#0F2A44] dark:text-teal-400' : 'text-slate-600 dark:text-slate-400'
                     }`}
                   >
                     Automated Batches
@@ -2293,7 +2433,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                     type="button"
                     onClick={() => setDeliveryMode('instant')}
                     className={`px-2.5 py-1 rounded cursor-pointer ${
-                      deliveryMode === 'instant' ? 'bg-white text-[#0F2A44]' : 'text-slate-600'
+                      deliveryMode === 'instant' ? 'bg-white dark:bg-[#0F1623] text-[#0F2A44] dark:text-teal-400' : 'text-slate-600 dark:text-slate-400'
                     }`}
                   >
                     Send All Now
@@ -2302,12 +2442,12 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
               </div>
 
               {deliveryMode === 'drip' && (
-                <div className="space-y-3 pt-1 border-t border-slate-200">
+                <div className="space-y-3 pt-1 border-t border-slate-200 dark:border-slate-800">
                   {/* Recommended Automation Interval Presets */}
                   <div className="space-y-1.5">
-                    <div className="text-[10.5px] font-semibold text-slate-600 flex items-center justify-between">
+                    <div className="text-[10.5px] font-semibold text-slate-600 dark:text-slate-400 flex items-center justify-between">
                       <span>Recommended Deliverability Cadence Presets (click to apply)</span>
-                      <span className="text-emerald-700 font-bold">Best default: 50 emails / 45 min</span>
+                      <span className="text-emerald-700 dark:text-emerald-400 font-bold">Best default: 50 emails / 45 min</span>
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                       {BATCH_AUTOMATION_PRESETS.map((preset) => {
@@ -2322,25 +2462,25 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                             onClick={() => handleApplyAutomationPreset(preset.id)}
                             className={`text-left p-2.5 rounded-lg border transition-colors cursor-pointer ${
                               active
-                                ? 'bg-white border-[#0F2A44] ring-1 ring-[#0F2A44]/20 shadow-2xs'
-                                : 'bg-white/70 border-slate-200 hover:bg-white'
+                                ? 'bg-white dark:bg-[#0F1623] border-[#0F2A44] ring-1 ring-[#0F2A44]/20 shadow-2xs'
+                                : 'bg-white/70 dark:bg-[#0F1623]/70 border-slate-200 dark:border-slate-800 hover:bg-white'
                             }`}
                           >
                             <div className="flex items-center justify-between gap-1.5">
-                              <span className="text-[11.5px] font-bold text-slate-900">
+                              <span className="text-[11.5px] font-bold text-slate-900 dark:text-slate-100">
                                 {preset.label}
                               </span>
                               <span
                                 className={`text-[9.5px] font-bold uppercase px-1.5 py-0.5 rounded border ${
                                   preset.id === 'balanced'
-                                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                                    : 'bg-slate-100 text-slate-600 border-slate-200'
+                                    ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 border-emerald-200 dark:border-emerald-900/70'
+                                    : 'bg-slate-100 dark:bg-slate-800/80 text-slate-600 dark:text-slate-400 border-slate-200 dark:border-slate-800'
                                 }`}
                               >
                                 {preset.badge}
                               </span>
                             </div>
-                            <div className="text-[11px] font-semibold text-[#0066CC] mt-0.5">
+                            <div className="text-[11px] font-semibold text-[#0066CC] dark:text-sky-400 mt-0.5">
                               {preset.waveSize} emails every{' '}
                               {preset.intervalMinutes >= 1440
                                 ? `${preset.intervalMinutes / 1440}d`
@@ -2348,7 +2488,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                                 ? `${preset.intervalMinutes / 60}h`
                                 : `${preset.intervalMinutes}m`}
                             </div>
-                            <div className="text-[10.5px] text-slate-500 mt-0.5 leading-snug">
+                            <div className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-0.5 leading-snug">
                               {preset.rationale}
                             </div>
                           </button>
@@ -2359,7 +2499,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
 
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                     <div>
-                      <label htmlFor="drip-wave-size" className="block text-[11px] font-semibold text-slate-700 mb-1">
+                      <label htmlFor="drip-wave-size" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                         Emails per Batch
                       </label>
                       <select
@@ -2369,7 +2509,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                           setSelectedPresetId('custom');
                           setDripWaveSize(Number(e.target.value));
                         }}
-                        className="w-full h-8 px-2 text-xs bg-white border border-slate-300 rounded"
+                        className="w-full h-8 px-2 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded"
                       >
                         <option value={25}>25 / batch (Warm-Up)</option>
                         <option value={50}>50 / batch (Recommended)</option>
@@ -2379,7 +2519,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                       </select>
                     </div>
                     <div>
-                      <label htmlFor="drip-interval" className="block text-[11px] font-semibold text-slate-700 mb-1">
+                      <label htmlFor="drip-interval" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                         Wait Interval Between Batches
                       </label>
                       <select
@@ -2389,7 +2529,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                           setSelectedPresetId('custom');
                           setDripIntervalMinutes(Number(e.target.value));
                         }}
-                        className="w-full h-8 px-2 text-xs bg-white border border-slate-300 rounded"
+                        className="w-full h-8 px-2 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded"
                       >
                         <option value={15}>Every 15 minutes</option>
                         <option value={30}>Every 30 minutes (Established)</option>
@@ -2401,14 +2541,14 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                       </select>
                     </div>
                     <div>
-                      <label htmlFor="drip-start-delay" className="block text-[11px] font-semibold text-slate-700 mb-1">
+                      <label htmlFor="drip-start-delay" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                         First Batch Starts
                       </label>
                       <select
                         id="drip-start-delay"
                         value={dripStartDelayMinutes}
                         onChange={(e) => setDripStartDelayMinutes(Number(e.target.value))}
-                        className="w-full h-8 px-2 text-xs bg-white border border-slate-300 rounded"
+                        className="w-full h-8 px-2 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded"
                       >
                         <option value={0}>Immediately (Batch 1 now)</option>
                         <option value={15}>In 15 minutes</option>
@@ -2419,12 +2559,12 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                   </div>
 
                   {!audienceTag && emailWaves.length > 0 && (
-                    <label className="flex items-center gap-2 text-[11.5px] text-slate-700 cursor-pointer">
+                    <label className="flex items-center gap-2 text-[11.5px] text-slate-700 dark:text-slate-300 cursor-pointer">
                       <input
                         type="checkbox"
                         checked={dripOrderByWaves}
                         onChange={(e) => setDripOrderByWaves(e.target.checked)}
-                        className="rounded border-slate-300"
+                        className="rounded border-slate-300 dark:border-slate-700"
                       />
                       <span>
                         Dispatch structured waves in order (<strong>Wave 1 &rarr; Wave {emailWaves.length}</strong>)
@@ -2432,7 +2572,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                     </label>
                   )}
 
-                  <div className="text-[11px] text-slate-700 bg-white border border-slate-200 rounded px-2.5 py-2 flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-[11px] text-slate-700 dark:text-slate-300 bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-slate-800 rounded px-2.5 py-2 flex flex-wrap items-center justify-between gap-2">
                     <span>
                       Automation Plan: <strong>{dripScheduleSummary.waveCount}</strong> batch
                       {dripScheduleSummary.waveCount === 1 ? '' : 'es'} of{' '}
@@ -2440,7 +2580,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                       <strong>{dripIntervalMinutes}m</strong> (~
                       {dripScheduleSummary.dailyRateEstimate.toLocaleString()}/day pacing)
                     </span>
-                    <span className="text-slate-500">
+                    <span className="text-slate-500 dark:text-slate-400">
                       {dripScheduleSummary.waveCount > 0
                         ? `Est. finish: ${new Date(dripScheduleSummary.estimatedCompletionIso).toLocaleString()}`
                         : 'Add active subscribers to preview completion time'}
@@ -2453,19 +2593,22 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
             {/* Subject & Preheader */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <label htmlFor="cmp-subject" className="block text-[11px] font-semibold text-slate-700 mb-1">
-                  Subject Line / Hero Heading <span className="text-red-600">*</span>
+                <label htmlFor="cmp-subject" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Subject Line / Hero Heading <span className="text-red-600 dark:text-red-400">*</span>
                 </label>
                 <input
                   id="cmp-subject"
                   type="text"
                   value={campSubject}
                   onChange={(e) => setCampSubject(e.target.value)}
-                  className="w-full h-8.5 px-2.5 text-xs border border-slate-300 rounded focus:outline-none focus:border-[#0F2A44]"
+                  className="w-full h-8.5 px-2.5 text-xs border border-slate-300 dark:border-slate-700 rounded focus:outline-none focus:border-[#0F2A44]"
                 />
+                <p className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-1">
+                  The main title displayed in the inbox list and at the top of the email.
+                </p>
               </div>
               <div>
-                <label htmlFor="cmp-preheader" className="block text-[11px] font-semibold text-slate-700 mb-1">
+                <label htmlFor="cmp-preheader" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                   Hidden Preheader Text (Inbox Snippet)
                 </label>
                 <input
@@ -2473,19 +2616,22 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                   type="text"
                   value={campPreviewText}
                   onChange={(e) => setCampPreviewText(e.target.value)}
-                  className="w-full h-8.5 px-2.5 text-xs border border-slate-300 rounded focus:outline-none focus:border-[#0F2A44]"
+                  className="w-full h-8.5 px-2.5 text-xs border border-slate-300 dark:border-slate-700 rounded focus:outline-none focus:border-[#0F2A44]"
                 />
+                <p className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-1">
+                  Short gray preview sentence shown next to the subject line in Gmail and Apple Mail.
+                </p>
               </div>
             </div>
 
             {/* Body & CTA + Merge Variable Chips */}
             <div className="space-y-1.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <label htmlFor="cmp-body" className="block text-[11px] font-semibold text-slate-700">
-                  Email Body Blocks (blank line creates new paragraph) <span className="text-red-600">*</span>
+                <label htmlFor="cmp-body" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+                  Email Body Blocks (blank line creates new paragraph) <span className="text-red-600 dark:text-red-400">*</span>
                 </label>
                 <div className="flex flex-wrap items-center gap-1">
-                  <span className="text-[10px] font-semibold text-slate-500 mr-0.5 inline-flex items-center gap-1">
+                  <span className="text-[10px] font-semibold text-slate-500 dark:text-slate-400 mr-0.5 inline-flex items-center gap-1">
                     <Sparkles className="w-3 h-3 text-[#C8A24A]" />
                     Insert variable:
                   </span>
@@ -2495,7 +2641,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                       type="button"
                       title={`${v.description} (fallback: ${v.fallback})`}
                       onClick={() => handleInsertVariableToken(v.token, 'body')}
-                      className="px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold bg-slate-100 hover:bg-blue-50 text-slate-700 hover:text-[#0066CC] border border-slate-200 cursor-pointer"
+                      className="px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold bg-slate-100 dark:bg-slate-800/80 hover:bg-blue-50 text-slate-700 dark:text-slate-300 hover:text-[#0066CC] border border-slate-200 dark:border-slate-800 cursor-pointer"
                     >
                       {v.token}
                     </button>
@@ -2507,13 +2653,16 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                 rows={5}
                 value={campBodyText}
                 onChange={(e) => setCampBodyText(e.target.value)}
-                className="w-full p-2.5 text-xs border border-slate-300 rounded focus:outline-none focus:border-[#0F2A44]"
+                className="w-full p-2.5 text-xs border border-slate-300 dark:border-slate-700 rounded focus:outline-none focus:border-[#0F2A44]"
               />
+              <p className="text-[10.5px] text-slate-500 dark:text-slate-400">
+                Main written message of the email. Click any variable chip above (such as {'{{first_name}}'}) to auto-personalize per recipient.
+              </p>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <label htmlFor="cmp-cta-label" className="block text-[11px] font-semibold text-slate-700 mb-1">
+                <label htmlFor="cmp-cta-label" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                   Primary CTA Button Label
                 </label>
                 <input
@@ -2521,11 +2670,14 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                   type="text"
                   value={campCtaLabel}
                   onChange={(e) => setCampCtaLabel(e.target.value)}
-                  className="w-full h-8.5 px-2.5 text-xs border border-slate-300 rounded focus:outline-none focus:border-[#0F2A44]"
+                  className="w-full h-8.5 px-2.5 text-xs border border-slate-300 dark:border-slate-700 rounded focus:outline-none focus:border-[#0F2A44]"
                 />
+                <p className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-1">
+                  Text printed on the main action button inside the email (leave blank to hide the button).
+                </p>
               </div>
               <div>
-                <label htmlFor="cmp-cta-url" className="block text-[11px] font-semibold text-slate-700 mb-1">
+                <label htmlFor="cmp-cta-url" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                   Primary CTA Destination URL
                 </label>
                 <input
@@ -2533,13 +2685,16 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                   type="url"
                   value={campCtaUrl}
                   onChange={(e) => setCampCtaUrl(e.target.value)}
-                  className="w-full h-8.5 px-2.5 text-xs border border-slate-300 rounded focus:outline-none focus:border-[#0F2A44]"
+                  className="w-full h-8.5 px-2.5 text-xs border border-slate-300 dark:border-slate-700 rounded focus:outline-none focus:border-[#0F2A44]"
                 />
+                <p className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-1">
+                  Web page link opened when a recipient clicks the main button.
+                </p>
               </div>
             </div>
 
             <div>
-              <label htmlFor="cmp-address" className="block text-[11px] font-semibold text-slate-700 mb-1">
+              <label htmlFor="cmp-address" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                 Physical Mailing Address Footer
               </label>
               <input
@@ -2547,8 +2702,11 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                 type="text"
                 value={campPhysicalAddress}
                 onChange={(e) => setCampPhysicalAddress(e.target.value)}
-                className="w-full h-8.5 px-2.5 text-xs border border-slate-300 rounded focus:outline-none focus:border-[#0F2A44]"
+                className="w-full h-8.5 px-2.5 text-xs border border-slate-300 dark:border-slate-700 rounded focus:outline-none focus:border-[#0F2A44]"
               />
+              <p className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-1">
+                Required by CAN-SPAM and bulk-sender laws — printed at the bottom of every email next to the one-click unsubscribe link.
+              </p>
             </div>
 
             {/* Pre-Dispatch Spam, Syntax, Disposable Domain & Blacklist Check */}
@@ -2576,12 +2734,12 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
 
             {/* Large Send Safety Confirmation (>500 recipients) */}
             {effectiveDispatchCount > 500 && (
-              <div className="p-3 rounded-md bg-amber-50 border border-amber-300 space-y-2 text-xs">
-                <div className="font-bold text-amber-950 flex items-center gap-1.5">
-                  <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
+              <div className="p-3 rounded-md bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800/70 space-y-2 text-xs">
+                <div className="font-bold text-amber-950 dark:text-amber-200 flex items-center gap-1.5">
+                  <AlertTriangle className="w-4 h-4 text-amber-700 dark:text-amber-300 shrink-0" />
                   <span>Large Broadcast Confirmation ({effectiveDispatchCount} clean subscribers)</span>
                 </div>
-                <p className="text-[11px] text-amber-900">
+                <p className="text-[11px] text-amber-900 dark:text-amber-200">
                   Type <code>SEND {effectiveDispatchCount}</code> below to unlock the bulk dispatch button.
                 </p>
                 <input
@@ -2589,7 +2747,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                   value={largeSendConfirmText}
                   onChange={(e) => setLargeSendConfirmText(e.target.value)}
                   placeholder={`Type SEND ${effectiveDispatchCount}`}
-                  className="w-full sm:w-64 h-8 px-2.5 text-xs bg-white border border-amber-300 rounded font-mono"
+                  className="w-full sm:w-64 h-8 px-2.5 text-xs bg-white dark:bg-[#0F1623] border border-amber-300 dark:border-amber-800/70 rounded font-mono"
                 />
               </div>
             )}
@@ -2609,8 +2767,8 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                 Math.round((sendProgress.processed / Math.max(1, sendProgress.total)) * 100)
               );
               return (
-                <div className="p-3 rounded-lg bg-gradient-to-r from-blue-50 to-slate-50 border border-blue-200 space-y-2 text-xs shadow-2xs">
-                  <div className="flex flex-wrap items-center justify-between gap-2 font-semibold text-[#0F2A44]">
+                <div className="p-3 rounded-lg bg-gradient-to-r from-blue-50 to-slate-50 border border-blue-200 dark:border-sky-900/70 space-y-2 text-xs shadow-2xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2 font-semibold text-[#0F2A44] dark:text-teal-400">
                     <span className="inline-flex items-center gap-2">
                       <span className="relative flex h-2.5 w-2.5">
                         <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#0066CC] opacity-75" />
@@ -2622,12 +2780,12 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                       </span>
                     </span>
                     <span className="tabular-nums text-[11px]">
-                      <strong className="text-emerald-700">{sendProgress.sent} sent</strong>
+                      <strong className="text-emerald-700 dark:text-emerald-400">{sendProgress.sent} sent</strong>
                       {sendProgress.failed > 0 ? (
-                        <span className="text-red-700 ml-2">{sendProgress.failed} failed</span>
+                        <span className="text-red-700 dark:text-red-400 ml-2">{sendProgress.failed} failed</span>
                       ) : null}
                       {sendProgress.suppressedSkipped > 0 ? (
-                        <span className="text-amber-700 ml-2">
+                        <span className="text-amber-700 dark:text-amber-300 ml-2">
                           {sendProgress.suppressedSkipped} suppressed skipped
                         </span>
                       ) : null}
@@ -2654,10 +2812,10 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                 role="status"
                 className={`px-3 py-2.5 rounded-md border text-xs font-medium ${
                   composerStatus.tone === 'success'
-                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                    ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-900/70 text-emerald-800 dark:text-emerald-300'
                     : composerStatus.tone === 'error'
-                    ? 'bg-red-50 border-red-200 text-red-700'
-                    : 'bg-blue-50 border-blue-200 text-[#0F2A44]'
+                    ? 'bg-red-50 dark:bg-red-950/40 border-red-200 dark:border-red-900/70 text-red-700 dark:text-red-400'
+                    : 'bg-blue-50 dark:bg-sky-950/40 border-blue-200 dark:border-sky-900/70 text-[#0F2A44] dark:text-teal-400'
                 }`}
               >
                 {composerStatus.text}
@@ -2665,10 +2823,10 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
             )}
 
             {/* Action Buttons: Send Test to Myself & Launch Broadcast */}
-            <div className="pt-2 border-t border-slate-200 flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+            <div className="pt-2 border-t border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-end justify-between gap-3">
               <div className="flex items-end gap-2 flex-1">
                 <div className="flex-1">
-                  <label htmlFor="cmp-test-email" className="block text-[11px] font-semibold text-slate-700 mb-1">
+                  <label htmlFor="cmp-test-email" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                     Test Inbox Address(es) — up to 5 real emails (comma-separated)
                   </label>
                   <input
@@ -2680,14 +2838,14 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                       setTestEmailInput(e.target.value);
                     }}
                     placeholder="email1@gmail.com, email2@outlook.com, email3@yahoo.com..."
-                    className="w-full h-8.5 px-2.5 text-xs border border-slate-300 rounded focus:outline-none focus:border-[#0F2A44]"
+                    className="w-full h-8.5 px-2.5 text-xs border border-slate-300 dark:border-slate-700 rounded focus:outline-none focus:border-[#0F2A44]"
                   />
                 </div>
                 <button
                   type="button"
                   disabled={isSending || !subdomainCheck.ok}
                   onClick={handleSendTest}
-                  className="h-8.5 px-3 text-[11.5px] font-semibold rounded border border-slate-300 bg-white text-slate-800 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap"
+                  className="h-8.5 px-3 text-[11.5px] font-semibold rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1623] text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800/60 disabled:opacity-50 whitespace-nowrap"
                 >
                   <Mail className="w-3.5 h-3.5 inline mr-1" />
                   {isSending && sendingMode === 'test' ? 'Sending test...' : 'Send Test (up to 5)'}
@@ -2698,7 +2856,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                 <button
                   type="button"
                   onClick={() => setPreviewModalOpen(true)}
-                  className="h-9 px-3.5 text-xs font-semibold rounded border border-[#0F2A44] bg-white text-[#0F2A44] hover:bg-slate-50 inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                  className="h-9 px-3.5 text-xs font-semibold rounded border border-[#0F2A44] bg-white dark:bg-[#0F1623] text-[#0F2A44] dark:text-teal-400 hover:bg-slate-50 dark:hover:bg-slate-800/60 inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
                 >
                   <Eye className="w-3.5 h-3.5" />
                   <span>Preview Modal</span>
@@ -2746,9 +2904,9 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
             </div>
 
             {(!resendConfigured || targetAudienceCount === 0) && (
-              <div className="text-[11px] text-slate-600 space-y-1">
+              <div className="text-[11px] text-slate-600 dark:text-slate-400 space-y-1">
                 {!resendConfigured && (
-                  <p className="text-amber-800">
+                  <p className="text-amber-800 dark:text-amber-300">
                     Server does not detect <code>RESEND_API_KEY</code> yet. Add it in server Secrets (or Cloudflare Pages Environment Variables if deployed on Cloudflare Pages) and restart/redeploy.
                   </p>
                 )}
@@ -2762,15 +2920,15 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
           </section>
 
           {/* RESPONSIVE EMAIL TEMPLATE LIVE PREVIEW (DESKTOP 600px / MOBILE 320px / PLAIN TEXT) */}
-          <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-            <div className="px-4 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 text-xs font-bold text-slate-900">
-                <Eye className="w-4 h-4 text-[#0F2A44]" />
+          <section className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
+            <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-xs font-bold text-slate-900 dark:text-slate-100">
+                <Eye className="w-4 h-4 text-[#0F2A44] dark:text-teal-400" />
                 <span>Responsive Template Live Preview</span>
                 <button
                   type="button"
                   onClick={() => setPreviewModalOpen(true)}
-                  className="ml-2 text-[11px] font-semibold text-[#0066CC] hover:underline cursor-pointer"
+                  className="ml-2 text-[11px] font-semibold text-[#0066CC] dark:text-sky-400 hover:underline cursor-pointer"
                 >
                   Open Full Modal &amp; Variable Inspector &rarr;
                 </button>
@@ -2785,7 +2943,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                   className={`inline-flex items-center gap-1 px-2.5 py-1 rounded border ${
                     previewMode === 'html' && previewViewport === 'desktop'
                       ? 'bg-[#0F2A44] text-white border-[#0F2A44]'
-                      : 'bg-white text-slate-700 border-slate-300'
+                      : 'bg-white dark:bg-[#0F1623] text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700'
                   }`}
                 >
                   <Monitor className="w-3.5 h-3.5" />
@@ -2800,7 +2958,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                   className={`inline-flex items-center gap-1 px-2.5 py-1 rounded border ${
                     previewMode === 'html' && previewViewport === 'mobile'
                       ? 'bg-[#0F2A44] text-white border-[#0F2A44]'
-                      : 'bg-white text-slate-700 border-slate-300'
+                      : 'bg-white dark:bg-[#0F1623] text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700'
                   }`}
                 >
                   <Smartphone className="w-3.5 h-3.5" />
@@ -2812,7 +2970,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                   className={`px-2.5 py-1 rounded border ${
                     previewMode === 'text'
                       ? 'bg-[#0F2A44] text-white border-[#0F2A44]'
-                      : 'bg-white text-slate-700 border-slate-300'
+                      : 'bg-white dark:bg-[#0F1623] text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700'
                   }`}
                 >
                   Plain Text
@@ -2820,9 +2978,9 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
               </div>
             </div>
 
-            <div className="p-4 bg-slate-100 flex justify-center overflow-x-auto">
+            <div className="p-4 bg-slate-100 dark:bg-slate-800/80 flex justify-center overflow-x-auto">
               {previewMode === 'text' ? (
-                <pre className="w-full max-w-[600px] bg-white border border-slate-300 rounded p-4 text-[11.5px] font-mono text-slate-800 whitespace-pre-wrap leading-relaxed">
+                <pre className="w-full max-w-[600px] bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded p-4 text-[11.5px] font-mono text-slate-800 dark:text-slate-200 whitespace-pre-wrap leading-relaxed">
                   {livePreviewPayload.text}
                 </pre>
               ) : (
@@ -2836,13 +2994,17 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
               )}
             </div>
           </section>
+          </>
+          )}
 
           {/* DELIVERABILITY & DNS PRE-FLIGHT CHECKER */}
-          <section className="bg-white border border-slate-200 rounded-lg p-4 space-y-3">
+          {showDeliverability && (
+          <>
+          <section className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h3 className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
-                  <ShieldCheck className="w-4 h-4 text-[#0F2A44]" />
+                <h3 className="text-xs font-bold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                  <ShieldCheck className="w-4 h-4 text-[#0F2A44] dark:text-teal-400" />
                   <span>Pre-Flight DNS &amp; Auth Verifier (SPF / DKIM / DMARC)</span>
                 </h3>
               </div>
@@ -2851,7 +3013,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                   type="text"
                   value={deliverabilityTarget}
                   onChange={(e) => setDeliverabilityTarget(e.target.value)}
-                  className="h-8 px-2.5 text-xs font-mono border border-slate-300 rounded w-60"
+                  className="h-8 px-2.5 text-xs font-mono border border-slate-300 dark:border-slate-700 rounded w-60"
                 />
                 <button
                   type="button"
@@ -2865,12 +3027,12 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
             </div>
 
             {deliverabilityReport && (
-              <div className="border border-slate-200 rounded overflow-hidden text-xs">
-                <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 flex justify-between items-center">
+              <div className="border border-slate-200 dark:border-slate-800 rounded overflow-hidden text-xs">
+                <div className="px-3 py-2 bg-slate-50 dark:bg-slate-900/70 border-b border-slate-200 dark:border-slate-800 flex justify-between items-center">
                   <span className="font-mono font-bold">{deliverabilityReport.domain}</span>
                   <span className="font-bold tabular-nums">Score {deliverabilityReport.score}/100</span>
                 </div>
-                <div className="divide-y divide-slate-200">
+                <div className="divide-y divide-slate-200 dark:divide-slate-800">
                   {deliverabilityReport.checks.map((chk) => (
                     <div key={chk.id} className="p-2.5 space-y-1">
                       <div className="flex items-center justify-between">
@@ -2880,22 +3042,22 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                           ) : chk.status === 'warn' ? (
                             <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
                           ) : (
-                            <XCircle className="w-3.5 h-3.5 text-red-600" />
+                            <XCircle className="w-3.5 h-3.5 text-red-600 dark:text-red-400" />
                           )}
                           {chk.label}
                         </span>
                         <span className="uppercase text-[10px] font-bold">{chk.status}</span>
                       </div>
-                      <p className="text-[11px] text-slate-600">{chk.summary}</p>
+                      <p className="text-[11px] text-slate-600 dark:text-slate-400">{chk.summary}</p>
                       {chk.recommendedDnsRecord && (
-                        <div className="flex items-center justify-between gap-2 bg-slate-50 border border-slate-200 rounded px-2 py-1 text-[10.5px] font-mono">
+                        <div className="flex items-center justify-between gap-2 bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 rounded px-2 py-1 text-[10.5px] font-mono">
                           <span className="truncate">{chk.recommendedDnsRecord.value}</span>
                           <button
                             type="button"
                             onClick={() =>
                               handleCopyDnsValue(chk.id, chk.recommendedDnsRecord!.value)
                             }
-                            className="shrink-0 text-[#0F2A44] font-semibold inline-flex items-center gap-1"
+                            className="shrink-0 text-[#0F2A44] dark:text-teal-400 font-semibold inline-flex items-center gap-1"
                           >
                             {copiedDnsId === chk.id ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
                             <span>Copy</span>
@@ -2909,31 +3071,31 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
             )}
 
             {lastTestedSeeds.length > 0 && (
-              <div className="p-2.5 rounded bg-emerald-50 border border-emerald-200 text-[11px] text-emerald-900">
+              <div className="p-2.5 rounded bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900/70 text-[11px] text-emerald-900 dark:text-emerald-200">
                 Test sent to <strong>{lastTestedSeeds.join(', ')}</strong>. Verify Primary Inbox placement before sending to full list.
               </div>
             )}
           </section>
 
           {/* ANTI-SPAM COMPLIANCE & DELIVERABILITY CHECKLIST + LIVE DRAFT INSPECTOR */}
-          <section className="bg-white border border-slate-200 rounded-lg p-4 space-y-4">
+          <section className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-slate-800 rounded-lg p-4 space-y-4">
             <div className="flex flex-wrap items-start justify-between gap-2">
               <div>
-                <h3 className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
-                  <ShieldCheck className="w-4 h-4 text-[#0F2A44]" />
+                <h3 className="text-xs font-bold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                  <ShieldCheck className="w-4 h-4 text-[#0F2A44] dark:text-teal-400" />
                   <span>Anti-Spam Compliance &amp; Deliverability Checklist</span>
                 </h3>
-                <p className="text-[11px] text-slate-500 mt-0.5">
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
                   Live pre-send spam inspection for your current draft plus DMARC, SPF, DKIM, and warm-up rules.
                 </p>
               </div>
               <span
                 className={`text-[11px] font-bold px-2.5 py-0.5 rounded border tabular-nums ${
                   liveSpamInspection.status === 'pass'
-                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                    ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 border-emerald-200 dark:border-emerald-900/70'
                     : liveSpamInspection.status === 'warn'
-                    ? 'bg-amber-50 text-amber-800 border-amber-200'
-                    : 'bg-red-50 text-red-700 border-red-200'
+                    ? 'bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-900/70'
+                    : 'bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-400 border-red-200 dark:border-red-900/70'
                 }`}
               >
                 Draft Health: {liveSpamInspection.score}/100 (
@@ -2947,20 +3109,20 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
             </div>
 
             {/* Live Pre-Send Draft Content Inspector */}
-            <div className="rounded-md border border-slate-200 bg-slate-50/70 p-3 space-y-2 text-[11px]">
+            <div className="rounded-md border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/60 p-3 space-y-2 text-[11px]">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-bold text-slate-800">Live Pre-Send Content &amp; Link Inspector</span>
+                <span className="font-bold text-slate-800 dark:text-slate-200">Live Pre-Send Content &amp; Link Inspector</span>
                 <button
                   type="button"
                   onClick={handleLoadClaimTemplate}
-                  className="text-[11px] font-semibold text-[#0F2A44] hover:underline"
+                  className="text-[11px] font-semibold text-[#0F2A44] dark:text-teal-400 hover:underline"
                 >
                   Apply Spam-Safe Benefit Notice Template
                 </button>
               </div>
 
               {liveSpamInspection.warnings.length === 0 ? (
-                <div className="flex items-start gap-2 rounded bg-emerald-50 border border-emerald-200 px-2.5 py-2 text-emerald-900">
+                <div className="flex items-start gap-2 rounded bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900/70 px-2.5 py-2 text-emerald-900 dark:text-emerald-200">
                   <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
                   <span>
                     No spam-filter triggers found in your subject, preheader, body copy, links, or footer. Safe to send.
@@ -2973,13 +3135,13 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                       key={w.code}
                       className={`rounded border px-2.5 py-1.5 space-y-0.5 ${
                         w.level === 'fail'
-                          ? 'bg-red-50 border-red-200 text-red-900'
-                          : 'bg-amber-50 border-amber-200 text-amber-950'
+                          ? 'bg-red-50 dark:bg-red-950/40 border-red-200 dark:border-red-900/70 text-red-900 dark:text-red-200'
+                          : 'bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-900/70 text-amber-950 dark:text-amber-200'
                       }`}
                     >
                       <div className="font-semibold flex items-center gap-1.5">
                         {w.level === 'fail' ? (
-                          <XCircle className="w-3.5 h-3.5 text-red-600 shrink-0" />
+                          <XCircle className="w-3.5 h-3.5 text-red-600 dark:text-red-400 shrink-0" />
                         ) : (
                           <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
                         )}
@@ -2995,7 +3157,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                 {liveSpamInspection.checksPassed.map((item) => (
                   <span
                     key={item}
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white border border-slate-200 text-[10.5px] text-slate-700"
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-slate-800 text-[10.5px] text-slate-700 dark:text-slate-300"
                   >
                     <Check className="w-3 h-3 text-emerald-600" />
                     <span>{item}</span>
@@ -3006,43 +3168,43 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
 
             {/* DNS Authentication + Organic Engagement Grid */}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-[11px]">
-              <div className="border border-slate-200 rounded-md p-3 space-y-2">
-                <div className="font-bold text-slate-900">Authentication Rules (SPF, DKIM, DMARC)</div>
-                <ul className="space-y-1.5 text-slate-600 leading-relaxed">
+              <div className="border border-slate-200 dark:border-slate-800 rounded-md p-3 space-y-2">
+                <div className="font-bold text-slate-900 dark:text-slate-100">Authentication Rules (SPF, DKIM, DMARC)</div>
+                <ul className="space-y-1.5 text-slate-600 dark:text-slate-400 leading-relaxed">
                   <li>
-                    <strong className="text-slate-800">SPF Isolation:</strong> Keep one{' '}
+                    <strong className="text-slate-800 dark:text-slate-200">SPF Isolation:</strong> Keep one{' '}
                     <code>v=spf1</code> record on <code>send.mail.departmentofworkforceservices.com.ng</code>{' '}
                     and one separate SPF on your root domain. Duplicate SPF records on the same host fail checks.
                   </li>
                   <li>
-                    <strong className="text-slate-800">DKIM Active:</strong> Maintain{' '}
+                    <strong className="text-slate-800 dark:text-slate-200">DKIM Active:</strong> Maintain{' '}
                     <code>resend._domainkey.mail.departmentofworkforceservices.com.ng</code> with Cloudflare Proxy{' '}
                     <strong>OFF (DNS Only)</strong>.
                   </li>
                   <li>
-                    <strong className="text-slate-800">DMARC Progression:</strong> Keep{' '}
+                    <strong className="text-slate-800 dark:text-slate-200">DMARC Progression:</strong> Keep{' '}
                     <code>_dmarc.departmentofworkforceservices.com.ng</code> at <code>p=none</code> during initial
                     warm-up, then upgrade to <code>p=quarantine</code> / <code>p=reject</code> once tests pass cleanly.
                   </li>
                 </ul>
               </div>
 
-              <div className="border border-slate-200 rounded-md p-3 space-y-2">
-                <div className="font-bold text-slate-900">Organic Engagement &amp; 10k+ Wave Scaling</div>
-                <ul className="space-y-1.5 text-slate-600 leading-relaxed">
+              <div className="border border-slate-200 dark:border-slate-800 rounded-md p-3 space-y-2">
+                <div className="font-bold text-slate-900 dark:text-slate-100">Organic Engagement &amp; 10k+ Wave Scaling</div>
+                <ul className="space-y-1.5 text-slate-600 dark:text-slate-400 leading-relaxed">
                   <li>
-                    <strong className="text-slate-800">Load &amp; Send by Waves:</strong> You can import 10,000+
+                    <strong className="text-slate-800 dark:text-slate-200">Load &amp; Send by Waves:</strong> You can import 10,000+
                     opt-in emails here (processed in 200-row batches), tag cohorts like{' '}
                     <code>wave-1</code>, <code>wave-2</code>, and filter by tag in <strong>Target Audience</strong> to
                     pace manual waves cleanly.
                   </li>
                   <li>
-                    <strong className="text-slate-800">Warm-Up Pacing:</strong> Ramp new domains gradually (50–100/day
+                    <strong className="text-slate-800 dark:text-slate-200">Warm-Up Pacing:</strong> Ramp new domains gradually (50–100/day
                     first, then 250–500/day, then 1,000+/day) using <em>Safe Warmup</em> throttling while keeping bounces
                     under 2%.
                   </li>
                   <li>
-                    <strong className="text-slate-800">Two-Way Replies &amp; Hygiene:</strong> Keep{' '}
+                    <strong className="text-slate-800 dark:text-slate-200">Two-Way Replies &amp; Hygiene:</strong> Keep{' '}
                     <strong>Reply-To</strong> on <code>hello@departmentofworkforceservices.com.ng</code>, never remove
                     RFC-8058 unsubscribe footers, and wire <code>/api/webhooks/resend</code> to auto-suppress bounces.
                   </li>
@@ -3050,40 +3212,51 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
               </div>
             </div>
           </section>
+          </>
+          )}
         </div>
+        )}
       </div>
+      )}
 
       {/* STRUCTURED EMAIL WAVES & PERMANENT DATABASE LOGGER */}
-      <EmailWavePlanner
-        emailWaves={emailWaves}
-        subscribers={subscribers}
-        authedFetch={authedFetch}
-        onWavesUpdated={(nextWaves, nextSubs) => {
-          setEmailWaves(nextWaves);
-          if (Array.isArray(nextSubs)) {
-            setSubscribers(nextSubs);
-          }
-        }}
-        onTargetWaveInComposer={handleTargetWaveInComposer}
-        showStatusMessage={showStatusMessage}
-      />
+      {showWaves && (
+        <>
+          <EmailWavePlanner
+            emailWaves={emailWaves}
+            subscribers={subscribers}
+            authedFetch={authedFetch}
+            onWavesUpdated={(nextWaves, nextSubs) => {
+              setEmailWaves(nextWaves);
+              if (Array.isArray(nextSubs)) {
+                setSubscribers(nextSubs);
+              }
+            }}
+            onTargetWaveInComposer={(waveTag, waveLabel) => {
+              handleTargetWaveInComposer(waveTag, waveLabel);
+              if (activeSection === 'waves' && onRequestSectionChange) {
+                onRequestSectionChange('compose');
+              }
+            }}
+            showStatusMessage={showStatusMessage}
+          />
 
-      {/* SCHEDULED BATCH AUTOMATION / DRIP QUEUES */}
-      <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-        <div className="px-4 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5 text-xs font-bold text-slate-900">
-            <Clock className="w-4 h-4 text-[#0F2A44]" />
+          {/* SCHEDULED BATCH AUTOMATION / DRIP QUEUES */}
+          <section className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+        <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 text-xs font-bold text-slate-900 dark:text-slate-100">
+            <Clock className="w-4 h-4 text-[#0F2A44] dark:text-teal-400" />
             <span>Automated Batch Queues ({dripCampaigns.length})</span>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <span className="text-[11px] text-slate-500">
+            <span className="text-[11px] text-slate-500 dark:text-slate-400">
               Scheduler checks due batches every 15s (live suppression re-checked before each batch)
             </span>
             <button
               type="button"
               disabled={isTickingDrips}
               onClick={handleTickDueDrips}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-300 bg-white hover:bg-slate-50 text-[11px] font-semibold text-slate-700 disabled:opacity-50 cursor-pointer"
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1623] hover:bg-slate-50 dark:hover:bg-slate-800/60 text-[11px] font-semibold text-slate-700 dark:text-slate-300 disabled:opacity-50 cursor-pointer"
             >
               <RefreshCw className={`w-3 h-3 ${isTickingDrips ? 'animate-spin' : ''}`} />
               <span>Check Due Batches Now</span>
@@ -3091,11 +3264,11 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
           </div>
         </div>
         {dripCampaigns.length === 0 ? (
-          <div className="p-5 text-center text-xs text-slate-500">
+          <div className="p-5 text-center text-xs text-slate-500 dark:text-slate-400">
             No batch automations scheduled yet. Use <strong>Automated Batches</strong> in the composer above (recommended: <strong>50 emails every 45 minutes</strong>) or click <strong>Automate Wave</strong> on any structured wave above.
           </div>
         ) : (
-          <div className="divide-y divide-slate-200">
+          <div className="divide-y divide-slate-200 dark:divide-slate-800">
             {dripCampaigns.map((drip) => {
               const processed = drip.sentCount + drip.failedCount + drip.skippedCount;
               const pct = Math.min(
@@ -3111,27 +3284,27 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <div className="space-y-0.5 min-w-0">
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-bold text-slate-900">{drip.subject}</span>
+                        <span className="font-bold text-slate-900 dark:text-slate-100">{drip.subject}</span>
                         <span
                           className={`px-2 py-0.5 text-[10.5px] font-semibold uppercase rounded border ${
                             drip.status === 'completed'
-                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                              ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 border-emerald-200 dark:border-emerald-900/70'
                               : drip.status === 'sending' || drip.status === 'scheduled'
-                              ? 'bg-blue-50 text-[#0F2A44] border-blue-200'
+                              ? 'bg-blue-50 dark:bg-sky-950/40 text-[#0F2A44] dark:text-teal-400 border-blue-200 dark:border-sky-900/70'
                               : drip.status === 'paused'
-                              ? 'bg-amber-50 text-amber-800 border-amber-200'
-                              : 'bg-slate-100 text-slate-600 border-slate-200'
+                              ? 'bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-900/70'
+                              : 'bg-slate-100 dark:bg-slate-800/80 text-slate-600 dark:text-slate-400 border-slate-200 dark:border-slate-800'
                           }`}
                         >
                           {drip.status}
                         </span>
                         {drip.audienceTag && (
-                          <span className="px-1.5 py-0.5 text-[10px] font-mono rounded bg-slate-100 text-slate-700 border border-slate-200">
+                          <span className="px-1.5 py-0.5 text-[10px] font-mono rounded bg-slate-100 dark:bg-slate-800/80 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-800">
                             #{drip.audienceTag}
                           </span>
                         )}
                       </div>
-                      <div className="text-[11px] text-slate-600 flex flex-wrap items-center gap-x-3 gap-y-0.5">
+                      <div className="text-[11px] text-slate-600 dark:text-slate-400 flex flex-wrap items-center gap-x-3 gap-y-0.5">
                         <span>
                           Cadence: <strong>{drip.waveSize}</strong> emails /{' '}
                           <strong>{drip.intervalMinutes}m</strong>
@@ -3147,7 +3320,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                       <button
                         type="button"
                         onClick={() => handleInspectDripItems(drip.id)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1623] text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/60 cursor-pointer"
                       >
                         <Eye className="w-3 h-3" />
                         <span>{isInspecting ? 'Hide Emails' : 'Inspect Emails'}</span>
@@ -3165,7 +3338,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                                 setEditDripIntervalMinutes(drip.intervalMinutes);
                               }
                             }}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer"
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1623] text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/60 cursor-pointer"
                           >
                             <Settings2 className="w-3 h-3" />
                             <span>Edit Cadence</span>
@@ -3174,7 +3347,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                             type="button"
                             disabled={busy || drip.queuedCount === 0}
                             onClick={() => handleDripControlAction(drip.id, 'run-now')}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded border border-blue-200 bg-blue-50 text-[#0F2A44] hover:bg-blue-100 disabled:opacity-50 cursor-pointer"
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded border border-blue-200 dark:border-sky-900/70 bg-blue-50 dark:bg-sky-950/40 text-[#0F2A44] dark:text-teal-400 hover:bg-blue-100 dark:hover:bg-sky-900/60 disabled:opacity-50 cursor-pointer"
                           >
                             <Send className="w-3 h-3" />
                             <span>Run Next Batch</span>
@@ -3184,7 +3357,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                               type="button"
                               disabled={busy}
                               onClick={() => handleDripControlAction(drip.id, 'resume')}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 disabled:opacity-50 cursor-pointer"
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded border border-emerald-200 dark:border-emerald-900/70 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 disabled:opacity-50 cursor-pointer"
                             >
                               <Play className="w-3 h-3" />
                               <span>Resume</span>
@@ -3194,7 +3367,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                               type="button"
                               disabled={busy}
                               onClick={() => handleDripControlAction(drip.id, 'pause')}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded border border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100 disabled:opacity-50 cursor-pointer"
+                              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded border border-amber-200 dark:border-amber-900/70 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/60 disabled:opacity-50 cursor-pointer"
                             >
                               <Pause className="w-3 h-3" />
                               <span>Pause</span>
@@ -3204,7 +3377,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                             type="button"
                             disabled={busy}
                             onClick={() => handleDripControlAction(drip.id, 'cancel')}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded border border-red-200 bg-red-50 text-red-700 hover:bg-red-100 disabled:opacity-50 cursor-pointer"
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded border border-red-200 dark:border-red-900/70 bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-400 hover:bg-red-100 dark:hover:bg-red-900/60 disabled:opacity-50 cursor-pointer"
                           >
                             <XCircle className="w-3 h-3" />
                             <span>Cancel</span>
@@ -3216,9 +3389,9 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
 
                   {/* Inline Cadence Editor */}
                   {isEditing && !isTerminal && (
-                    <div className="p-2.5 rounded-md bg-slate-50 border border-slate-200 flex flex-wrap items-end gap-2.5">
+                    <div className="p-2.5 rounded-md bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 flex flex-wrap items-end gap-2.5">
                       <div>
-                        <label className="block text-[10.5px] font-semibold text-slate-600 mb-0.5">
+                        <label className="block text-[10.5px] font-semibold text-slate-600 dark:text-slate-400 mb-0.5">
                           Emails / Batch
                         </label>
                         <input
@@ -3227,11 +3400,11 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                           max={1000}
                           value={editDripWaveSize}
                           onChange={(e) => setEditDripWaveSize(Number(e.target.value) || 50)}
-                          className="w-24 h-7.5 px-2 text-xs bg-white border border-slate-300 rounded"
+                          className="w-24 h-7.5 px-2 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded"
                         />
                       </div>
                       <div>
-                        <label className="block text-[10.5px] font-semibold text-slate-600 mb-0.5">
+                        <label className="block text-[10.5px] font-semibold text-slate-600 dark:text-slate-400 mb-0.5">
                           Interval (minutes)
                         </label>
                         <input
@@ -3240,7 +3413,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                           max={10080}
                           value={editDripIntervalMinutes}
                           onChange={(e) => setEditDripIntervalMinutes(Number(e.target.value) || 45)}
-                          className="w-28 h-7.5 px-2 text-xs bg-white border border-slate-300 rounded"
+                          className="w-28 h-7.5 px-2 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded"
                         />
                       </div>
                       <button
@@ -3254,7 +3427,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                       <button
                         type="button"
                         onClick={() => setEditingDripId(null)}
-                        className="h-7.5 px-2.5 rounded border border-slate-300 bg-white text-slate-600 text-[11px] font-semibold cursor-pointer"
+                        className="h-7.5 px-2.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1623] text-slate-600 dark:text-slate-400 text-[11px] font-semibold cursor-pointer"
                       >
                         Cancel
                       </button>
@@ -3289,7 +3462,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
 
                     return (
                       <div className="space-y-1.5">
-                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] tabular-nums text-slate-600">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] tabular-nums text-slate-600 dark:text-slate-400">
                           <span className="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5">
                             {(isSendingNow || isActiveScheduled) && (
                               <span className="relative flex h-2 w-2 shrink-0">
@@ -3306,7 +3479,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                               </span>
                             )}
                             <span>
-                              <strong className="text-emerald-700">
+                              <strong className="text-emerald-700 dark:text-emerald-400">
                                 {drip.sentCount.toLocaleString()}
                               </strong>{' '}
                               sent ·{' '}
@@ -3315,24 +3488,24 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                               {drip.skippedCount > 0 ? ` · ${drip.skippedCount} skipped` : ''}
                             </span>
                             {isSendingNow && (
-                              <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200 font-semibold text-[10px]">
+                              <span className="px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-900/70 font-semibold text-[10px]">
                                 Dispatching batch {Math.min(totalBatchesEst, drip.wavesCompleted + 1)} of {totalBatchesEst}...
                               </span>
                             )}
                             {!isSendingNow && countdownText && (
-                              <span className="px-1.5 py-0.5 rounded bg-blue-50 text-[#0F2A44] border border-blue-200 font-semibold text-[10px]">
+                              <span className="px-1.5 py-0.5 rounded bg-blue-50 dark:bg-sky-950/40 text-[#0F2A44] dark:text-teal-400 border border-blue-200 dark:border-sky-900/70 font-semibold text-[10px]">
                                 Next batch in {countdownText}
                               </span>
                             )}
                           </span>
-                          <span className="font-semibold text-slate-800">
+                          <span className="font-semibold text-slate-800 dark:text-slate-200">
                             {processed.toLocaleString()} / {drip.totalRecipients.toLocaleString()} ({pct}%)
                           </span>
                         </div>
 
                         {/* Smooth Multi-Segment Animated Progress Bar */}
                         <div
-                          className="w-full h-2.5 bg-slate-100 rounded-full overflow-hidden flex border border-slate-200/70"
+                          className="w-full h-2.5 bg-slate-100 dark:bg-slate-800/80 rounded-full overflow-hidden flex border border-slate-200/70"
                           role="progressbar"
                           aria-valuenow={pct}
                           aria-valuemin={0}
@@ -3382,47 +3555,47 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                   })()}
 
                   {drip.lastError && (
-                    <div className="text-[11px] text-red-700 bg-red-50 border border-red-200 rounded px-2.5 py-1">
+                    <div className="text-[11px] text-red-700 dark:text-red-400 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900/70 rounded px-2.5 py-1">
                       Last batch notice: {drip.lastError}
                     </div>
                   )}
 
                   {/* Per-Email Queue Inspector Drawer */}
                   {isInspecting && (
-                    <div className="border border-slate-200 rounded-md bg-slate-50/70 p-2.5 space-y-2">
+                    <div className="border border-slate-200 dark:border-slate-800 rounded-md bg-slate-50/70 dark:bg-slate-900/60 p-2.5 space-y-2">
                       <div className="flex items-center justify-between text-[11px]">
-                        <span className="font-bold text-slate-800">
+                        <span className="font-bold text-slate-800 dark:text-slate-200">
                           Permanent DB Queue Items ({inspectedDripItems.length})
                         </span>
-                        {loadingDripItems && <span className="text-slate-500">Loading...</span>}
+                        {loadingDripItems && <span className="text-slate-500 dark:text-slate-400">Loading...</span>}
                       </div>
                       {!loadingDripItems && inspectedDripItems.length === 0 ? (
-                        <div className="text-[11px] text-slate-500">No queue items found.</div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400">No queue items found.</div>
                       ) : (
-                        <div className="overflow-x-auto max-h-52 overflow-y-auto bg-white border border-slate-200 rounded">
+                        <div className="overflow-x-auto max-h-52 overflow-y-auto bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-slate-800 rounded">
                           <table className="w-full text-left border-collapse text-[11px]">
                             <thead>
-                              <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                              <tr className="bg-slate-50 dark:bg-slate-900/70 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400">
                                 <th className="py-1.5 px-2.5">Recipient</th>
                                 <th className="py-1.5 px-2.5">Wave</th>
                                 <th className="py-1.5 px-2.5">Status</th>
                                 <th className="py-1.5 px-2.5">Sent / Updated</th>
                               </tr>
                             </thead>
-                            <tbody className="divide-y divide-slate-100">
+                            <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
                               {inspectedDripItems.map((item) => (
                                 <tr key={item.id}>
-                                  <td className="py-1.5 px-2.5 font-mono text-slate-800">
+                                  <td className="py-1.5 px-2.5 font-mono text-slate-800 dark:text-slate-200">
                                     {item.email}
                                     {item.name ? (
-                                      <span className="font-sans text-slate-500 ml-1.5">
+                                      <span className="font-sans text-slate-500 dark:text-slate-400 ml-1.5">
                                         ({item.name})
                                       </span>
                                     ) : null}
                                   </td>
                                   <td className="py-1.5 px-2.5">
                                     {item.waveKey ? (
-                                      <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 font-mono text-[10px]">
+                                      <span className="px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-900/70 font-mono text-[10px]">
                                         #{item.waveKey}
                                       </span>
                                     ) : (
@@ -3433,18 +3606,18 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                                     <span
                                       className={
                                         item.status === 'sent'
-                                          ? 'text-emerald-700'
+                                          ? 'text-emerald-700 dark:text-emerald-400'
                                           : item.status === 'failed'
-                                          ? 'text-red-700'
+                                          ? 'text-red-700 dark:text-red-400'
                                           : item.status === 'skipped'
-                                          ? 'text-amber-700'
-                                          : 'text-slate-700'
+                                          ? 'text-amber-700 dark:text-amber-300'
+                                          : 'text-slate-700 dark:text-slate-300'
                                       }
                                     >
                                       {item.status}
                                     </span>
                                   </td>
-                                  <td className="py-1.5 px-2.5 text-slate-500 whitespace-nowrap">
+                                  <td className="py-1.5 px-2.5 text-slate-500 dark:text-slate-400 whitespace-nowrap">
                                     {item.sentAt
                                       ? new Date(item.sentAt).toLocaleString()
                                       : item.errorMessage || 'Queued'}
@@ -3463,42 +3636,45 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
           </div>
         )}
       </section>
+        </>
+      )}
 
       {/* SENT CAMPAIGNS & DELIVERY LOGS */}
+      {showHistory && (
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-        <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-          <div className="px-4 py-3 border-b border-slate-200 text-xs font-bold text-slate-900">
+        <section className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+          <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 text-xs font-bold text-slate-900 dark:text-slate-100">
             Sent Campaigns ({campaigns.length})
           </div>
           {campaigns.length === 0 ? (
-            <div className="p-6 text-center text-xs text-slate-500">No campaigns sent yet.</div>
+            <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">No campaigns sent yet.</div>
           ) : (
             <div className="overflow-x-auto max-h-72 overflow-y-auto">
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
-                  <tr className="bg-slate-50 border-b border-slate-200 text-[11px] text-slate-600">
+                  <tr className="bg-slate-50 dark:bg-slate-900/70 border-b border-slate-200 dark:border-slate-800 text-[11px] text-slate-600 dark:text-slate-400">
                     <th className="py-2 px-3">Subject</th>
                     <th className="py-2 px-3">Sent / Total</th>
                     <th className="py-2 px-3">Status</th>
                     <th className="py-2 px-3">Date</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-200">
+                <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
                   {campaigns.map((c) => (
                     <tr key={c.id}>
-                      <td className="py-2 px-3 font-medium text-slate-900">
+                      <td className="py-2 px-3 font-medium text-slate-900 dark:text-slate-100">
                         {c.subject}
                         {c.audienceTag ? (
-                          <span className="ml-1.5 text-[10px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 font-mono">
+                          <span className="ml-1.5 text-[10px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800/80 text-slate-600 dark:text-slate-400 font-mono">
                             #{c.audienceTag}
                           </span>
                         ) : null}
                       </td>
                       <td className="py-2 px-3 tabular-nums">
-                        <span className="text-emerald-700 font-semibold">{c.sentCount}</span> / {c.recipientCount}
+                        <span className="text-emerald-700 dark:text-emerald-400 font-semibold">{c.sentCount}</span> / {c.recipientCount}
                       </td>
                       <td className="py-2 px-3 capitalize">{c.status}</td>
-                      <td className="py-2 px-3 text-[11px] text-slate-500 whitespace-nowrap">
+                      <td className="py-2 px-3 text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap">
                         {new Date(c.createdAt).toLocaleString()}
                       </td>
                     </tr>
@@ -3509,9 +3685,9 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
           )}
         </section>
 
-        <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-          <div className="px-4 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
-            <span className="font-bold text-slate-900">Recent Delivery &amp; Webhook Logs ({sendLogs.length})</span>
+        <section className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
+          <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="font-bold text-slate-900 dark:text-slate-100">Recent Delivery &amp; Webhook Logs ({sendLogs.length})</span>
             <div className="flex items-center gap-2">
               {sendLogs.length > 0 && (
                 <button
@@ -3522,24 +3698,24 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                       buildSendLogsCsv(sendLogs)
                     )
                   }
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-slate-300 bg-white hover:bg-slate-50 text-[11px] font-semibold text-slate-700 cursor-pointer"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1623] hover:bg-slate-50 dark:hover:bg-slate-800/60 text-[11px] font-semibold text-slate-700 dark:text-slate-300 cursor-pointer"
                 >
                   <Download className="w-3 h-3" />
                   <span>Export CSV</span>
                 </button>
               )}
-              <span className="text-[11px] text-slate-500 font-mono">/api/webhooks/resend</span>
+              <span className="text-[11px] text-slate-500 dark:text-slate-400 font-mono">/api/webhooks/resend</span>
             </div>
           </div>
           {sendLogs.length === 0 ? (
-            <div className="p-6 text-center text-xs text-slate-500">
+            <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">
               No send logs recorded yet. Metadata only (recipient email, wave, status, Resend ID) is logged.
             </div>
           ) : (
             <div className="overflow-x-auto max-h-72 overflow-y-auto">
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
-                  <tr className="bg-slate-50 border-b border-slate-200 text-[11px] text-slate-600">
+                  <tr className="bg-slate-50 dark:bg-slate-900/70 border-b border-slate-200 dark:border-slate-800 text-[11px] text-slate-600 dark:text-slate-400">
                     <th className="py-2 px-3">Recipient</th>
                     <th className="py-2 px-3">Wave</th>
                     <th className="py-2 px-3">Status</th>
@@ -3547,13 +3723,13 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                     <th className="py-2 px-3">Sent At</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-200">
+                <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
                   {sendLogs.map((l) => (
                     <tr key={l.id}>
-                      <td className="py-2 px-3 font-mono text-[11px] text-slate-800">{l.recipientEmail}</td>
+                      <td className="py-2 px-3 font-mono text-[11px] text-slate-800 dark:text-slate-200">{l.recipientEmail}</td>
                       <td className="py-2 px-3">
                         {l.waveTag ? (
-                          <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 font-mono text-[10px]">
+                          <span className="px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-900/70 font-mono text-[10px]">
                             #{l.waveTag}
                           </span>
                         ) : (
@@ -3561,10 +3737,10 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                         )}
                       </td>
                       <td className="py-2 px-3 capitalize font-medium">{l.status}</td>
-                      <td className="py-2 px-3 font-mono text-[10.5px] text-slate-500 truncate max-w-[120px]">
+                      <td className="py-2 px-3 font-mono text-[10.5px] text-slate-500 dark:text-slate-400 truncate max-w-[120px]">
                         {l.resendMessageId || '—'}
                       </td>
-                      <td className="py-2 px-3 text-[11px] text-slate-500 whitespace-nowrap">
+                      <td className="py-2 px-3 text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap">
                         {new Date(l.sentAt).toLocaleString()}
                       </td>
                     </tr>
@@ -3575,6 +3751,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
           )}
         </section>
       </div>
+      )}
 
       {/* PRE-DISPATCH EMAIL PREVIEW & VARIABLE SUBSTITUTION MODAL */}
       <EmailPreviewModal
@@ -3644,14 +3821,14 @@ const ImportPreviewTable: React.FC<ImportPreviewTableProps> = ({
 
   return (
     <div className="space-y-2.5">
-      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] bg-slate-50 border border-slate-200 rounded px-2.5 py-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 rounded px-2.5 py-2">
         <div className="flex flex-wrap items-center gap-1">
           {[
-            { id: 'all', label: `All (${plan.counts.totalRows})`, cls: 'text-slate-700' },
-            { id: 'ready', label: `Ready (${plan.counts.ready})`, cls: 'text-emerald-700' },
-            { id: 'duplicates', label: `Duplicates (${duplicateCount})`, cls: 'text-slate-600' },
-            { id: 'suppressed', label: `Suppressed (${plan.counts.suppressed})`, cls: 'text-red-700' },
-            { id: 'invalid', label: `Invalid (${plan.counts.invalid})`, cls: 'text-amber-800' },
+            { id: 'all', label: `All (${plan.counts.totalRows})`, cls: 'text-slate-700 dark:text-slate-300' },
+            { id: 'ready', label: `Ready (${plan.counts.ready})`, cls: 'text-emerald-700 dark:text-emerald-400' },
+            { id: 'duplicates', label: `Duplicates (${duplicateCount})`, cls: 'text-slate-600 dark:text-slate-400' },
+            { id: 'suppressed', label: `Suppressed (${plan.counts.suppressed})`, cls: 'text-red-700 dark:text-red-400' },
+            { id: 'invalid', label: `Invalid (${plan.counts.invalid})`, cls: 'text-amber-800 dark:text-amber-300' },
           ].map((pill) => (
             <button
               key={pill.id}
@@ -3659,8 +3836,8 @@ const ImportPreviewTable: React.FC<ImportPreviewTableProps> = ({
               onClick={() => setStatusFilter(pill.id as typeof statusFilter)}
               className={`px-2 py-0.5 rounded font-semibold border transition-colors ${
                 statusFilter === pill.id
-                  ? 'bg-white border-slate-400 shadow-2xs ' + pill.cls
-                  : 'bg-transparent border-transparent hover:bg-white/70 ' + pill.cls
+                  ? 'bg-white dark:bg-[#0F1623] border-slate-400 shadow-2xs ' + pill.cls
+                  : 'bg-transparent border-transparent hover:bg-white/70 dark:hover:bg-slate-800/60 ' + pill.cls
               }`}
             >
               {pill.label}
@@ -3678,7 +3855,7 @@ const ImportPreviewTable: React.FC<ImportPreviewTableProps> = ({
                   buildRejectedImportCsv(plan.rejectedRows)
                 )
               }
-              className="inline-flex items-center gap-1 px-2 py-1 rounded border border-amber-300 bg-amber-50 text-amber-900 font-semibold hover:bg-amber-100"
+              className="inline-flex items-center gap-1 px-2 py-1 rounded border border-amber-300 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200 font-semibold hover:bg-amber-100 dark:hover:bg-amber-900/60"
             >
               <Download className="w-3 h-3" />
               <span>Rejected CSV ({plan.rejectedRows.length})</span>
@@ -3697,20 +3874,20 @@ const ImportPreviewTable: React.FC<ImportPreviewTableProps> = ({
         </div>
       </div>
 
-      <div className="border border-slate-200 rounded overflow-x-auto max-h-56 overflow-y-auto">
+      <div className="border border-slate-200 dark:border-slate-800 rounded overflow-x-auto max-h-56 overflow-y-auto">
         <table className="w-full text-left border-collapse text-[11px]">
           <thead>
-            <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
+            <tr className="bg-slate-50 dark:bg-slate-900/70 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400">
               <th className="py-1.5 px-2">#</th>
               <th className="py-1.5 px-2">Email</th>
               <th className="py-1.5 px-2">Name</th>
               <th className="py-1.5 px-2">Status &amp; Check</th>
             </tr>
           </thead>
-          <tbody className="divide-y divide-slate-100">
+          <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
             {visibleRows.length === 0 ? (
               <tr>
-                <td colSpan={4} className="py-4 text-center text-slate-500">
+                <td colSpan={4} className="py-4 text-center text-slate-500 dark:text-slate-400">
                   No rows match the selected filter.
                 </td>
               </tr>
@@ -3720,17 +3897,17 @@ const ImportPreviewTable: React.FC<ImportPreviewTableProps> = ({
                 return (
                   <tr key={`${row.rowNumber}-${row.rawEmail}`}>
                     <td className="py-1.5 px-2 text-slate-400 tabular-nums">{row.rowNumber}</td>
-                    <td className="py-1.5 px-2 font-mono text-slate-900 truncate max-w-[160px]">
+                    <td className="py-1.5 px-2 font-mono text-slate-900 dark:text-slate-100 truncate max-w-[160px]">
                       {row.email || row.rawEmail || '—'}
                     </td>
-                    <td className="py-1.5 px-2 text-slate-600 truncate max-w-[100px]">{row.name || '—'}</td>
+                    <td className="py-1.5 px-2 text-slate-600 dark:text-slate-400 truncate max-w-[100px]">{row.name || '—'}</td>
                     <td className="py-1.5 px-2">
                       <div className="flex items-center gap-1.5">
                         <span className={`px-1.5 py-0.5 text-[10px] font-semibold rounded border ${badge.cls}`}>
                           {badge.label}
                         </span>
                         {row.status !== 'ready' && (
-                          <span className="text-[10px] text-slate-500 truncate max-w-[140px]" title={row.reason}>
+                          <span className="text-[10px] text-slate-500 dark:text-slate-400 truncate max-w-[140px]" title={row.reason}>
                             {row.reason}
                           </span>
                         )}
@@ -3744,7 +3921,7 @@ const ImportPreviewTable: React.FC<ImportPreviewTableProps> = ({
         </table>
       </div>
       {filteredRows.length > 50 && (
-        <p className="text-[10.5px] text-slate-500">
+        <p className="text-[10.5px] text-slate-500 dark:text-slate-400">
           Showing first 50 of {filteredRows.length} matching rows.
         </p>
       )}

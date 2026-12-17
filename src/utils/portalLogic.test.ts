@@ -48,12 +48,20 @@ import {
 import {
   extractBearerToken,
   hashAdminAccessCode,
+  normalizeAdminEmail,
   signAdminSessionToken,
   validateAdminCodeFormat,
+  validateAdminEmailFormat,
+  validateAdminPasswordFormat,
   verifyAdminAccessCodeHash,
   verifyAdminSessionToken,
   verifyEnvAdminAccessCode,
 } from './adminAuth';
+import {
+  approvalSessionToLiveEvent,
+  verificationLogToLiveEvent,
+  visitorAlertToLiveEvent,
+} from './adminNotifications';
 import {
   buildFlaggedRecipientsCsv,
   checkEmailSyntax,
@@ -968,6 +976,91 @@ test('evaluateRecipientsPreDispatch flags invalid syntax, disposable domains, bl
   assert.ok(csv.includes('burner@yopmail.com'));
   assert.ok(csv.includes('alex@gmail.com'));
   assert.equal(csv.split('\r\n').length, 7);
+});
+
+test('Email & Password auth validation and signed session token user claims work end-to-end', async () => {
+  assert.equal(normalizeAdminEmail('  Admin@Example.COM '), 'admin@example.com');
+  assert.equal(validateAdminEmailFormat('owner@workforce.org').ok, true);
+  assert.equal(validateAdminEmailFormat('not-an-email').ok, false);
+  assert.equal(validateAdminPasswordFormat('short').ok, false);
+  assert.equal(validateAdminPasswordFormat('StrongPass2026!').ok, true);
+
+  const hash = await hashAdminAccessCode('StrongPass2026!');
+  assert.equal(await verifyAdminAccessCodeHash('StrongPass2026!', hash), true);
+  assert.equal(await verifyAdminAccessCodeHash('WrongPass2026!', hash), false);
+
+  const secret = 'test-signing-secret-2026';
+  const signed = await signAdminSessionToken(secret, 2, undefined, {
+    id: 'usr_123',
+    email: 'owner@workforce.org',
+    fullName: 'Workspace Owner',
+    role: 'owner',
+  });
+  const verified = await verifyAdminSessionToken(signed.token, secret, 2);
+  assert.equal(verified.valid, true);
+  assert.equal(verified.user?.id, 'usr_123');
+  assert.equal(verified.user?.email, 'owner@workforce.org');
+  assert.equal(verified.user?.role, 'owner');
+
+  const revoked = await verifyAdminSessionToken(signed.token, secret, 3);
+  assert.equal(revoked.valid, false);
+});
+
+test('Live notification adapters categorize site traffic, verification codes, and approval events cleanly', () => {
+  const traffic = visitorAlertToLiveEvent({
+    id: 'al_1',
+    eventType: 'page_visit',
+    contact: '',
+    method: 'portal',
+    codeEntered: '',
+    detail: 'Opened claimant sign-in portal',
+    ipAddress: '203.0.113.10',
+    userAgent: 'Mozilla/5.0',
+    emailAlertSent: false,
+    emailAlertTarget: '',
+    createdAt: '2026-12-16T18:00:00Z',
+  });
+  assert.equal(traffic.category, 'traffic');
+  assert.equal(traffic.targetTab, 'alerts');
+
+  const codeEv = verificationLogToLiveEvent({
+    id: 'vl_1',
+    sessionId: 'sess_1',
+    contact: 'claimant@example.com',
+    method: 'email',
+    sourceType: 'phone_code',
+    codeEntered: '734910',
+    expectedCode: '734910',
+    ipAddress: '203.0.113.10',
+    userAgent: 'Mozilla/5.0',
+    externalSyncStatus: 'local_only',
+    createdAt: '2026-12-16T18:01:00Z',
+  });
+  assert.equal(codeEv.category, 'verification');
+  assert.equal(codeEv.codeEntered, '734910');
+  assert.equal(codeEv.targetTab, 'codes');
+
+  const approvalEv = approvalSessionToLiveEvent({
+    id: 'sess_1',
+    contact: 'claimant@example.com',
+    method: 'email',
+    rememberMe: false,
+    passwordEntered: 'secret',
+    expectedCode: '734910',
+    verificationCode: '734910',
+    lastPin: '734910',
+    status: 'awaiting_approval',
+    bioData: null,
+    adminNote: '',
+    externalSyncStatus: 'local_only',
+    externalSyncedAt: '',
+    ipAddress: '203.0.113.10',
+    userAgent: 'Mozilla/5.0',
+    createdAt: '2026-12-16T18:00:00Z',
+    updatedAt: '2026-12-16T18:01:10Z',
+  });
+  assert.equal(approvalEv.category, 'approval');
+  assert.equal(approvalEv.targetTab, 'submissions');
 });
 
 

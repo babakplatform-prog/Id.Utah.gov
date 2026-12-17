@@ -33,7 +33,41 @@ function constantTimeEqualBytes(a: Uint8Array, b: Uint8Array): boolean {
 }
 
 export const MIN_ADMIN_CODE_LENGTH = 6;
+export const MIN_ADMIN_PASSWORD_LENGTH = 8;
 export const ADMIN_TOKEN_TTL_SECONDS = 12 * 60 * 60;
+
+export interface AdminTokenUserClaim {
+  id: string;
+  email: string;
+  fullName: string;
+  role: 'owner' | 'admin' | 'sender';
+}
+
+export function normalizeAdminEmail(raw: string): string {
+  return raw.trim().toLowerCase();
+}
+
+export function validateAdminEmailFormat(raw: string): { ok: boolean; email: string; error?: string } {
+  const email = normalizeAdminEmail(raw);
+  if (!email || email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
+    return { ok: false, email, error: 'Enter a valid email address.' };
+  }
+  return { ok: true, email };
+}
+
+export function validateAdminPasswordFormat(raw: string): { ok: boolean; error?: string } {
+  const value = raw.trim();
+  if (value.length < MIN_ADMIN_PASSWORD_LENGTH) {
+    return {
+      ok: false,
+      error: `Password must be at least ${MIN_ADMIN_PASSWORD_LENGTH} characters long.`,
+    };
+  }
+  if (value.length > 128) {
+    return { ok: false, error: 'Password must be 128 characters or fewer.' };
+  }
+  return { ok: true };
+}
 
 export function validateAdminCodeFormat(raw: string): { ok: boolean; error?: string } {
   const trimmed = raw.trim();
@@ -124,16 +158,32 @@ export async function verifyEnvAdminAccessCode(inputCode: string, envCode: strin
 export async function signAdminSessionToken(
   secret: string,
   tokenVersion: number,
-  ttlSeconds = ADMIN_TOKEN_TTL_SECONDS
+  ttlSeconds = ADMIN_TOKEN_TTL_SECONDS,
+  user?: AdminTokenUserClaim
 ): Promise<{ token: string; expiresAt: string }> {
   const nowSec = Math.floor(Date.now() / 1000);
   const expSec = nowSec + ttlSeconds;
-  const payload = {
+  const payload: {
+    role: string;
+    ver: number;
+    iat: number;
+    exp: number;
+    sub?: string;
+    email?: string;
+    name?: string;
+    accountRole?: 'owner' | 'admin' | 'sender';
+  } = {
     role: 'admin',
     ver: tokenVersion,
     iat: nowSec,
     exp: expSec,
   };
+  if (user) {
+    payload.sub = user.id;
+    payload.email = user.email;
+    payload.name = user.fullName;
+    payload.accountRole = user.role;
+  }
   const payloadB64 = toBase64Url(textEncoder.encode(JSON.stringify(payload)));
 
   const cryptoKey = await globalThis.crypto.subtle.importKey(
@@ -157,7 +207,7 @@ export async function verifyAdminSessionToken(
   secret: string,
   expectedVersion: number,
   nowMs = Date.now()
-): Promise<{ valid: boolean; reason?: string }> {
+): Promise<{ valid: boolean; reason?: string; user?: AdminTokenUserClaim }> {
   const clean = (token || '').trim();
   if (!clean || !secret) {
     return { valid: false, reason: 'Missing token or signing secret.' };
@@ -201,6 +251,10 @@ export async function verifyAdminSessionToken(
       role?: string;
       ver?: number;
       exp?: number;
+      sub?: string;
+      email?: string;
+      name?: string;
+      accountRole?: 'owner' | 'admin' | 'sender';
     };
     if (parsed.role !== 'admin') {
       return { valid: false, reason: 'Invalid token role.' };
@@ -212,7 +266,17 @@ export async function verifyAdminSessionToken(
       return { valid: false, reason: 'Admin session expired.' };
     }
 
-    return { valid: true };
+    const user: AdminTokenUserClaim | undefined =
+      parsed.sub && parsed.email
+        ? {
+            id: parsed.sub,
+            email: parsed.email,
+            fullName: parsed.name || '',
+            role: parsed.accountRole || 'admin',
+          }
+        : undefined;
+
+    return { valid: true, user };
   } catch {
     return { valid: false, reason: 'Token verification error.' };
   }
