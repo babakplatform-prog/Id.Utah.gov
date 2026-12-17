@@ -11,6 +11,7 @@ export interface WorkspaceAuthStatus {
   source: 'env' | 'claimed' | 'unset';
   hasUserAccounts: boolean;
   userCount: number;
+  d1QuotaExceeded?: boolean;
   minCodeLength: number;
   minPasswordLength: number;
 }
@@ -81,6 +82,10 @@ export const WorkspaceAuthGate: React.FC<WorkspaceAuthGateProps> = ({
 
   useEffect(() => {
     if (!authStatus.checked) return;
+    if (authStatus.d1QuotaExceeded && hasCodeConfigured) {
+      setAuthTab('code');
+      return;
+    }
     if (authStatus.hasUserAccounts) {
       setAuthTab('email');
     } else if (hasCodeConfigured) {
@@ -89,7 +94,7 @@ export const WorkspaceAuthGate: React.FC<WorkspaceAuthGateProps> = ({
     } else {
       setAuthTab('email');
     }
-  }, [authStatus.checked, authStatus.hasUserAccounts, hasCodeConfigured]);
+  }, [authStatus.checked, authStatus.d1QuotaExceeded, authStatus.hasUserAccounts, hasCodeConfigured]);
 
   const handleEmailSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -276,6 +281,20 @@ export const WorkspaceAuthGate: React.FC<WorkspaceAuthGateProps> = ({
               </p>
             </div>
           </div>
+
+          {authStatus.d1QuotaExceeded && (
+            <div className="rounded-xl border border-amber-300/80 dark:border-amber-700/70 bg-amber-50/90 dark:bg-amber-950/35 px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-200 leading-relaxed space-y-1">
+              <div className="font-semibold">D1-Lite Test Mode Available</div>
+              <p>
+                Cloudflare D1 reached its daily free-tier read limit (resets at midnight UTC). Sign in on the{' '}
+                <strong>Access Code</strong> tab with your{' '}
+                <code className="font-mono text-[11px] bg-amber-100/80 dark:bg-amber-900/50 px-1 py-0.5 rounded">
+                  ADMIN_ACCESS_CODE
+                </code>{' '}
+                to enter immediately and run Resend inbox tests with zero database reads.
+              </p>
+            </div>
+          )}
 
           {!authStatus.checked ? (
             <div className="py-8 text-center text-xs text-slate-500 dark:text-slate-400">

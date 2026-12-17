@@ -253,8 +253,9 @@ export function useLiveWorkspaceMonitor({
     });
 
     const pollInterval = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       void pollDashboardEvents();
-    }, 4500);
+    }, 60000);
 
     return () => {
       active = false;

@@ -268,6 +268,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         source?: 'env' | 'claimed' | 'unset';
         hasUserAccounts?: boolean;
         userCount?: number;
+        d1QuotaExceeded?: boolean;
         minCodeLength?: number;
         minPasswordLength?: number;
       }>(res);
@@ -278,6 +279,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           source: parsed.data.source || 'unset',
           hasUserAccounts: Boolean(parsed.data.hasUserAccounts),
           userCount: parsed.data.userCount ?? 0,
+          d1QuotaExceeded: Boolean(parsed.data.d1QuotaExceeded),
           minCodeLength: parsed.data.minCodeLength || MIN_ADMIN_CODE_LENGTH,
           minPasswordLength: parsed.data.minPasswordLength || MIN_ADMIN_PASSWORD_LENGTH,
         });
@@ -402,10 +404,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     void fetchDashboard();
     void fetchAdminUsers();
     const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (authStatus.d1QuotaExceeded) return;
       void fetchDashboard();
-    }, 4000);
+    }, 45000);
     return () => clearInterval(timer);
-  }, [adminToken, fetchDashboard, fetchAdminUsers]);
+  }, [adminToken, authStatus.d1QuotaExceeded, fetchDashboard, fetchAdminUsers]);
 
   // Real-time fetch-based SSE listener authenticated with Bearer token
   useEffect(() => {

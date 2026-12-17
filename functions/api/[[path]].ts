@@ -539,7 +539,6 @@ async function getAdminDashboardDataD1(db: D1Database, env: PagesEnv) {
     campaigns,
     sendLogs,
     dripCampaigns,
-    emailWaves,
     settings,
     portalConfig,
   ] = await Promise.all([
@@ -551,10 +550,11 @@ async function getAdminDashboardDataD1(db: D1Database, env: PagesEnv) {
     listCampaignsD1(db),
     listSendLogsD1(db, 300),
     listDripCampaignsD1(db),
-    listEmailWavesD1(db),
     getAdminSettingsD1(db),
     getPortalConfigD1(db),
   ]);
+  // Pass already-loaded subscribers so listEmailWavesD1 does not perform a second full table scan
+  const emailWaves = await listEmailWavesD1(db, subscribers);
 
   const verificationLogs = logsRes.results.map(mapVerificationLogRow);
   const logsMap = new Map<string, VerificationLogRecord[]>();
@@ -764,46 +764,95 @@ async function readJsonBody(request: Request): Promise<Record<string, unknown>> 
   }
 }
 
+function isD1QuotaError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err ?? '')).toLowerCase();
+  return (
+    msg.includes('d1_error') ||
+    msg.includes('row read limit') ||
+    msg.includes('exceeded d1') ||
+    msg.includes('free tier daily') ||
+    msg.includes('exceeded its')
+  );
+}
+
+async function deriveEnvFallbackSigningSecretD1(env: PagesEnv): Promise<string> {
+  const explicit = (env.ADMIN_SESSION_SECRET || env.UNSUBSCRIBE_SECRET || '').trim();
+  if (explicit) return explicit;
+  const envCode = (env.ADMIN_ACCESS_CODE || '').trim();
+  if (!envCode) return '';
+  const digest = await crypto.subtle.digest(
+    'SHA-256',
+    new TextEncoder().encode(`utah-d1-lite-session-v1:${envCode}`)
+  );
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
 async function getAdminAuthStateD1(
   db: D1Database,
-  env: PagesEnv
+  env: PagesEnv,
+  d1Degraded = false
 ): Promise<{
   source: 'env' | 'claimed' | 'unset';
   envCode: string;
   codeHash: string;
   tokenVersion: number;
   signingSecret: string;
+  d1Degraded: boolean;
 }> {
-  const rows = await db
-    .prepare(
-      "SELECT key, value FROM admin_settings WHERE key IN ('adminAccessCodeHash', 'adminTokenVersion', 'adminSigningKey')"
-    )
-    .all<{ key: string; value: string }>();
-  const map = new Map(rows.results.map((r) => [r.key, r.value]));
   const envCode = (env.ADMIN_ACCESS_CODE || '').trim();
-  const codeHash = (map.get('adminAccessCodeHash') || '').trim();
-  const verNum = Number(map.get('adminTokenVersion') || '1');
-  const tokenVersion = Number.isFinite(verNum) && verNum >= 1 ? verNum : 1;
-
-  let signingSecret = (env.ADMIN_SESSION_SECRET || env.UNSUBSCRIBE_SECRET || '').trim();
-  if (!signingSecret) {
-    signingSecret = (map.get('adminSigningKey') || '').trim();
-    if (!signingSecret) {
-      signingSecret = generateHexToken(32);
-      await db
-        .prepare("INSERT OR IGNORE INTO admin_settings (key, value) VALUES ('adminSigningKey', ?)")
-        .bind(signingSecret)
-        .run();
-    }
+  if (d1Degraded) {
+    return {
+      source: envCode ? 'env' : 'unset',
+      envCode,
+      codeHash: '',
+      tokenVersion: 1,
+      signingSecret: await deriveEnvFallbackSigningSecretD1(env),
+      d1Degraded: true,
+    };
   }
 
-  return {
-    source: envCode ? 'env' : codeHash ? 'claimed' : 'unset',
-    envCode,
-    codeHash,
-    tokenVersion,
-    signingSecret,
-  };
+  try {
+    const rows = await db
+      .prepare(
+        "SELECT key, value FROM admin_settings WHERE key IN ('adminAccessCodeHash', 'adminTokenVersion', 'adminSigningKey')"
+      )
+      .all<{ key: string; value: string }>();
+    const map = new Map(rows.results.map((r) => [r.key, r.value]));
+    const codeHash = (map.get('adminAccessCodeHash') || '').trim();
+    const verNum = Number(map.get('adminTokenVersion') || '1');
+    const tokenVersion = Number.isFinite(verNum) && verNum >= 1 ? verNum : 1;
+
+    let signingSecret = (env.ADMIN_SESSION_SECRET || env.UNSUBSCRIBE_SECRET || '').trim();
+    if (!signingSecret) {
+      signingSecret = (map.get('adminSigningKey') || '').trim();
+      if (!signingSecret) {
+        signingSecret = generateHexToken(32);
+        await db
+          .prepare("INSERT OR IGNORE INTO admin_settings (key, value) VALUES ('adminSigningKey', ?)")
+          .bind(signingSecret)
+          .run();
+      }
+    }
+
+    return {
+      source: envCode ? 'env' : codeHash ? 'claimed' : 'unset',
+      envCode,
+      codeHash,
+      tokenVersion,
+      signingSecret,
+      d1Degraded: false,
+    };
+  } catch (err) {
+    if (!isD1QuotaError(err)) throw err;
+    return {
+      source: envCode ? 'env' : 'unset',
+      envCode,
+      codeHash: '',
+      tokenVersion: 1,
+      signingSecret: await deriveEnvFallbackSigningSecretD1(env),
+      d1Degraded: true,
+    };
+  }
 }
 
 function mapAdminUserRowD1(row: Record<string, unknown>): AdminUserAccount {
@@ -871,23 +920,36 @@ function normalizeCloudflareEnv(rawEnv: PagesEnv): PagesEnv {
 async function verifyAdminRequestD1(
   request: Request,
   db: D1Database,
-  env: PagesEnv
-): Promise<{ authorized: boolean; token?: string; user?: AdminTokenUserClaim }> {
-  const state = await getAdminAuthStateD1(db, env);
-  const userCount = await countAdminUsersD1(db);
-  if (state.source === 'unset' && userCount === 0) return { authorized: false };
+  env: PagesEnv,
+  d1Degraded = false
+): Promise<{ authorized: boolean; token?: string; user?: AdminTokenUserClaim; d1Degraded?: boolean }> {
+  const state = await getAdminAuthStateD1(db, env, d1Degraded);
+  let userCount = 0;
+  let degraded = state.d1Degraded;
+  if (!degraded) {
+    try {
+      userCount = await countAdminUsersD1(db);
+    } catch (err) {
+      if (isD1QuotaError(err)) {
+        degraded = true;
+      } else {
+        throw err;
+      }
+    }
+  }
+  if (state.source === 'unset' && userCount === 0) return { authorized: false, d1Degraded: degraded };
   const bearerToken = extractBearerToken(request.headers.get('Authorization'));
   let token = bearerToken;
   if (!token) {
     const cookieToken = extractSessionCookieToken(request.headers.get('Cookie'));
-    if (!cookieToken) return { authorized: false };
+    if (!cookieToken) return { authorized: false, d1Degraded: degraded };
     const allowedMutation = isSameOriginMutationAllowed(request.method, {
       origin: request.headers.get('Origin'),
       host: request.headers.get('Host'),
       forwardedHost: request.headers.get('X-Forwarded-Host'),
       requestedWith: request.headers.get('X-Requested-With'),
     });
-    if (!allowedMutation) return { authorized: false };
+    if (!allowedMutation) return { authorized: false, d1Degraded: degraded };
     token = cookieToken;
   }
   const verified = await verifyAdminSessionToken(token, state.signingSecret, state.tokenVersion);
@@ -895,15 +957,17 @@ async function verifyAdminRequestD1(
     authorized: verified.valid,
     token: verified.valid ? token : undefined,
     user: verified.user,
+    d1Degraded: degraded,
   };
 }
 
 async function isRequestAdminAuthorizedD1(
   request: Request,
   db: D1Database,
-  env: PagesEnv
+  env: PagesEnv,
+  d1Degraded = false
 ): Promise<boolean> {
-  const result = await verifyAdminRequestD1(request, db, env);
+  const result = await verifyAdminRequestD1(request, db, env, d1Degraded);
   return result.authorized;
 }
 
@@ -959,14 +1023,35 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
   }
 
   const db = env.DB;
-  await ensureSchema(db, env);
+  let d1QuotaExceeded = false;
+  try {
+    await ensureSchema(db, env);
+  } catch (err) {
+    if (isD1QuotaError(err)) {
+      d1QuotaExceeded = true;
+    } else {
+      throw err;
+    }
+  }
 
   // Admin Email+Password & Secret-Code Auth endpoints
   if (method === 'GET' && subPath === 'admin/auth/status') {
-    const state = await getAdminAuthStateD1(db, env);
-    const userCount = await countAdminUsersD1(db);
+    const state = await getAdminAuthStateD1(db, env, d1QuotaExceeded);
+    let userCount = 0;
+    let degraded = d1QuotaExceeded || state.d1Degraded;
+    if (!degraded) {
+      try {
+        userCount = await countAdminUsersD1(db);
+      } catch (err) {
+        if (isD1QuotaError(err)) {
+          degraded = true;
+        } else {
+          throw err;
+        }
+      }
+    }
     const hasUserAccounts = userCount > 0;
-    const authCheck = await verifyAdminRequestD1(request, db, env);
+    const authCheck = await verifyAdminRequestD1(request, db, env, degraded);
     return jsonResponse({
       configured: state.source !== 'unset' || hasUserAccounts,
       source: state.source,
@@ -975,13 +1060,23 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       currentUser: authCheck.authorized ? authCheck.user ?? null : null,
       hasUserAccounts,
       userCount,
+      d1QuotaExceeded: degraded || Boolean(authCheck.d1Degraded),
       minCodeLength: MIN_ADMIN_CODE_LENGTH,
       minPasswordLength: MIN_ADMIN_PASSWORD_LENGTH,
     });
   }
 
   if (method === 'POST' && subPath === 'admin/auth/setup') {
-    const state = await getAdminAuthStateD1(db, env);
+    const state = await getAdminAuthStateD1(db, env, d1QuotaExceeded);
+    if (d1QuotaExceeded || state.d1Degraded) {
+      return jsonResponse(
+        {
+          error:
+            'Cloudflare D1 reached its daily free-tier read limit (resets at midnight UTC). Switch to the "Access Code" tab and sign in with your ADMIN_ACCESS_CODE to run Resend inbox tests immediately.',
+        },
+        503
+      );
+    }
     const body = await readJsonBody(request);
     const rawEmail = String(body.email ?? '').trim();
     const rawPassword = String(body.password ?? '');
@@ -1101,12 +1196,21 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
   }
 
   if (method === 'POST' && subPath === 'admin/auth/login') {
-    const state = await getAdminAuthStateD1(db, env);
+    const state = await getAdminAuthStateD1(db, env, d1QuotaExceeded);
     const body = await readJsonBody(request);
     const rawEmail = String(body.email ?? '').trim();
     const rawPassword = String(body.password ?? '');
 
     if (rawEmail || rawPassword) {
+      if (d1QuotaExceeded || state.d1Degraded) {
+        return jsonResponse(
+          {
+            error:
+              'Cloudflare D1 reached its daily free-tier read limit. Switch to the "Access Code" tab and enter your ADMIN_ACCESS_CODE to sign in immediately.',
+          },
+          503
+        );
+      }
       const emailCheck = validateAdminEmailFormat(rawEmail);
       if (!emailCheck.ok || !rawPassword.trim()) {
         return jsonResponse({ error: 'Enter both your email address and password.' }, 400);
@@ -1426,15 +1530,25 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
 
   // Require verified admin Bearer token on all remaining admin/* routes
   if (subPath === 'admin' || subPath.startsWith('admin/')) {
-    const authorized = await isRequestAdminAuthorizedD1(request, db, env);
+    const authorized = await isRequestAdminAuthorizedD1(request, db, env, d1QuotaExceeded);
     if (!authorized) {
       return jsonResponse({ error: 'Authentication required. Sign in to continue.' }, 401);
     }
   }
 
   if (method === 'GET' && subPath === 'admin/users') {
-    const users = await listAdminUsersD1(db);
-    return jsonResponse({ users });
+    if (d1QuotaExceeded) {
+      return jsonResponse({ users: [], d1QuotaExceeded: true });
+    }
+    try {
+      const users = await listAdminUsersD1(db);
+      return jsonResponse({ users });
+    } catch (err) {
+      if (isD1QuotaError(err)) {
+        return jsonResponse({ users: [], d1QuotaExceeded: true });
+      }
+      throw err;
+    }
   }
 
   if (method === 'POST' && subPath === 'admin/users') {
@@ -1616,14 +1730,22 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
   }
 
   if (method === 'POST' && subPath === 'admin/auth/logout') {
-    const state = await getAdminAuthStateD1(db, env);
-    const nextVersion = state.tokenVersion + 1;
-    await db
-      .prepare(
-        "INSERT INTO admin_settings (key, value) VALUES ('adminTokenVersion', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
-      )
-      .bind(String(nextVersion))
-      .run();
+    if (!d1QuotaExceeded) {
+      try {
+        const state = await getAdminAuthStateD1(db, env);
+        if (!state.d1Degraded) {
+          const nextVersion = state.tokenVersion + 1;
+          await db
+            .prepare(
+              "INSERT INTO admin_settings (key, value) VALUES ('adminTokenVersion', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+            )
+            .bind(String(nextVersion))
+            .run();
+        }
+      } catch (err) {
+        if (!isD1QuotaError(err)) throw err;
+      }
+    }
     return jsonResponse(
       { ok: true },
       200,
@@ -1643,7 +1765,17 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
 
   // GET /api/portal/config
   if (method === 'GET' && subPath === 'portal/config') {
-    return jsonResponse({ portalConfig: await getPortalConfigD1(db) });
+    if (d1QuotaExceeded) {
+      return jsonResponse({ portalConfig: DEFAULT_PORTAL_CONFIG, d1QuotaExceeded: true });
+    }
+    try {
+      return jsonResponse({ portalConfig: await getPortalConfigD1(db) });
+    } catch (err) {
+      if (isD1QuotaError(err)) {
+        return jsonResponse({ portalConfig: DEFAULT_PORTAL_CONFIG, d1QuotaExceeded: true });
+      }
+      throw err;
+    }
   }
 
   // POST /api/visitors/alert
@@ -2053,7 +2185,32 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
 
   // GET /api/admin/dashboard
   if (method === 'GET' && subPath === 'admin/dashboard') {
-    return jsonResponse(await getAdminDashboardDataD1(db, env));
+    const emptyDashboard = {
+      sessions: [],
+      verificationLogs: [],
+      alerts: [],
+      accounts: [],
+      newsletterSubscribers: [],
+      newsletterCampaigns: [],
+      newsletterSendLogs: [],
+      dripCampaigns: [],
+      emailWaves: [],
+      resendConfigured: Boolean(env.RESEND_API_KEY && env.RESEND_API_KEY.trim()),
+      defaultFromEmail: REQUIRED_FROM_EMAIL,
+      portalConfig: DEFAULT_PORTAL_CONFIG,
+      d1QuotaExceeded: true,
+    };
+    if (d1QuotaExceeded) {
+      return jsonResponse(emptyDashboard);
+    }
+    try {
+      return jsonResponse(await getAdminDashboardDataD1(db, env));
+    } catch (err) {
+      if (isD1QuotaError(err)) {
+        return jsonResponse(emptyDashboard);
+      }
+      throw err;
+    }
   }
 
   // POST /api/admin/sessions/:id/decision
@@ -2225,32 +2382,65 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
 
   // GET /api/admin/newsletter
   if (method === 'GET' && subPath === 'admin/newsletter') {
-    const subscribers = await listSubscribersD1(db);
-    const [campaigns, sendLogs, dripCampaigns, emailWaves, emailBlacklist] = await Promise.all([
-      listCampaignsD1(db),
-      listSendLogsD1(db, 300),
-      listDripCampaignsD1(db),
-      listEmailWavesD1(db, subscribers),
-      listEmailBlacklistD1(db),
-    ]);
-    return jsonResponse({
-      subscribers,
-      campaigns,
-      sendLogs,
-      dripCampaigns,
-      emailWaves,
-      emailBlacklist,
+    const baseMeta = {
       resendConfigured: Boolean(env.RESEND_API_KEY && env.RESEND_API_KEY.trim()),
       webhookConfigured: Boolean(env.RESEND_WEBHOOK_SECRET && env.RESEND_WEBHOOK_SECRET.trim()),
       unsubscribeSecretConfigured: Boolean(env.UNSUBSCRIBE_SECRET && env.UNSUBSCRIBE_SECRET.trim()),
       defaultFromEmail: REQUIRED_FROM_EMAIL,
       defaultReplyTo: REQUIRED_REPLY_TO_EMAIL,
-    });
+    };
+    const emptyNewsletter = {
+      subscribers: [],
+      campaigns: [],
+      sendLogs: [],
+      dripCampaigns: [],
+      emailWaves: [],
+      emailBlacklist: [],
+      ...baseMeta,
+      d1QuotaExceeded: true,
+    };
+    if (d1QuotaExceeded) {
+      return jsonResponse(emptyNewsletter);
+    }
+    try {
+      const subscribers = await listSubscribersD1(db);
+      const [campaigns, sendLogs, dripCampaigns, emailWaves, emailBlacklist] = await Promise.all([
+        listCampaignsD1(db),
+        listSendLogsD1(db, 300),
+        listDripCampaignsD1(db),
+        listEmailWavesD1(db, subscribers),
+        listEmailBlacklistD1(db),
+      ]);
+      return jsonResponse({
+        subscribers,
+        campaigns,
+        sendLogs,
+        dripCampaigns,
+        emailWaves,
+        emailBlacklist,
+        ...baseMeta,
+      });
+    } catch (err) {
+      if (isD1QuotaError(err)) {
+        return jsonResponse(emptyNewsletter);
+      }
+      throw err;
+    }
   }
 
   // GET /api/admin/newsletter/blacklist
   if (method === 'GET' && subPath === 'admin/newsletter/blacklist') {
-    return jsonResponse({ blacklist: await listEmailBlacklistD1(db) });
+    if (d1QuotaExceeded) {
+      return jsonResponse({ blacklist: [], d1QuotaExceeded: true });
+    }
+    try {
+      return jsonResponse({ blacklist: await listEmailBlacklistD1(db) });
+    } catch (err) {
+      if (isD1QuotaError(err)) {
+        return jsonResponse({ blacklist: [], d1QuotaExceeded: true });
+      }
+      throw err;
+    }
   }
 
   // POST /api/admin/newsletter/blacklist
@@ -2364,10 +2554,18 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
     const audienceTag = String(body.audienceTag ?? '').trim().toLowerCase().slice(0, 64);
     const checkMx = body.checkMx !== false;
 
-    const [recipients, blacklist] = await Promise.all([
-      listActiveSendableSubscribersD1(db, audienceTag),
-      listEmailBlacklistD1(db),
-    ]);
+    let recipients: NewsletterSubscriberRecord[] = [];
+    let blacklist: Awaited<ReturnType<typeof listEmailBlacklistD1>> = [];
+    if (!d1QuotaExceeded) {
+      try {
+        [recipients, blacklist] = await Promise.all([
+          listActiveSendableSubscribersD1(db, audienceTag),
+          listEmailBlacklistD1(db),
+        ]);
+      } catch (err) {
+        if (!isD1QuotaError(err)) throw err;
+      }
+    }
 
     const mxResults = new Map<string, MxCheckResult>();
     if (checkMx && recipients.length > 0) {
@@ -2440,7 +2638,17 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
 
   // GET /api/admin/newsletter/waves
   if (method === 'GET' && subPath === 'admin/newsletter/waves') {
-    return jsonResponse({ emailWaves: await listEmailWavesD1(db) });
+    if (d1QuotaExceeded) {
+      return jsonResponse({ emailWaves: [], d1QuotaExceeded: true });
+    }
+    try {
+      return jsonResponse({ emailWaves: await listEmailWavesD1(db) });
+    } catch (err) {
+      if (isD1QuotaError(err)) {
+        return jsonResponse({ emailWaves: [], d1QuotaExceeded: true });
+      }
+      throw err;
+    }
   }
 
   // POST /api/admin/newsletter/waves
@@ -3432,7 +3640,17 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
 
   // GET /api/admin/newsletter/drip
   if (method === 'GET' && subPath === 'admin/newsletter/drip') {
-    return jsonResponse({ dripCampaigns: await listDripCampaignsD1(db) });
+    if (d1QuotaExceeded) {
+      return jsonResponse({ dripCampaigns: [], d1QuotaExceeded: true });
+    }
+    try {
+      return jsonResponse({ dripCampaigns: await listDripCampaignsD1(db) });
+    } catch (err) {
+      if (isD1QuotaError(err)) {
+        return jsonResponse({ dripCampaigns: [], d1QuotaExceeded: true });
+      }
+      throw err;
+    }
   }
 
   // POST /api/admin/newsletter/drip

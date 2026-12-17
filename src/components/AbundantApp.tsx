@@ -141,6 +141,7 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
   const [accounts, setAccounts] = useState<RegisteredAccountRecord[]>([]);
   const [resendConfigured, setResendConfigured] = useState(false);
   const [webhookConfigured, setWebhookConfigured] = useState(false);
+  const [d1QuotaExceeded, setD1QuotaExceeded] = useState(false);
   const [alertEmail, setAlertEmail] = useState('');
 
   const showStatusMessage = useCallback(
@@ -167,16 +168,21 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
         source?: 'env' | 'claimed' | 'unset';
         hasUserAccounts?: boolean;
         userCount?: number;
+        d1QuotaExceeded?: boolean;
         minCodeLength?: number;
         minPasswordLength?: number;
       }>(res);
       if (parsed.ok) {
+        if (typeof parsed.data.d1QuotaExceeded === 'boolean') {
+          setD1QuotaExceeded(parsed.data.d1QuotaExceeded);
+        }
         setAuthStatus({
           checked: true,
           configured: Boolean(parsed.data.configured),
           source: parsed.data.source || 'unset',
           hasUserAccounts: Boolean(parsed.data.hasUserAccounts),
           userCount: parsed.data.userCount ?? 0,
+          d1QuotaExceeded: Boolean(parsed.data.d1QuotaExceeded),
           minCodeLength: parsed.data.minCodeLength || MIN_ADMIN_CODE_LENGTH,
           minPasswordLength: parsed.data.minPasswordLength || MIN_ADMIN_PASSWORD_LENGTH,
         });
@@ -209,16 +215,15 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
     [adminToken, lockSession, refreshAuthStatus]
   );
 
-  const fetchAbundantWorkspace = useCallback(async () => {
+  const fetchAbundantWorkspace = useCallback(async (includeDashboard = true) => {
     if (!adminToken) return;
     setRefreshing(true);
     try {
-      const [newsRes, dashRes] = await Promise.all([
-        authedFetch('/api/admin/newsletter'),
-        authedFetch('/api/admin/dashboard'),
-      ]);
+      const newsPromise = authedFetch('/api/admin/newsletter');
+      const dashPromise = includeDashboard ? authedFetch('/api/admin/dashboard') : Promise.resolve(null);
+      const [newsRes, dashRes] = await Promise.all([newsPromise, dashPromise]);
 
-      if (newsRes.status === 401 || dashRes.status === 401) return;
+      if (newsRes.status === 401 || dashRes?.status === 401) return;
 
       if (newsRes.ok) {
         const parsed = await readApiJson<{
@@ -229,6 +234,7 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
           emailWaves?: EmailWaveRecord[];
           resendConfigured?: boolean;
           webhookConfigured?: boolean;
+          d1QuotaExceeded?: boolean;
         }>(newsRes);
         if (parsed.ok) {
           setSubscribers(parsed.data.subscribers ?? []);
@@ -238,10 +244,11 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
           setEmailWaves(parsed.data.emailWaves ?? []);
           setResendConfigured(Boolean(parsed.data.resendConfigured));
           setWebhookConfigured(Boolean(parsed.data.webhookConfigured));
+          setD1QuotaExceeded(Boolean(parsed.data.d1QuotaExceeded));
         }
       }
 
-      if (dashRes.ok) {
+      if (dashRes && dashRes.ok) {
         const dashParsed = await readApiJson<{
           sessions?: ClaimantSessionRecord[];
           accounts?: RegisteredAccountRecord[];
@@ -339,8 +346,10 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
     void connectStream();
 
     const interval = window.setInterval(() => {
-      void fetchAbundantWorkspace();
-    }, 30000);
+      if (typeof document !== 'undefined' && document.hidden) return;
+      if (d1QuotaExceeded) return;
+      void fetchAbundantWorkspace(false);
+    }, 120000);
 
     return () => {
       active = false;
@@ -348,7 +357,7 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       window.clearInterval(interval);
     };
-  }, [adminToken, fetchAbundantWorkspace, lockSession]);
+  }, [adminToken, d1QuotaExceeded, fetchAbundantWorkspace, lockSession]);
 
   const handleSubmitEmailAuth = async (payload: WorkspaceEmailAuthPayload) => {
     setAuthError(null);
@@ -862,6 +871,20 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
 
         {/* Workspace Viewport */}
         <main className="flex-1 w-full max-w-[1440px] mx-auto px-3.5 sm:px-6 py-5 sm:py-6 space-y-5">
+          {d1QuotaExceeded && (
+            <div className="rounded-xl border border-amber-300/80 dark:border-amber-700/70 bg-amber-50/90 dark:bg-amber-950/35 px-4 py-3 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2.5 no-print">
+              <AlertCircle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+              <div className="space-y-0.5 leading-relaxed">
+                <div className="font-semibold">D1-Lite Test Mode Active</div>
+                <p>
+                  Cloudflare D1 reached its daily free-tier read limit (automatically resets at midnight UTC).
+                  You can still edit email copy, run spam &amp; deliverability checks, and send live{' '}
+                  <strong>Resend inbox tests</strong> right now — database-backed audience lists and campaign history will resume automatically once D1 resets.
+                </p>
+              </div>
+            </div>
+          )}
+
           {/* Page Header + 1-Tap Quick Section Tabs */}
           <div className="space-y-3 pb-3 border-b border-slate-200/80 dark:border-slate-800/80">
             <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-2">
