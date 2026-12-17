@@ -30,6 +30,7 @@ import {
 } from 'lucide-react';
 import { AbundantBrandMark, ThemeToggleButton, UtahAdminMark } from './AbundantBrandMark';
 import { DocFolderModal } from './DocFolderModal';
+import { NeonSupabaseMigrationDemo } from './NeonSupabaseMigrationDemo';
 import {
   WorkspaceAuthGate,
   type WorkspaceAuthStatus,
@@ -63,7 +64,7 @@ import {
 import type { PushPermissionState } from '../utils/adminNotifications';
 import type { WorkspaceTheme } from '../utils/workspaceTheme';
 
-export type AdminDashboardTab = 'submissions' | 'codes' | 'alerts' | 'mainpage' | 'settings';
+export type AdminDashboardTab = 'submissions' | 'codes' | 'alerts' | 'mainpage' | 'settings' | 'migration';
 
 interface AdminDashboardProps {
   theme: WorkspaceTheme;
@@ -104,6 +105,10 @@ const ADMIN_SECTION_META: Record<AdminDashboardTab, { label: string; description
   settings: {
     label: 'DB & Email Settings',
     description: 'Centralized database sync, alert routing, access code security, and local backups.',
+  },
+  migration: {
+    label: 'Neon / Supabase Migration',
+    description: 'Verify and demo backend database migration from Cloudflare SQL (D1) to Neon or Supabase PostgreSQL.',
   },
 };
 
@@ -1208,6 +1213,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   }> = [
     { key: 'mainpage', label: 'Main Page', icon: Globe },
     { key: 'settings', label: 'DB & Email Settings', icon: Settings },
+    { key: 'migration', label: 'Neon / Supabase SQL', icon: Database },
   ];
 
   const selectTab = (tab: AdminDashboardTab) => {
@@ -2905,6 +2911,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </section>
             </div>
           </div>
+        )}
+
+        {/* TAB 6: NEON / SUPABASE SQL MIGRATION DEMO */}
+        {activeTab === 'migration' && (
+          <NeonSupabaseMigrationDemo theme={theme} adminToken={adminToken} />
         )}
         </main>
       </div>
