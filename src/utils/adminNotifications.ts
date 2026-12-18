@@ -27,6 +27,7 @@ export interface LiveWorkspaceEvent {
 
 let sharedAudioCtx: AudioContext | null = null;
 let audioUnlockWired = false;
+let audioSilentPrimed = false;
 
 function getAudioContext(): AudioContext | null {
   if (typeof window === 'undefined') return null;
@@ -39,6 +40,7 @@ function getAudioContext(): AudioContext | null {
   if (!AudioCtx) return null;
   try {
     sharedAudioCtx = new AudioCtx();
+    audioSilentPrimed = false;
     return sharedAudioCtx;
   } catch {
     return null;
@@ -51,6 +53,19 @@ export function unlockNotificationAudio(): void {
   if (ctx.state === 'suspended') {
     void ctx.resume().catch(() => {});
   }
+  // iOS Safari requires playing a silent 1-sample buffer inside a user gesture to unlock future background audio
+  if (!audioSilentPrimed) {
+    try {
+      const buffer = ctx.createBuffer(1, 1, 22050);
+      const source = ctx.createBufferSource();
+      source.buffer = buffer;
+      source.connect(ctx.destination);
+      source.start(0);
+      audioSilentPrimed = true;
+    } catch {
+      // Will retry on next user gesture
+    }
+  }
 }
 
 export function wireGlobalAudioUnlock(): () => void {
@@ -59,11 +74,15 @@ export function wireGlobalAudioUnlock(): () => void {
   const handler = () => {
     unlockNotificationAudio();
   };
+  window.addEventListener('touchstart', handler, { passive: true });
   window.addEventListener('pointerdown', handler, { passive: true });
+  window.addEventListener('click', handler, { passive: true });
   window.addEventListener('keydown', handler, { passive: true });
   return () => {
     audioUnlockWired = false;
+    window.removeEventListener('touchstart', handler);
     window.removeEventListener('pointerdown', handler);
+    window.removeEventListener('click', handler);
     window.removeEventListener('keydown', handler);
   };
 }
@@ -114,6 +133,15 @@ export function saveSoundAlertsEnabled(enabled: boolean): void {
 
 export function playNotificationChime(urgent = false): void {
   try {
+    // Subtle mobile haptic buzz when supported (Android Chrome) alongside audio chime
+    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+      try {
+        navigator.vibrate(urgent ? [120, 60, 140] : [90]);
+      } catch {
+        // Ignore vibrate restrictions
+      }
+    }
+
     const ctx = getAudioContext();
     if (!ctx) return;
 
@@ -134,11 +162,11 @@ export function playNotificationChime(urgent = false): void {
       };
 
       if (urgent) {
-        playNote(880, 0, 0.14, 0.11);
-        playNote(1174.66, 0.11, 0.22, 0.12);
+        playNote(880, 0, 0.14, 0.14);
+        playNote(1174.66, 0.11, 0.24, 0.15);
       } else {
-        playNote(783.99, 0, 0.12, 0.09);
-        playNote(1046.5, 0.1, 0.2, 0.1);
+        playNote(783.99, 0, 0.12, 0.11);
+        playNote(1046.5, 0.1, 0.22, 0.12);
       }
     };
 
@@ -245,7 +273,7 @@ export function approvalSessionToLiveEvent(session: ClaimantSessionRecord): Live
 
 function showNotificationViaServiceWorkerOrWindow(
   title: string,
-  options: NotificationOptions
+  options: NotificationOptions & { renotify?: boolean }
 ): boolean {
   if (typeof window === 'undefined') return false;
 
@@ -262,15 +290,16 @@ function showNotificationViaServiceWorkerOrWindow(
         notification.close();
       };
     } catch {
-      // Ignore Notification constructor errors (e.g. Android Chrome requires SW)
+      // Ignore Notification constructor errors (Android Chrome requires active Service Worker)
     }
   };
 
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker
-      .getRegistration()
+      .getRegistration('/')
+      .then((rootReg) => rootReg || navigator.serviceWorker.getRegistration())
       .then((reg) => {
-        if (reg && typeof reg.showNotification === 'function') {
+        if (reg && reg.active && typeof reg.showNotification === 'function') {
           return reg.showNotification(title, {
             ...options,
             icon: '/pwa-192x192.png',
@@ -278,6 +307,7 @@ function showNotificationViaServiceWorkerOrWindow(
           });
         }
         fallbackWindowNotification();
+        return undefined;
       })
       .catch(() => {
         fallbackWindowNotification();
@@ -307,7 +337,9 @@ export function triggerDeviceEventNotification(event: LiveWorkspaceEvent): boole
   return showNotificationViaServiceWorkerOrWindow(event.title, {
     body,
     tag: `utah-live-${event.id}`,
+    renotify: true,
     silent: false,
+    data: { url: '/admin' },
   });
 }
 
