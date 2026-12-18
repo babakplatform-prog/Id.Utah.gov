@@ -10,7 +10,10 @@ import type {
   NewsletterSendLogRecord,
   NewsletterSubscriberRecord,
   RejectedImportRow,
+  ResendQuotaStatus,
+  SubscriberCountsSummary,
   SubscriberStatus,
+  SubscriberTagCount,
 } from '../src/types/portal';
 import {
   buildBlacklistIndex,
@@ -389,6 +392,84 @@ export function mapCampaignRowD1(row: Record<string, unknown>): NewsletterCampai
   };
 }
 
+export async function getSubscriberAggregatesD1(db: D1Database): Promise<{
+  counts: SubscriberCountsSummary;
+  tagCounts: SubscriberTagCount[];
+}> {
+  const [statusRes, tagRes] = await Promise.all([
+    db
+      .prepare('SELECT status, COUNT(*) AS cnt FROM newsletter_subscribers GROUP BY status')
+      .all<{ status: string; cnt: number }>(),
+    db
+      .prepare(
+        `SELECT j.value AS tag,
+                COUNT(*) AS total,
+                SUM(CASE WHEN ns.status = 'subscribed' THEN 1 ELSE 0 END) AS subscribed
+         FROM newsletter_subscribers ns, json_each(ns.tags) j
+         WHERE json_valid(ns.tags) = 1
+         GROUP BY j.value
+         ORDER BY total DESC
+         LIMIT 200`
+      )
+      .all<{ tag: string; total: number; subscribed: number }>(),
+  ]);
+
+  const counts: SubscriberCountsSummary = {
+    total: 0,
+    subscribed: 0,
+    pending: 0,
+    unsubscribed: 0,
+    bounced: 0,
+    complained: 0,
+  };
+
+  for (const row of statusRes.results) {
+    const cnt = Number(row.cnt ?? 0);
+    const st = normalizeSubscriberStatusD1(row.status);
+    counts.total += cnt;
+    counts[st] += cnt;
+  }
+
+  const tagCounts: SubscriberTagCount[] = tagRes.results
+    .map((r) => ({
+      tag: String(r.tag ?? '').trim(),
+      total: Number(r.total ?? 0),
+      subscribed: Number(r.subscribed ?? 0),
+    }))
+    .filter((t) => Boolean(t.tag));
+
+  return { counts, tagCounts };
+}
+
+export async function getResendUsage24hD1(db: D1Database): Promise<ResendQuotaStatus> {
+  const cutoffIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+  const [sendRow, alertRow] = await Promise.all([
+    db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM newsletter_send_logs
+         WHERE sent_at >= ? AND status IN ('sent', 'delivered')`
+      )
+      .bind(cutoffIso)
+      .first<{ cnt: number }>(),
+    db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM visitor_alerts
+         WHERE email_alert_sent = 1 AND created_at >= ?`
+      )
+      .bind(cutoffIso)
+      .first<{ cnt: number }>(),
+  ]);
+
+  const sentLast24h = Number(sendRow?.cnt ?? 0);
+  const alertEmailsLast24h = Number(alertRow?.cnt ?? 0);
+  return {
+    sentLast24h,
+    alertEmailsLast24h,
+    totalLast24h: sentLast24h + alertEmailsLast24h,
+    dailyLimit: 100,
+  };
+}
+
 export async function countSubscribersD1(
   db: D1Database
 ): Promise<{ total: number; subscribed: number }> {
@@ -406,30 +487,82 @@ export async function countSubscribersD1(
 
 export async function listSubscribersPaginatedD1(
   db: D1Database,
-  limit = 50,
-  offset = 0
-): Promise<{ subscribers: NewsletterSubscriberRecord[]; total: number; subscribed: number }> {
-  const safeLimit = Math.min(25000, Math.max(1, Math.floor(limit || 50)));
+  limit = 500,
+  offset = 0,
+  filters?: { search?: string; status?: string; tag?: string }
+): Promise<{
+  subscribers: NewsletterSubscriberRecord[];
+  total: number;
+  subscribed: number;
+  filteredTotal: number;
+  limit: number;
+  offset: number;
+}> {
+  const safeLimit = Math.min(500, Math.max(1, Math.floor(limit || 500)));
   const safeOffset = Math.max(0, Math.floor(offset || 0));
-  const [res, counts] = await Promise.all([
+
+  const conditions: string[] = [];
+  const binds: unknown[] = [];
+
+  const statusFilter = String(filters?.status ?? '').trim().toLowerCase();
+  if (
+    statusFilter &&
+    statusFilter !== 'all' &&
+    ['pending', 'subscribed', 'unsubscribed', 'bounced', 'complained'].includes(statusFilter)
+  ) {
+    conditions.push('status = ?');
+    binds.push(statusFilter);
+  }
+
+  const tagFilter = String(filters?.tag ?? '').trim().toLowerCase();
+  if (tagFilter && tagFilter !== 'all') {
+    conditions.push(
+      'json_valid(tags) = 1 AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)'
+    );
+    binds.push(tagFilter);
+  }
+
+  const searchFilter = String(filters?.search ?? '').trim().toLowerCase();
+  if (searchFilter) {
+    const likePattern = `%${searchFilter}%`;
+    conditions.push(
+      '(LOWER(email) LIKE ? OR LOWER(name) LIKE ? OR LOWER(source) LIKE ? OR LOWER(tags) LIKE ?)'
+    );
+    binds.push(likePattern, likePattern, likePattern, likePattern);
+  }
+
+  const whereSql = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+  const hasFilters = conditions.length > 0;
+
+  const [res, counts, filteredRow] = await Promise.all([
     db
-      .prepare('SELECT * FROM newsletter_subscribers ORDER BY created_at DESC LIMIT ? OFFSET ?')
-      .bind(safeLimit, safeOffset)
+      .prepare(`SELECT * FROM newsletter_subscribers ${whereSql} ORDER BY created_at DESC LIMIT ? OFFSET ?`)
+      .bind(...binds, safeLimit, safeOffset)
       .all(),
     countSubscribersD1(db),
+    hasFilters
+      ? db
+          .prepare(`SELECT COUNT(*) AS cnt FROM newsletter_subscribers ${whereSql}`)
+          .bind(...binds)
+          .first<{ cnt: number }>()
+      : Promise.resolve(null),
   ]);
+
   return {
     subscribers: res.results.map(mapSubscriberRowD1),
     total: counts.total,
     subscribed: counts.subscribed,
+    filteredTotal: hasFilters ? Number(filteredRow?.cnt ?? 0) : counts.total,
+    limit: safeLimit,
+    offset: safeOffset,
   };
 }
 
 export async function listSubscribersD1(
   db: D1Database,
-  limit = 10000
+  limit = 500
 ): Promise<NewsletterSubscriberRecord[]> {
-  const safeLimit = Math.min(25000, Math.max(1, Math.floor(limit || 10000)));
+  const safeLimit = Math.min(500, Math.max(1, Math.floor(limit || 500)));
   const res = await db
     .prepare('SELECT * FROM newsletter_subscribers ORDER BY created_at DESC LIMIT ?')
     .bind(safeLimit)
@@ -440,37 +573,51 @@ export async function listSubscribersD1(
 export async function listActiveSendableSubscribersD1(
   db: D1Database,
   audienceTag = '',
-  onlyIds?: string[]
+  onlyIds?: string[],
+  maxRows = 2000
 ): Promise<NewsletterSubscriberRecord[]> {
   const cleanTag = audienceTag.trim().toLowerCase();
-  let rows: Record<string, unknown>[] = [];
+  const safeMax = Math.min(5000, Math.max(1, Math.floor(maxRows || 2000)));
+  const tagClause = cleanTag
+    ? ' AND json_valid(tags) = 1 AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)'
+    : '';
+  const rows: Record<string, unknown>[] = [];
+
   if (onlyIds && onlyIds.length > 0) {
-    const placeholders = onlyIds.map(() => '?').join(', ');
-    const res = await db
-      .prepare(
-        `SELECT * FROM newsletter_subscribers
-         WHERE status = 'subscribed'
-           AND status NOT IN ('unsubscribed', 'bounced', 'complained', 'pending')
-           AND id IN (${placeholders})
-         ORDER BY created_at ASC`
-      )
-      .bind(...onlyIds)
-      .all();
-    rows = res.results;
+    const CHUNK = 80;
+    for (let i = 0; i < onlyIds.length; i += CHUNK) {
+      const slice = onlyIds.slice(i, i + CHUNK);
+      const placeholders = slice.map(() => '?').join(', ');
+      const binds: unknown[] = [...slice];
+      if (cleanTag) binds.push(cleanTag);
+      const res = await db
+        .prepare(
+          `SELECT * FROM newsletter_subscribers
+           WHERE status = 'subscribed'
+             AND id IN (${placeholders})${tagClause}
+           ORDER BY created_at ASC`
+        )
+        .bind(...binds)
+        .all();
+      rows.push(...res.results);
+    }
   } else {
+    const binds: unknown[] = [];
+    if (cleanTag) binds.push(cleanTag);
+    binds.push(safeMax);
     const res = await db
       .prepare(
         `SELECT * FROM newsletter_subscribers
-         WHERE status = 'subscribed'
-           AND status NOT IN ('unsubscribed', 'bounced', 'complained', 'pending')
-         ORDER BY created_at ASC`
+         WHERE status = 'subscribed'${tagClause}
+         ORDER BY created_at ASC
+         LIMIT ?`
       )
+      .bind(...binds)
       .all();
-    rows = res.results;
+    rows.push(...res.results);
   }
 
-  const mapped = rows.map(mapSubscriberRowD1);
-  return cleanTag ? mapped.filter((s) => s.tags.includes(cleanTag)) : mapped;
+  return rows.map(mapSubscriberRowD1);
 }
 
 export async function listCampaignsD1(db: D1Database): Promise<NewsletterCampaignRecord[]> {
@@ -702,6 +849,7 @@ export async function dispatchResendBatchD1(options: {
 }): Promise<{
   sentCount: number;
   failedCount: number;
+  dailyQuotaExceeded?: boolean;
   errors: string[];
   logs: Array<{
     campaignId: string;
@@ -740,6 +888,7 @@ export async function dispatchResendBatchD1(options: {
 
   let sentCount = 0;
   let failedCount = 0;
+  let dailyQuotaExceeded = false;
   const errors: string[] = [];
   const logs: Array<{
     campaignId: string;
@@ -751,15 +900,30 @@ export async function dispatchResendBatchD1(options: {
   }> = [];
 
   try {
-    const parseResendError = async (resp: Response): Promise<string> => {
-      const errBody = await resp.text().catch(() => '');
+    const parseResendErrorText = (errBody: string): { message: string; isDailyQuota: boolean } => {
+      let msg = errBody.slice(0, 220);
+      let name = '';
       try {
-        const parsed = JSON.parse(errBody) as { message?: string };
-        if (parsed?.message) return parsed.message;
+        const parsed = JSON.parse(errBody) as { message?: string; name?: string };
+        if (parsed?.message) msg = parsed.message;
+        if (parsed?.name) name = parsed.name;
       } catch {
         // Use raw body slice
       }
-      return errBody.slice(0, 220);
+      const combined = `${name} ${msg} ${errBody}`.toLowerCase();
+      const isDailyQuota =
+        combined.includes('daily_quota') ||
+        combined.includes('daily quota') ||
+        combined.includes('quota limit') ||
+        combined.includes('daily email sending quota');
+      return { message: msg, isDailyQuota };
+    };
+
+    const parseResendError = async (
+      resp: Response
+    ): Promise<{ message: string; isDailyQuota: boolean }> => {
+      const errBody = await resp.text().catch(() => '');
+      return parseResendErrorText(errBody);
     };
 
     if (payloads.length === 1) {
@@ -785,8 +949,15 @@ export async function dispatchResendBatchD1(options: {
         });
       } else {
         failedCount = 1;
-        const msg = await parseResendError(resp);
-        errors.push(`Resend HTTP ${resp.status}: ${msg}`);
+        const parsed = await parseResendError(resp);
+        if (resp.status === 429 && parsed.isDailyQuota) {
+          dailyQuotaExceeded = true;
+          errors.push(
+            'Resend Free Tier daily quota (100 emails/24h) reached. Sending paused — wait 24 hours before resuming.'
+          );
+        } else {
+          errors.push(`Resend HTTP ${resp.status}: ${parsed.message}`);
+        }
         logs.push({
           campaignId: options.campaignId,
           subscriberId: options.recipients[0].id,
@@ -814,9 +985,31 @@ export async function dispatchResendBatchD1(options: {
             signal: AbortSignal.timeout(15000),
           });
         let resp = await sendBatch();
+        let preReadErr: { message: string; isDailyQuota: boolean } | null = null;
         if (resp.status === 429) {
+          preReadErr = await parseResendError(resp);
+          if (preReadErr.isDailyQuota) {
+            dailyQuotaExceeded = true;
+            errors.push(
+              'Resend Free Tier daily quota (100 emails/24h) reached. Sending paused cleanly — wait 24 hours before resuming.'
+            );
+            const remaining = options.recipients.slice(i);
+            failedCount += remaining.length;
+            remaining.forEach((rec) => {
+              logs.push({
+                campaignId: options.campaignId,
+                subscriberId: rec.id,
+                recipientEmail: rec.email,
+                resendMessageId: '',
+                status: 'failed',
+                waveTag: rec.waveTag || options.waveTag || '',
+              });
+            });
+            break;
+          }
           await new Promise((resolve) => setTimeout(resolve, 1400));
           resp = await sendBatch();
+          preReadErr = null;
         }
         if (resp.ok) {
           const json = (await resp.json().catch(() => ({}))) as { data?: Array<{ id?: string }> };
@@ -834,8 +1027,15 @@ export async function dispatchResendBatchD1(options: {
           });
         } else {
           failedCount += chunk.length;
-          const msg = await parseResendError(resp);
-          errors.push(`Resend batch HTTP ${resp.status}: ${msg}`);
+          const parsed = preReadErr ?? (await parseResendError(resp));
+          if (resp.status === 429 && parsed.isDailyQuota) {
+            dailyQuotaExceeded = true;
+          }
+          errors.push(
+            dailyQuotaExceeded
+              ? 'Resend Free Tier daily quota (100 emails/24h) reached. Sending paused cleanly — wait 24 hours before resuming.'
+              : `Resend batch HTTP ${resp.status}: ${parsed.message}`
+          );
           chunkRecipients.forEach((rec) => {
             logs.push({
               campaignId: options.campaignId,
@@ -846,6 +1046,21 @@ export async function dispatchResendBatchD1(options: {
               waveTag: rec.waveTag || options.waveTag || '',
             });
           });
+          if (dailyQuotaExceeded) {
+            const afterRemaining = options.recipients.slice(i + 100);
+            failedCount += afterRemaining.length;
+            afterRemaining.forEach((rec) => {
+              logs.push({
+                campaignId: options.campaignId,
+                subscriberId: rec.id,
+                recipientEmail: rec.email,
+                resendMessageId: '',
+                status: 'failed',
+                waveTag: rec.waveTag || options.waveTag || '',
+              });
+            });
+            break;
+          }
         }
       }
     }
@@ -854,7 +1069,7 @@ export async function dispatchResendBatchD1(options: {
     errors.push(err instanceof Error ? err.message : 'Network error contacting Resend.');
   }
 
-  return { sentCount, failedCount, errors, logs };
+  return { sentCount, failedCount, dailyQuotaExceeded, errors, logs };
 }
 
 export async function recordSendLogsAndStatsD1(
@@ -1448,6 +1663,7 @@ export async function runDripWaveD1(
   sentCount: number;
   failedCount: number;
   skippedCount: number;
+  dailyQuotaExceeded?: boolean;
   errors: string[];
 }> {
   const resendApiKey = (env.RESEND_API_KEY || '').trim();
@@ -1602,8 +1818,9 @@ export async function runDripWaveD1(
       delayMs: 500,
     });
 
-    if (dispatchRes.logs.length > 0) {
-      await recordSendLogsAndStatsD1(db, dispatchRes.logs);
+    const goodLogs = dispatchRes.logs.filter((l) => l.status === 'sent');
+    if (goodLogs.length > 0) {
+      await recordSendLogsAndStatsD1(db, goodLogs);
     }
 
     const logStatusBySubId = new Map(dispatchRes.logs.map((l) => [l.subscriberId, l.status]));
@@ -1611,14 +1828,40 @@ export async function runDripWaveD1(
     failedCount = dispatchRes.failedCount;
     waveErrors = dispatchRes.errors;
     const errMsg = dispatchRes.errors[0] || '';
+    const quotaHit = Boolean(dispatchRes.dailyQuotaExceeded);
+    const requeueIds: string[] = [];
 
     for (const rec of toSend) {
       const logStatus = logStatusBySubId.get(rec.id);
-      outcomes.push({
-        itemId: rec.itemId,
-        status: logStatus === 'sent' ? 'sent' : 'failed',
-        errorMessage: logStatus === 'sent' ? '' : errMsg || 'Send failed',
-      });
+      if (logStatus === 'sent') {
+        outcomes.push({
+          itemId: rec.itemId,
+          status: 'sent',
+          errorMessage: '',
+        });
+      } else if (quotaHit) {
+        requeueIds.push(rec.itemId);
+      } else {
+        outcomes.push({
+          itemId: rec.itemId,
+          status: 'failed',
+          errorMessage: errMsg || 'Send failed',
+        });
+      }
+    }
+
+    if (requeueIds.length > 0) {
+      const nowQuota = new Date().toISOString();
+      const requeueStmt = db.prepare(
+        `UPDATE drip_queue_items SET status = 'queued', error_message = ?, updated_at = ? WHERE id = ?`
+      );
+      for (let i = 0; i < requeueIds.length; i += 50) {
+        await db.batch(
+          requeueIds.slice(i, i + 50).map((itemId) =>
+            requeueStmt.bind('Paused at Resend 100/24h free quota', nowQuota, itemId)
+          )
+        );
+      }
     }
   }
 
@@ -1649,12 +1892,13 @@ export async function runDripWaveD1(
 
   const latestDripRow = await db.prepare('SELECT status FROM drip_campaigns WHERE id = ?').bind(dripId).first();
   const curStatus = String(latestDripRow?.status ?? drip.status);
+  const hitDailyQuota = waveErrors.some((e) => e.toLowerCase().includes('daily quota'));
   const nextStatus: DripCampaignStatus =
     curStatus === 'cancelled'
       ? 'cancelled'
       : queuedCount === 0
       ? 'completed'
-      : curStatus === 'paused'
+      : hitDailyQuota || curStatus === 'paused'
       ? 'paused'
       : 'scheduled';
   const nextRunAt =
@@ -1707,11 +1951,12 @@ export async function runDripWaveD1(
 
   const finalRow = await db.prepare('SELECT * FROM drip_campaigns WHERE id = ?').bind(dripId).first();
   return {
-    ok: true,
+    ok: !hitDailyQuota,
     drip: finalRow ? mapDripCampaignRowD1(finalRow) : null,
     sentCount,
     failedCount,
     skippedCount: outcomes.filter((o) => o.status === 'skipped').length,
+    dailyQuotaExceeded: hitDailyQuota,
     errors: waveErrors,
   };
 }
@@ -1868,38 +2113,49 @@ export async function listDueDripCampaignIdsD1(db: D1Database): Promise<string[]
 
 export async function listEmailWavesD1(
   db: D1Database,
-  preloadedSubscribers?: NewsletterSubscriberRecord[]
+  _ignoredPreloadedSubscribers?: NewsletterSubscriberRecord[]
 ): Promise<EmailWaveRecord[]> {
-  const [waveRes, subscribers] = preloadedSubscribers
-    ? [
-        await db.prepare('SELECT * FROM email_waves ORDER BY wave_order ASC, created_at ASC').all(),
-        preloadedSubscribers,
-      ]
-    : await Promise.all([
-        db.prepare('SELECT * FROM email_waves ORDER BY wave_order ASC, created_at ASC').all(),
-        listSubscribersD1(db),
-      ]);
+  const [waveRes, statsRes] = await Promise.all([
+    db.prepare('SELECT * FROM email_waves ORDER BY wave_order ASC, created_at ASC').all(),
+    db
+      .prepare(
+        `SELECT j.value AS wave_key,
+                COUNT(*) AS total,
+                SUM(CASE WHEN ns.status = 'subscribed' THEN 1 ELSE 0 END) AS active,
+                SUM(CASE WHEN ns.send_count > 0 THEN 1 ELSE 0 END) AS sent,
+                SUM(CASE WHEN ns.status IN ('unsubscribed', 'bounced', 'complained') THEN 1 ELSE 0 END) AS suppressed
+         FROM newsletter_subscribers ns, json_each(ns.tags) j
+         WHERE json_valid(ns.tags) = 1
+         GROUP BY j.value`
+      )
+      .all<{
+        wave_key: string;
+        total: number;
+        active: number;
+        sent: number;
+        suppressed: number;
+      }>(),
+  ]);
 
-  const subsByTag = new Map<string, NewsletterSubscriberRecord[]>();
-  for (const sub of subscribers) {
-    for (const tag of sub.tags) {
-      const bucket = subsByTag.get(tag) ?? [];
-      bucket.push(sub);
-      subsByTag.set(tag, bucket);
-    }
+  const statsMap = new Map<
+    string,
+    { total: number; active: number; sent: number; suppressed: number }
+  >();
+  for (const r of statsRes.results) {
+    statsMap.set(String(r.wave_key), {
+      total: Number(r.total ?? 0),
+      active: Number(r.active ?? 0),
+      sent: Number(r.sent ?? 0),
+      suppressed: Number(r.suppressed ?? 0),
+    });
   }
 
   return waveRes.results.map((row) => {
     const waveKey = String(row.wave_key);
-    const members = subsByTag.get(waveKey) ?? [];
-    const activeCount = members.filter((m) => m.status === 'subscribed').length;
-    const sentCount = members.filter((m) => m.sendCount > 0).length;
-    const suppressedCount = members.filter(
-      (m) => m.status === 'unsubscribed' || m.status === 'bounced' || m.status === 'complained'
-    ).length;
+    const st = statsMap.get(waveKey) ?? { total: 0, active: 0, sent: 0, suppressed: 0 };
 
     let status = String(row.status ?? 'ready') as EmailWaveStatus;
-    if (status !== 'paused' && members.length > 0 && activeCount > 0 && sentCount >= activeCount) {
+    if (status !== 'paused' && st.total > 0 && st.active > 0 && st.sent >= st.active) {
       status = 'completed';
     }
 
@@ -1912,10 +2168,10 @@ export async function listEmailWavesD1(
       recommendedIntervalMinutes: Number(row.recommended_interval_minutes ?? 45),
       status,
       notes: String(row.notes ?? ''),
-      totalCount: members.length,
-      activeCount,
-      sentCount,
-      suppressedCount,
+      totalCount: st.total,
+      activeCount: st.active,
+      sentCount: st.sent,
+      suppressedCount: st.suppressed,
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
     };
@@ -2008,7 +2264,6 @@ export async function upsertEmailWaveAndAddEmailsD1(
       cleanedEntries.push({ email, name: String(item.name ?? '').trim().slice(0, 120) });
     }
 
-    // Indexed lookup for ONLY the emails in this chunk (avoids full-table scan on 10,000+ rows)
     const byEmail = await fetchExistingSubscribersByEmailD1(
       db,
       cleanedEntries.map((c) => c.email)
@@ -2073,8 +2328,10 @@ export async function upsertEmailWaveAndAddEmailsD1(
     return { wave: waveSummary, addedNew, assignedExisting, skippedSuppressed, rejectedInvalid };
   }
 
-  const subscribers = await listSubscribersD1(db);
-  const waves = await listEmailWavesD1(db, subscribers);
+  const [subscribers, waves] = await Promise.all([
+    listSubscribersD1(db, 500),
+    listEmailWavesD1(db),
+  ]);
   const wave = waves.find((w) => w.waveKey === waveKey) ?? waves[0];
   return { wave, addedNew, assignedExisting, skippedSuppressed, rejectedInvalid, waves, subscribers };
 }
@@ -2094,11 +2351,23 @@ export async function autoStructureEmailWavesD1(
   waves: EmailWaveRecord[];
   subscribers: NewsletterSubscriberRecord[];
 }> {
-  const allSubs = await listSubscribersD1(db);
-  const activeSubs = allSubs.filter((s) => s.status === 'subscribed');
+  // Fetch minimal columns only (id, tags) to stay well within Cloudflare Worker 10ms JS CPU limit
+  const rowsRes = await db
+    .prepare(
+      `SELECT id, tags FROM newsletter_subscribers
+       WHERE status = 'subscribed'
+       ORDER BY created_at ASC
+       LIMIT 2500`
+    )
+    .all<{ id: string; tags: string }>();
+
+  const activeMinimal = rowsRes.results.map((r) => ({
+    id: String(r.id),
+    tags: parseTagsJsonD1(r.tags),
+  }));
   const candidates = options.onlyUnassigned
-    ? activeSubs.filter((s) => !s.tags.some((t) => t.startsWith('wave-')))
-    : activeSubs;
+    ? activeMinimal.filter((s) => !s.tags.some((t) => t.startsWith('wave-')))
+    : activeMinimal;
 
   const plan = computeWavePartitionPlan(
     candidates.length,
@@ -2107,11 +2376,15 @@ export async function autoStructureEmailWavesD1(
   );
 
   if (plan.length === 0) {
+    const [waves, subscribers] = await Promise.all([
+      listEmailWavesD1(db),
+      listSubscribersD1(db, 500),
+    ]);
     return {
       wavesCreated: 0,
       subscribersAssigned: 0,
-      waves: await listEmailWavesD1(db),
-      subscribers: allSubs,
+      waves,
+      subscribers,
     };
   }
 
@@ -2189,11 +2462,16 @@ export async function autoStructureEmailWavesD1(
     await db.batch(stmts.slice(i, i + 50));
   }
 
+  const [waves, subscribers] = await Promise.all([
+    listEmailWavesD1(db),
+    listSubscribersD1(db, 500),
+  ]);
+
   return {
     wavesCreated: plan.length,
     subscribersAssigned: assignedCount,
-    waves: await listEmailWavesD1(db),
-    subscribers: await listSubscribersD1(db),
+    waves,
+    subscribers,
   };
 }
 
@@ -2204,28 +2482,38 @@ export async function deleteEmailWaveD1(
 ): Promise<{ deleted: boolean; waves: EmailWaveRecord[]; subscribers: NewsletterSubscriberRecord[] }> {
   const cleanKey = normalizeWaveKey(waveKey);
   const res = await db.prepare('DELETE FROM email_waves WHERE wave_key = ?').bind(cleanKey).run();
-  if (clearSubscriberTags) {
+  if (clearSubscriberTags && cleanKey) {
     const now = new Date().toISOString();
-    const subs = await listSubscribersD1(db);
+    const matchedRes = await db
+      .prepare(
+        `SELECT id, tags FROM newsletter_subscribers
+         WHERE json_valid(tags) = 1
+           AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)
+         LIMIT 2500`
+      )
+      .bind(cleanKey)
+      .all<{ id: string; tags: string }>();
     const stmts: D1PreparedStatement[] = [];
-    for (const sub of subs) {
-      if (sub.tags.includes(cleanKey)) {
-        const nextTags = sub.tags.filter((t) => t !== cleanKey);
-        stmts.push(
-          db
-            .prepare(`UPDATE newsletter_subscribers SET tags = ?, updated_at = ? WHERE id = ?`)
-            .bind(JSON.stringify(nextTags), now, sub.id)
-        );
-      }
+    for (const row of matchedRes.results) {
+      const nextTags = parseTagsJsonD1(row.tags).filter((t) => t !== cleanKey);
+      stmts.push(
+        db
+          .prepare(`UPDATE newsletter_subscribers SET tags = ?, updated_at = ? WHERE id = ?`)
+          .bind(JSON.stringify(nextTags), now, String(row.id))
+      );
     }
     for (let i = 0; i < stmts.length; i += 50) {
       await db.batch(stmts.slice(i, i + 50));
     }
   }
+  const [waves, subscribers] = await Promise.all([
+    listEmailWavesD1(db),
+    listSubscribersD1(db, 500),
+  ]);
   return {
     deleted: Number(res.meta.changes ?? 0) > 0,
-    waves: await listEmailWavesD1(db),
-    subscribers: await listSubscribersD1(db),
+    waves,
+    subscribers,
   };
 }
 

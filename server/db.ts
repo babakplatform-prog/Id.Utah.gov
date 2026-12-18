@@ -21,9 +21,12 @@ import type {
   PortalConfig,
   RegisteredAccountRecord,
   RejectedImportRow,
+  ResendQuotaStatus,
   SessionStatus,
   SignInMethod,
+  SubscriberCountsSummary,
   SubscriberStatus,
+  SubscriberTagCount,
   VerificationLogRecord,
   VisitorAlertRecord,
 } from '../src/types/portal.ts';
@@ -315,7 +318,7 @@ function initDefaultSettings(): void {
     alertEmail: process.env.ADMIN_ALERT_EMAIL || 'alerts@loveportal.org',
     webhookUrl: process.env.ADMIN_ALERT_WEBHOOK_URL || '',
     externalDbApiKey: process.env.EXTERNAL_DB_API_KEY || '',
-    emailAlertsEnabled: 'true',
+    emailAlertsEnabled: 'false',
     soundAlertsEnabled: 'true',
     portalBrandName: DEFAULT_PORTAL_CONFIG.brandName,
     portalSubtitle: DEFAULT_PORTAL_CONFIG.portalSubtitle,
@@ -1206,10 +1209,151 @@ function mapCampaignRow(row: Record<string, unknown>): NewsletterCampaignRecord 
   };
 }
 
-export function listNewsletterSubscribers(limit = 25000): NewsletterSubscriberRecord[] {
+export function getSubscriberAggregates(): {
+  counts: SubscriberCountsSummary;
+  tagCounts: SubscriberTagCount[];
+} {
+  const statusRows = db
+    .prepare('SELECT status, COUNT(*) AS cnt FROM newsletter_subscribers GROUP BY status')
+    .all() as Array<{ status: string; cnt: number }>;
+
+  const tagRows = db
+    .prepare(
+      `SELECT j.value AS tag,
+              COUNT(*) AS total,
+              SUM(CASE WHEN ns.status = 'subscribed' THEN 1 ELSE 0 END) AS subscribed
+       FROM newsletter_subscribers ns, json_each(ns.tags) j
+       WHERE json_valid(ns.tags) = 1
+       GROUP BY j.value
+       ORDER BY total DESC
+       LIMIT 200`
+    )
+    .all() as Array<{ tag: string; total: number; subscribed: number }>;
+
+  const counts: SubscriberCountsSummary = {
+    total: 0,
+    subscribed: 0,
+    pending: 0,
+    unsubscribed: 0,
+    bounced: 0,
+    complained: 0,
+  };
+
+  for (const r of statusRows) {
+    const cnt = Number(r.cnt ?? 0);
+    const st = normalizeSubscriberStatus(r.status);
+    counts.total += cnt;
+    counts[st] += cnt;
+  }
+
+  const tagCounts: SubscriberTagCount[] = tagRows
+    .map((r) => ({
+      tag: String(r.tag ?? '').trim(),
+      total: Number(r.total ?? 0),
+      subscribed: Number(r.subscribed ?? 0),
+    }))
+    .filter((t) => Boolean(t.tag));
+
+  return { counts, tagCounts };
+}
+
+export function getResendUsage24h(): ResendQuotaStatus {
+  const cutoffIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+  const sendRow = db
+    .prepare(
+      `SELECT COUNT(*) AS cnt FROM newsletter_send_logs
+       WHERE sent_at >= ? AND status IN ('sent', 'delivered')`
+    )
+    .get(cutoffIso) as { cnt?: number } | undefined;
+  const alertRow = db
+    .prepare(
+      `SELECT COUNT(*) AS cnt FROM visitor_alerts
+       WHERE email_alert_sent = 1 AND created_at >= ?`
+    )
+    .get(cutoffIso) as { cnt?: number } | undefined;
+
+  const sentLast24h = Number(sendRow?.cnt ?? 0);
+  const alertEmailsLast24h = Number(alertRow?.cnt ?? 0);
+  return {
+    sentLast24h,
+    alertEmailsLast24h,
+    totalLast24h: sentLast24h + alertEmailsLast24h,
+    dailyLimit: 100,
+  };
+}
+
+export function listNewsletterSubscribersPaginated(
+  limit = 500,
+  offset = 0,
+  filters?: { search?: string; status?: string; tag?: string }
+): {
+  subscribers: NewsletterSubscriberRecord[];
+  total: number;
+  subscribed: number;
+  filteredTotal: number;
+  limit: number;
+  offset: number;
+} {
+  const safeLimit = Math.min(500, Math.max(1, Math.floor(limit || 500)));
+  const safeOffset = Math.max(0, Math.floor(offset || 0));
+
+  const conditions: string[] = [];
+  const binds: (string | number)[] = [];
+
+  const statusFilter = String(filters?.status ?? '').trim().toLowerCase();
+  if (
+    statusFilter &&
+    statusFilter !== 'all' &&
+    ['pending', 'subscribed', 'unsubscribed', 'bounced', 'complained'].includes(statusFilter)
+  ) {
+    conditions.push('status = ?');
+    binds.push(statusFilter);
+  }
+
+  const tagFilter = String(filters?.tag ?? '').trim().toLowerCase();
+  if (tagFilter && tagFilter !== 'all') {
+    conditions.push('json_valid(tags) = 1 AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)');
+    binds.push(tagFilter);
+  }
+
+  const searchFilter = String(filters?.search ?? '').trim().toLowerCase();
+  if (searchFilter) {
+    const likePattern = `%${searchFilter}%`;
+    conditions.push(
+      '(LOWER(email) LIKE ? OR LOWER(name) LIKE ? OR LOWER(source) LIKE ? OR LOWER(tags) LIKE ?)'
+    );
+    binds.push(likePattern, likePattern, likePattern, likePattern);
+  }
+
+  const whereSql = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+  const hasFilters = conditions.length > 0;
+
+  const rows = db
+    .prepare(`SELECT * FROM newsletter_subscribers ${whereSql} ORDER BY created_at DESC LIMIT ? OFFSET ?`)
+    .all(...binds, safeLimit, safeOffset) as Array<Record<string, unknown>>;
+
+  const agg = getSubscriberAggregates();
+  const filteredRow = hasFilters
+    ? (db
+        .prepare(`SELECT COUNT(*) AS cnt FROM newsletter_subscribers ${whereSql}`)
+        .get(...binds) as { cnt?: number } | undefined)
+    : undefined;
+
+  return {
+    subscribers: rows.map(mapSubscriberRow),
+    total: agg.counts.total,
+    subscribed: agg.counts.subscribed,
+    filteredTotal: hasFilters ? Number(filteredRow?.cnt ?? 0) : agg.counts.total,
+    limit: safeLimit,
+    offset: safeOffset,
+  };
+}
+
+export function listNewsletterSubscribers(limit = 500): NewsletterSubscriberRecord[] {
+  const safeLimit = Math.min(500, Math.max(1, Math.floor(limit || 500)));
   const rows = db
     .prepare('SELECT * FROM newsletter_subscribers ORDER BY created_at DESC LIMIT ?')
-    .all(limit) as Array<Record<string, unknown>>;
+    .all(safeLimit) as Array<Record<string, unknown>>;
   return rows.map(mapSubscriberRow);
 }
 
@@ -1980,11 +2124,12 @@ export function finalizeDripWave(
   dripId: string,
   outcomes: Array<{
     itemId: string;
-    status: 'sent' | 'failed' | 'skipped';
+    status: 'sent' | 'failed' | 'skipped' | 'queued';
     errorMessage?: string;
   }>,
   nextRunAtIso: string,
-  waveError = ''
+  waveError = '',
+  pauseForQuota = false
 ): DripCampaignRecord | null {
   const now = new Date().toISOString();
   db.exec('BEGIN IMMEDIATE');
@@ -2028,7 +2173,7 @@ export function finalizeDripWave(
       nextStatus = 'cancelled';
     } else if (queuedCount === 0) {
       nextStatus = 'completed';
-    } else if (currentStatus === 'paused') {
+    } else if (pauseForQuota || currentStatus === 'paused') {
       nextStatus = 'paused';
     } else {
       nextStatus = 'scheduled';
@@ -2218,29 +2363,39 @@ export function listEmailWaves(): EmailWaveRecord[] {
   const waveRows = db
     .prepare('SELECT * FROM email_waves ORDER BY wave_order ASC, created_at ASC')
     .all() as Array<Record<string, unknown>>;
-  const subscribers = listNewsletterSubscribers(25000);
+
+  const tagStatsRows = db
+    .prepare(
+      `SELECT j.value AS tag,
+              COUNT(*) AS total,
+              SUM(CASE WHEN ns.status = 'subscribed' THEN 1 ELSE 0 END) AS active,
+              SUM(CASE WHEN ns.status IN ('unsubscribed', 'bounced', 'complained') THEN 1 ELSE 0 END) AS suppressed,
+              SUM(CASE WHEN ns.send_count > 0 THEN 1 ELSE 0 END) AS sent
+       FROM newsletter_subscribers ns, json_each(ns.tags) j
+       WHERE json_valid(ns.tags) = 1
+       GROUP BY j.value`
+    )
+    .all() as Array<{
+      tag: string;
+      total: number;
+      active: number;
+      suppressed: number;
+      sent: number;
+    }>;
 
   const statsByKey = new Map<
     string,
     { total: number; active: number; sent: number; suppressed: number }
   >();
-  const ensureBucket = (key: string) => {
-    let b = statsByKey.get(key);
-    if (!b) {
-      b = { total: 0, active: 0, sent: 0, suppressed: 0 };
-      statsByKey.set(key, b);
-    }
-    return b;
-  };
-
-  for (const sub of subscribers) {
-    for (const tag of sub.tags ?? []) {
-      const b = ensureBucket(tag);
-      b.total += 1;
-      if (sub.status === 'subscribed') b.active += 1;
-      else if (SUPPRESSED_SUBSCRIBER_STATUSES.has(sub.status)) b.suppressed += 1;
-      if (sub.sendCount > 0) b.sent += 1;
-    }
+  for (const r of tagStatsRows) {
+    const key = String(r.tag ?? '').trim();
+    if (!key) continue;
+    statsByKey.set(key, {
+      total: Number(r.total ?? 0),
+      active: Number(r.active ?? 0),
+      sent: Number(r.sent ?? 0),
+      suppressed: Number(r.suppressed ?? 0),
+    });
   }
 
   const mapped: EmailWaveRecord[] = waveRows.map((row) => {
@@ -2581,14 +2736,18 @@ export function deleteEmailWave(
     const res = db.prepare('DELETE FROM email_waves WHERE wave_key = ?').run(cleanKey);
     deleted = Number(res.changes ?? 0) > 0;
     if (clearSubscriberTags) {
-      const subs = listNewsletterSubscribers(25000);
+      const taggedRows = db
+        .prepare(
+          `SELECT id, tags FROM newsletter_subscribers
+           WHERE json_valid(tags) = 1
+             AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)`
+        )
+        .all(cleanKey) as Array<{ id: string; tags: string }>;
       const upd = db.prepare('UPDATE newsletter_subscribers SET tags = ?, updated_at = ? WHERE id = ?');
-      for (const sub of subs) {
-        if ((sub.tags ?? []).includes(cleanKey)) {
-          const next = sub.tags.filter((t) => t !== cleanKey);
-          upd.run(JSON.stringify(next), now, sub.id);
-          deleted = true;
-        }
+      for (const row of taggedRows) {
+        const next = parseTagsJson(row.tags).filter((t) => t !== cleanKey);
+        upd.run(JSON.stringify(next), now, String(row.id));
+        deleted = true;
       }
     }
     db.exec('COMMIT');
@@ -2686,6 +2845,24 @@ export function deleteEmailBlacklistEntry(id: string): {
     deleted: Number(info.changes ?? 0) > 0,
     blacklist: listEmailBlacklist(),
   };
+}
+
+export function listSubscriberEmailsByIds(ids: string[]): string[] {
+  const cleanIds = Array.from(new Set(ids.map((id) => String(id).trim()).filter(Boolean))).slice(0, 2000);
+  if (cleanIds.length === 0) return [];
+  const emails: string[] = [];
+  for (let i = 0; i < cleanIds.length; i += 80) {
+    const slice = cleanIds.slice(i, i + 80);
+    const placeholders = slice.map(() => '?').join(', ');
+    const rows = db
+      .prepare(`SELECT email FROM newsletter_subscribers WHERE id IN (${placeholders})`)
+      .all(...slice) as Array<{ email?: string }>;
+    for (const r of rows) {
+      const e = String(r.email ?? '').trim().toLowerCase();
+      if (e) emails.push(e);
+    }
+  }
+  return emails;
 }
 
 export function bulkSuppressSubscribers(

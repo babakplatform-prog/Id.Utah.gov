@@ -41,6 +41,9 @@ import type {
   NewsletterSendLogRecord,
   NewsletterSubscriberRecord,
   RegisteredAccountRecord,
+  ResendQuotaStatus,
+  SubscriberCountsSummary,
+  SubscriberTagCount,
 } from '../types/portal';
 import {
   MIN_ADMIN_CODE_LENGTH,
@@ -143,6 +146,9 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
   const feedbackSeqRef = useRef(0);
 
   const [subscribers, setSubscribers] = useState<NewsletterSubscriberRecord[]>([]);
+  const [subscriberCounts, setSubscriberCounts] = useState<SubscriberCountsSummary | null>(null);
+  const [tagCounts, setTagCounts] = useState<SubscriberTagCount[]>([]);
+  const [resendQuota, setResendQuota] = useState<ResendQuotaStatus | null>(null);
   const [campaigns, setCampaigns] = useState<NewsletterCampaignRecord[]>([]);
   const [sendLogs, setSendLogs] = useState<NewsletterSendLogRecord[]>([]);
   const [dripCampaigns, setDripCampaigns] = useState<DripCampaignRecord[]>([]);
@@ -229,7 +235,7 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
     if (!adminToken) return;
     setRefreshing(true);
     try {
-      const newsPromise = authedFetch('/api/admin/newsletter');
+      const newsPromise = authedFetch('/api/admin/newsletter?limit=500&offset=0');
       const dashPromise = includeDashboard ? authedFetch('/api/admin/dashboard') : Promise.resolve(null);
       const [newsRes, dashRes] = await Promise.all([newsPromise, dashPromise]);
 
@@ -238,6 +244,9 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
       if (newsRes.ok) {
         const parsed = await readApiJson<{
           subscribers?: NewsletterSubscriberRecord[];
+          subscriberCounts?: SubscriberCountsSummary;
+          tagCounts?: SubscriberTagCount[];
+          resendQuota?: ResendQuotaStatus;
           campaigns?: NewsletterCampaignRecord[];
           sendLogs?: NewsletterSendLogRecord[];
           dripCampaigns?: DripCampaignRecord[];
@@ -248,6 +257,9 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
         }>(newsRes);
         if (parsed.ok) {
           setSubscribers(parsed.data.subscribers ?? []);
+          if (parsed.data.subscriberCounts) setSubscriberCounts(parsed.data.subscriberCounts);
+          if (Array.isArray(parsed.data.tagCounts)) setTagCounts(parsed.data.tagCounts);
+          if (parsed.data.resendQuota) setResendQuota(parsed.data.resendQuota);
           setCampaigns(parsed.data.campaigns ?? []);
           setSendLogs(parsed.data.sendLogs ?? []);
           setDripCampaigns(parsed.data.dripCampaigns ?? []);
@@ -336,11 +348,17 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
                 try {
                   const data = JSON.parse(currentData.join('\n')) as {
                     subscribers?: NewsletterSubscriberRecord[];
+                    subscriberCounts?: SubscriberCountsSummary;
+                    tagCounts?: SubscriberTagCount[];
+                    resendQuota?: ResendQuotaStatus;
                     campaigns?: NewsletterCampaignRecord[];
                     dripCampaigns?: DripCampaignRecord[];
                     emailWaves?: EmailWaveRecord[];
                   };
                   if (Array.isArray(data.subscribers)) setSubscribers(data.subscribers);
+                  if (data.subscriberCounts) setSubscriberCounts(data.subscriberCounts);
+                  if (Array.isArray(data.tagCounts)) setTagCounts(data.tagCounts);
+                  if (data.resendQuota) setResendQuota(data.resendQuota);
                   if (Array.isArray(data.campaigns)) setCampaigns(data.campaigns);
                   if (Array.isArray(data.dripCampaigns)) setDripCampaigns(data.dripCampaigns);
                   if (Array.isArray(data.emailWaves)) setEmailWaves(data.emailWaves);
@@ -370,7 +388,7 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
       if (typeof document !== 'undefined' && document.hidden) return;
       if (d1QuotaExceeded) return;
       void fetchAbundantWorkspace(false);
-    }, 300000);
+    }, 600000);
 
     return () => {
       active = false;
@@ -505,13 +523,42 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
     }
   };
 
-  const handleQuickExportCsv = useCallback(() => {
-    if (subscribers.length === 0) {
+  const handleQuickExportCsv = useCallback(async () => {
+    const totalKnown = subscriberCounts?.total ?? subscribers.length;
+    if (totalKnown === 0 && subscribers.length === 0) {
       showStatusMessage('No subscribers yet to export. Import a CSV list first.', 'info');
       setActiveSection('audience');
       return;
     }
-    const csvText = buildSubscribersCsv(subscribers);
+
+    let exportList = subscribers;
+    if (totalKnown > subscribers.length) {
+      showStatusMessage(`Preparing CSV export (${totalKnown.toLocaleString()} contacts, 500/page)...`, 'info');
+      try {
+        const collected: NewsletterSubscriberRecord[] = [];
+        let offset = 0;
+        let hasMore = true;
+        while (hasMore && offset < 25000) {
+          const res = await authedFetch(`/api/admin/newsletter/subscribers?limit=500&offset=${offset}`);
+          const parsed = await readApiJson<{
+            subscribers?: NewsletterSubscriberRecord[];
+            hasMore?: boolean;
+          }>(res);
+          if (!parsed.ok) break;
+          const pageRows = parsed.data.subscribers ?? [];
+          collected.push(...pageRows);
+          hasMore = Boolean(parsed.data.hasMore) && pageRows.length > 0;
+          offset += 500;
+        }
+        if (collected.length > 0) {
+          exportList = collected;
+        }
+      } catch {
+        // Fallback to currently loaded slice if network fails
+      }
+    }
+
+    const csvText = buildSubscribersCsv(exportList);
     const blob = new Blob([csvText], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -522,10 +569,10 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
     showStatusMessage(
-      `Exported ${subscribers.length.toLocaleString()} subscriber${subscribers.length === 1 ? '' : 's'} to CSV.`,
+      `Exported ${exportList.length.toLocaleString()} subscriber${exportList.length === 1 ? '' : 's'} to CSV.`,
       'success'
     );
-  }, [subscribers, showStatusMessage]);
+  }, [authedFetch, subscriberCounts?.total, subscribers, showStatusMessage]);
 
   const handleJumpToTestSend = useCallback(() => {
     setActiveSection('compose');
@@ -539,8 +586,8 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
   }, []);
 
   const activeSubscriberCount = useMemo(
-    () => subscribers.filter((s) => s.status === 'subscribed').length,
-    [subscribers]
+    () => subscriberCounts?.subscribed ?? subscribers.filter((s) => s.status === 'subscribed').length,
+    [subscriberCounts, subscribers]
   );
 
   const activeDripCount = useMemo(
@@ -1183,6 +1230,12 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
             onRequestSectionChange={setActiveSection}
             subscribers={subscribers}
             setSubscribers={setSubscribers}
+            subscriberCounts={subscriberCounts}
+            setSubscriberCounts={setSubscriberCounts}
+            tagCounts={tagCounts}
+            setTagCounts={setTagCounts}
+            resendQuota={resendQuota}
+            setResendQuota={setResendQuota}
             campaigns={campaigns}
             setCampaigns={setCampaigns}
             dripCampaigns={dripCampaigns}

@@ -52,6 +52,8 @@ import {
   dispatchResendBatchD1,
   ensureComplianceTablesD1,
   generateIdD1,
+  getResendUsage24hD1,
+  getSubscriberAggregatesD1,
   getUnsubscribeSecretD1,
   handleResendWebhookRequestD1,
   handleUnsubscribeRequestD1,
@@ -299,7 +301,7 @@ async function ensureSchema(db: D1Database, env: PagesEnv): Promise<void> {
     alertEmail: env.ADMIN_ALERT_EMAIL || 'alerts@loveportal.org',
     webhookUrl: env.ADMIN_ALERT_WEBHOOK_URL || '',
     externalDbApiKey: env.EXTERNAL_DB_API_KEY || '',
-    emailAlertsEnabled: 'true',
+    emailAlertsEnabled: 'false',
     soundAlertsEnabled: 'true',
     portalBrandName: DEFAULT_PORTAL_CONFIG.brandName,
     portalSubtitle: DEFAULT_PORTAL_CONFIG.portalSubtitle,
@@ -2449,26 +2451,36 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
     }
   }
 
-  // GET /api/admin/newsletter/subscribers (paginated endpoint: ?limit=50&offset=0)
+  // GET /api/admin/newsletter/subscribers (paginated endpoint: ?limit=500&offset=0&search=&status=&tag=)
   if (method === 'GET' && subPath === 'admin/newsletter/subscribers') {
-    const limitParam = Number(url.searchParams.get('limit') || '50');
+    const limitParam = Number(url.searchParams.get('limit') || '500');
     const offsetParam = Number(url.searchParams.get('offset') || '0');
+    const searchParam = url.searchParams.get('search') || '';
+    const statusParam = url.searchParams.get('status') || 'all';
+    const tagParam = url.searchParams.get('tag') || 'all';
+    const safeLimit = Math.min(500, Math.max(1, Math.floor(limitParam || 500)));
+    const safeOffset = Math.max(0, Math.floor(offsetParam || 0));
     if (d1QuotaExceeded) {
       return jsonResponse({
         subscribers: [],
         total: 0,
         subscribed: 0,
-        limit: limitParam,
-        offset: offsetParam,
+        filteredTotal: 0,
+        limit: safeLimit,
+        offset: safeOffset,
+        hasMore: false,
         d1QuotaExceeded: true,
       });
     }
     try {
-      const page = await listSubscribersPaginatedD1(db, limitParam, offsetParam);
+      const page = await listSubscribersPaginatedD1(db, safeLimit, safeOffset, {
+        search: searchParam,
+        status: statusParam,
+        tag: tagParam,
+      });
       return jsonResponse({
         ...page,
-        limit: Math.min(1000, Math.max(1, Math.floor(limitParam || 50))),
-        offset: Math.max(0, Math.floor(offsetParam || 0)),
+        hasMore: page.offset + page.subscribers.length < page.filteredTotal,
       });
     } catch (err) {
       if (isD1QuotaError(err)) {
@@ -2476,8 +2488,10 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
           subscribers: [],
           total: 0,
           subscribed: 0,
-          limit: limitParam,
-          offset: offsetParam,
+          filteredTotal: 0,
+          limit: safeLimit,
+          offset: safeOffset,
+          hasMore: false,
           d1QuotaExceeded: true,
         });
       }
@@ -2496,7 +2510,17 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
     };
     const emptyNewsletter = {
       subscribers: [],
-      subscriberCounts: { total: 0, subscribed: 0 },
+      pagination: { limit: 500, offset: 0, total: 0, filteredTotal: 0, hasMore: false },
+      subscriberCounts: {
+        total: 0,
+        subscribed: 0,
+        pending: 0,
+        unsubscribed: 0,
+        bounced: 0,
+        complained: 0,
+      },
+      tagCounts: [],
+      resendQuota: { sentLast24h: 0, alertEmailsLast24h: 0, totalLast24h: 0, dailyLimit: 100 },
       campaigns: [],
       sendLogs: [],
       dripCampaigns: [],
@@ -2509,19 +2533,39 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       return jsonResponse(emptyNewsletter);
     }
     try {
-      const limitParam = Number(url.searchParams.get('limit') || '10000');
-      const offsetParam = Number(url.searchParams.get('offset') || '0');
-      const page = await listSubscribersPaginatedD1(db, limitParam, offsetParam);
-      const [campaigns, sendLogs, dripCampaigns, emailWaves, emailBlacklist] = await Promise.all([
+      const limitParam = Math.min(500, Math.max(1, Number(url.searchParams.get('limit') || '500')));
+      const offsetParam = Math.max(0, Number(url.searchParams.get('offset') || '0'));
+      const [
+        page,
+        aggregates,
+        resendQuota,
+        campaigns,
+        sendLogs,
+        dripCampaigns,
+        emailWaves,
+        emailBlacklist,
+      ] = await Promise.all([
+        listSubscribersPaginatedD1(db, limitParam, offsetParam),
+        getSubscriberAggregatesD1(db),
+        getResendUsage24hD1(db),
         listCampaignsD1(db),
         listSendLogsD1(db, 150),
         listDripCampaignsD1(db),
-        listEmailWavesD1(db, page.subscribers),
+        listEmailWavesD1(db),
         listEmailBlacklistD1(db, 500),
       ]);
       return jsonResponse({
         subscribers: page.subscribers,
-        subscriberCounts: { total: page.total, subscribed: page.subscribed },
+        pagination: {
+          limit: page.limit,
+          offset: page.offset,
+          total: page.total,
+          filteredTotal: page.filteredTotal,
+          hasMore: page.offset + page.subscribers.length < page.filteredTotal,
+        },
+        subscriberCounts: aggregates.counts,
+        tagCounts: aggregates.tagCounts,
+        resendQuota,
         campaigns,
         sendLogs,
         dripCampaigns,
@@ -2631,11 +2675,21 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
 
     let blacklist = await listEmailBlacklistD1(db);
     if (addToBlacklist) {
-      const allSubs = await listSubscribersD1(db);
-      const idSet = new Set(subscriberIds);
-      const matchingEmails = allSubs
-        .filter((s) => idSet.has(s.id))
-        .map((s) => ({ pattern: s.email.trim().toLowerCase(), matchType: 'email' as const }));
+      const matchingEmails: Array<{ pattern: string; matchType: 'email' }> = [];
+      for (let i = 0; i < subscriberIds.length; i += 80) {
+        const slice = subscriberIds.slice(i, i + 80);
+        const placeholders = slice.map(() => '?').join(', ');
+        const rowsRes = await db
+          .prepare(`SELECT email FROM newsletter_subscribers WHERE id IN (${placeholders})`)
+          .bind(...slice)
+          .all<{ email: string }>();
+        for (const r of rowsRes.results) {
+          const email = String(r.email ?? '').trim().toLowerCase();
+          if (email) {
+            matchingEmails.push({ pattern: email, matchType: 'email' });
+          }
+        }
+      }
       if (matchingEmails.length > 0) {
         blacklist = (
           await addEmailBlacklistEntriesD1(db, matchingEmails, reason, 'Pre-Dispatch Quarantine')
@@ -2644,9 +2698,12 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
     }
 
     const result = await bulkSuppressSubscribersD1(db, subscriberIds, action, reason);
+    const aggregates = await getSubscriberAggregatesD1(db);
     return jsonResponse({
       updatedCount: result.updatedCount,
       subscribers: result.subscribers,
+      subscriberCounts: aggregates.counts,
+      tagCounts: aggregates.tagCounts,
       blacklist,
       message:
         action === 'delete'
@@ -2799,6 +2856,7 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       skipListReturn,
     });
 
+    const aggregates = !skipListReturn ? await getSubscriberAggregatesD1(db) : null;
     return jsonResponse(
       {
         wave: result.wave,
@@ -2808,6 +2866,7 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
         rejectedInvalid: result.rejectedInvalid,
         ...(result.waves ? { emailWaves: result.waves } : {}),
         ...(result.subscribers ? { subscribers: result.subscribers } : {}),
+        ...(aggregates ? { subscriberCounts: aggregates.counts, tagCounts: aggregates.tagCounts } : {}),
         message: `Wave "${result.wave.label}" saved permanently (${result.addedNew} new added, ${result.assignedExisting} existing assigned${result.skippedSuppressed > 0 ? `, ${result.skippedSuppressed} suppressed skipped` : ''}).`,
       },
       201
@@ -2839,11 +2898,14 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       );
     }
 
+    const aggregates = await getSubscriberAggregatesD1(db);
     return jsonResponse({
       wavesCreated: result.wavesCreated,
       subscribersAssigned: result.subscribersAssigned,
       emailWaves: result.waves,
       subscribers: result.subscribers,
+      subscriberCounts: aggregates.counts,
+      tagCounts: aggregates.tagCounts,
       message: `Structured ${result.subscribersAssigned} active subscribers into ${result.wavesCreated} permanent wave${result.wavesCreated === 1 ? '' : 's'} in the database.`,
     });
   }
@@ -2857,10 +2919,13 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
     if (!result.deleted) {
       return jsonResponse({ error: 'Email wave not found.' }, 404);
     }
+    const aggregates = await getSubscriberAggregatesD1(db);
     return jsonResponse({
       ok: true,
       emailWaves: result.waves,
       subscribers: result.subscribers,
+      subscriberCounts: aggregates.counts,
+      tagCounts: aggregates.tagCounts,
       message: `Deleted wave "${waveKey}"${clearTags ? ' and cleared its subscriber tags' : ''}.`,
     });
   }
@@ -2895,9 +2960,11 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
     const result = await importSubscribersBatchD1(db, normalizedEntries, sourceLabel, batchTags, {
       skipListReturn,
     });
+    const aggregates = !skipListReturn ? await getSubscriberAggregatesD1(db) : null;
     return jsonResponse(
       {
         ...result,
+        ...(aggregates ? { subscriberCounts: aggregates.counts, tagCounts: aggregates.tagCounts } : {}),
         message: `Imported ${result.added} subscriber${result.added === 1 ? '' : 's'} (${result.skippedDuplicate} duplicates, ${result.skippedSuppressed} suppressed preserved, ${result.rejectedInvalid} invalid rejected).`,
       },
       201
@@ -2939,6 +3006,7 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
     }
 
     const result = await importSubscribersBatchD1(db, entries, consentSource, batchTags);
+    const aggregates = await getSubscriberAggregatesD1(db);
     return jsonResponse(
       {
         added: result.added,
@@ -2948,6 +3016,8 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
         rejectedInvalid: result.rejectedInvalid + invalid.length,
         rejectedRows: result.rejectedRows,
         subscribers: result.subscribers,
+        subscriberCounts: aggregates.counts,
+        tagCounts: aggregates.tagCounts,
       },
       201
     );
@@ -3042,6 +3112,7 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       }
 
       const result = await importSubscribersBatchD1(db, entries, 'Resend Contacts Sync', []);
+      const aggregates = await getSubscriberAggregatesD1(db);
 
       return jsonResponse({
         added: result.added,
@@ -3051,6 +3122,8 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
         unsubscribedSkipped,
         totalFetched: entries.length,
         subscribers: result.subscribers,
+        subscriberCounts: aggregates.counts,
+        tagCounts: aggregates.tagCounts,
         message: `Synced from Resend: ${result.added} added, ${result.skippedDuplicate} duplicates, ${result.skippedSuppressed} suppressed preserved.`,
       });
     } catch (err) {
@@ -3129,6 +3202,7 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       }
 
       const result = await importSubscribersBatchD1(db, extracted.valid, consentSource, []);
+      const aggregates = await getSubscriberAggregatesD1(db);
 
       return jsonResponse({
         added: result.added,
@@ -3138,6 +3212,8 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
         invalidCount: extracted.invalidCount,
         unsubscribedSkipped: extracted.unsubscribedSkipped,
         subscribers: result.subscribers,
+        subscriberCounts: aggregates.counts,
+        tagCounts: aggregates.tagCounts,
         message: `Imported ${result.added} subscriber${result.added === 1 ? '' : 's'} from URL${
           result.skippedDuplicate > 0 ? ` (${result.skippedDuplicate} duplicates)` : ''
         }.`,
@@ -3172,9 +3248,15 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       if (!updated) {
         return jsonResponse({ error: 'Subscriber not found.' }, 404);
       }
+      const [subscribers, aggregates] = await Promise.all([
+        listSubscribersD1(db, 500),
+        getSubscriberAggregatesD1(db),
+      ]);
       return jsonResponse({
         subscriber: updated,
-        subscribers: await listSubscribersD1(db),
+        subscribers,
+        subscriberCounts: aggregates.counts,
+        tagCounts: aggregates.tagCounts,
       });
     }
 
@@ -3183,7 +3265,16 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       if (!result.meta.changes) {
         return jsonResponse({ error: 'Subscriber not found.' }, 404);
       }
-      return jsonResponse({ ok: true, subscribers: await listSubscribersD1(db) });
+      const [subscribers, aggregates] = await Promise.all([
+        listSubscribersD1(db, 500),
+        getSubscriberAggregatesD1(db),
+      ]);
+      return jsonResponse({
+        ok: true,
+        subscribers,
+        subscriberCounts: aggregates.counts,
+        tagCounts: aggregates.tagCounts,
+      });
     }
   }
 
@@ -3555,10 +3646,13 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       .run();
 
     const updatedRow = await db.prepare('SELECT * FROM newsletter_campaigns WHERE id = ?').bind(campaignId).first();
+    const resendQuota = await getResendUsage24hD1(db);
     return jsonResponse({
       sentCount: result.sentCount,
       failedCount: result.failedCount,
       suppressedSkipped,
+      dailyQuotaExceeded: Boolean(result.dailyQuotaExceeded),
+      resendQuota,
       errors: result.errors,
       campaign: updatedRow ? mapCampaignRowD1(updatedRow) : null,
     });
@@ -3723,21 +3817,26 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       campaign = row ? mapCampaignRowD1(row) : null;
     }
 
+    const resendQuota = parsed.mode !== 'test' ? await getResendUsage24hD1(db) : undefined;
     if (result.sentCount === 0) {
       return jsonResponse(
         {
           error:
             result.errors[0] ||
             'Resend rejected the campaign request. Verify your sending domain in Resend.',
+          dailyQuotaExceeded: Boolean(result.dailyQuotaExceeded),
+          ...(resendQuota ? { resendQuota } : {}),
           campaign,
         },
-        502
+        result.dailyQuotaExceeded ? 429 : 502
       );
     }
 
     return jsonResponse({
       sentCount: result.sentCount,
       failedCount: result.failedCount,
+      dailyQuotaExceeded: Boolean(result.dailyQuotaExceeded),
+      ...(resendQuota ? { resendQuota } : {}),
       testedAddresses: parsed.mode === 'test' ? parsedSeeds.valid : undefined,
       campaign,
       message:
@@ -3944,14 +4043,24 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
     if (action === 'run-now') {
       const waveRes = await runDripWaveD1(db, env, dripId, true);
       if (!waveRes.ok && waveRes.errors.length > 0) {
-        return jsonResponse({ error: waveRes.errors[0], drip: waveRes.drip }, 400);
+        return jsonResponse(
+          {
+            error: waveRes.errors[0],
+            dailyQuotaExceeded: Boolean(waveRes.dailyQuotaExceeded),
+            drip: waveRes.drip,
+            dripCampaigns: await listDripCampaignsD1(db),
+          },
+          waveRes.dailyQuotaExceeded ? 429 : 400
+        );
       }
       return jsonResponse({
         drip: waveRes.drip,
         dripCampaigns: await listDripCampaignsD1(db),
+        resendQuota: await getResendUsage24hD1(db),
         sentCount: waveRes.sentCount,
         failedCount: waveRes.failedCount,
         skippedCount: waveRes.skippedCount,
+        dailyQuotaExceeded: Boolean(waveRes.dailyQuotaExceeded),
         errors: waveRes.errors,
         message: `Wave executed: ${waveRes.sentCount} sent, ${waveRes.failedCount} failed.`,
       });

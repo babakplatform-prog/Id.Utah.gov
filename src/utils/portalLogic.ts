@@ -2000,7 +2000,7 @@ export function computeDripScheduleSummary(
 }
 
 export interface BatchAutomationPreset {
-  id: 'warmup' | 'balanced' | 'growth' | 'daily';
+  id: 'free_daily' | 'warmup' | 'balanced' | 'growth' | 'daily';
   label: string;
   badge: string;
   waveSize: number;
@@ -2014,6 +2014,16 @@ export interface BatchAutomationPreset {
  * Deliverability-calibrated batch automation intervals for custom sending subdomains.
  */
 export const BATCH_AUTOMATION_PRESETS: BatchAutomationPreset[] = [
+  {
+    id: 'free_daily',
+    label: 'Free Tier Daily Safe',
+    badge: 'Free Tier',
+    waveSize: 45,
+    intervalMinutes: 1440,
+    dailyMaxEstimate: 45,
+    bestFor: 'Resend Free (100 emails/24h limit) — leaves headroom for inbox tests',
+    rationale: 'Dispatches 45 emails every 24 hours so you stay safely under Resend’s 100/day hard limit without triggering quota blocks.',
+  },
   {
     id: 'warmup',
     label: 'Domain Warm-Up',

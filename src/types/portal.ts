@@ -142,6 +142,28 @@ export interface NewsletterSubscriberRecord {
   updatedAt: string;
 }
 
+export interface SubscriberCountsSummary {
+  total: number;
+  subscribed: number;
+  pending: number;
+  unsubscribed: number;
+  bounced: number;
+  complained: number;
+}
+
+export interface SubscriberTagCount {
+  tag: string;
+  total: number;
+  subscribed: number;
+}
+
+export interface ResendQuotaStatus {
+  sentLast24h: number;
+  alertEmailsLast24h: number;
+  totalLast24h: number;
+  dailyLimit: number;
+}
+
 export interface NewsletterCampaignRecord {
   id: string;
   fromName: string;

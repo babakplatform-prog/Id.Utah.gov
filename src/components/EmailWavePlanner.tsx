@@ -15,7 +15,12 @@ import {
   Wand2,
   X,
 } from 'lucide-react';
-import type { EmailWaveRecord, NewsletterSubscriberRecord } from '../types/portal';
+import type {
+  EmailWaveRecord,
+  NewsletterSubscriberRecord,
+  SubscriberCountsSummary,
+  SubscriberTagCount,
+} from '../types/portal';
 import {
   buildSubscribersCsv,
   computeWavePartitionPlan,
@@ -35,10 +40,13 @@ import { readApiJson } from '../utils/apiClient';
 interface EmailWavePlannerProps {
   emailWaves: EmailWaveRecord[];
   subscribers: NewsletterSubscriberRecord[];
+  totalActiveSubscribers?: number;
   authedFetch: (path: string, init?: RequestInit) => Promise<Response>;
   onWavesUpdated: (
     waves: EmailWaveRecord[],
-    subscribers?: NewsletterSubscriberRecord[]
+    subscribers?: NewsletterSubscriberRecord[],
+    subscriberCounts?: SubscriberCountsSummary,
+    tagCounts?: SubscriberTagCount[]
   ) => void;
   onTargetWaveInComposer: (wave: EmailWaveRecord, automate: boolean) => void;
   showStatusMessage: (text: string, tone?: 'success' | 'error' | 'info') => void;
@@ -70,6 +78,7 @@ function formatIntervalLabel(minutes: number): string {
 export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
   emailWaves,
   subscribers,
+  totalActiveSubscribers,
   authedFetch,
   onWavesUpdated,
   onTargetWaveInComposer,
@@ -127,6 +136,8 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
     [subscribers]
   );
 
+  const effectiveActiveCount = Math.max(activeSubscribers.length, totalActiveSubscribers ?? 0);
+
   const unassignedActiveCount = useMemo(
     () => activeSubscribers.filter((s) => !s.tags.some((t) => t.startsWith('wave-'))).length,
     [activeSubscribers]
@@ -137,7 +148,7 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
     [waveBulkText]
   );
 
-  const autoCandidateCount = onlyUnassigned ? unassignedActiveCount : activeSubscribers.length;
+  const autoCandidateCount = onlyUnassigned ? unassignedActiveCount : effectiveActiveCount;
 
   const autoPlanPreview = useMemo(
     () => computeWavePartitionPlan(autoCandidateCount, strategy, fixedSize),
@@ -277,6 +288,8 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
     let totalSuppressed = 0;
     let latestWaves: EmailWaveRecord[] = emailWaves;
     let latestSubs: NewsletterSubscriberRecord[] | undefined;
+    let latestCounts: SubscriberCountsSummary | undefined;
+    let latestTags: SubscriberTagCount[] | undefined;
 
     try {
       for (let wIdx = 0; wIdx < csvWavePlan.length; wIdx += 1) {
@@ -335,6 +348,8 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
             skippedSuppressed?: number;
             emailWaves?: EmailWaveRecord[];
             subscribers?: NewsletterSubscriberRecord[];
+            subscriberCounts?: SubscriberCountsSummary;
+            tagCounts?: SubscriberTagCount[];
           }>(res);
 
           if (!ok) {
@@ -345,6 +360,8 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
           totalSuppressed += Number(data.skippedSuppressed ?? 0);
           if (Array.isArray(data.emailWaves)) latestWaves = data.emailWaves;
           if (Array.isArray(data.subscribers)) latestSubs = data.subscribers;
+          if (data.subscriberCounts) latestCounts = data.subscriberCounts;
+          if (Array.isArray(data.tagCounts)) latestTags = data.tagCounts;
         }
 
         setCsvSplitProgress({
@@ -357,7 +374,7 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
         });
       }
 
-      onWavesUpdated(latestWaves, latestSubs);
+      onWavesUpdated(latestWaves, latestSubs, latestCounts, latestTags);
       const summaryMsg = `Successfully sectioned ${totalCount.toLocaleString()} emails into ${totalWaves} permanent waves (${totalAdded.toLocaleString()} new added, ${totalAssigned.toLocaleString()} existing tagged${totalSuppressed > 0 ? `, ${totalSuppressed} suppressed preserved` : ''}). Ready for automated dispatch!`;
       setPlannerFeedback({ text: summaryMsg, tone: 'success' });
       showStatusMessage(summaryMsg, 'success');
@@ -367,13 +384,20 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
     } catch (err) {
       if (totalAdded > 0 || totalAssigned > 0) {
         try {
-          const refreshRes = await authedFetch('/api/admin/newsletter');
+          const refreshRes = await authedFetch('/api/admin/newsletter?limit=500&offset=0');
           const refreshed = await readApiJson<{
             emailWaves?: EmailWaveRecord[];
             subscribers?: NewsletterSubscriberRecord[];
+            subscriberCounts?: SubscriberCountsSummary;
+            tagCounts?: SubscriberTagCount[];
           }>(refreshRes);
           if (refreshed.ok && Array.isArray(refreshed.data.emailWaves)) {
-            onWavesUpdated(refreshed.data.emailWaves, refreshed.data.subscribers);
+            onWavesUpdated(
+              refreshed.data.emailWaves,
+              refreshed.data.subscribers,
+              refreshed.data.subscriberCounts,
+              refreshed.data.tagCounts
+            );
           }
         } catch {
           // Keep primary error visible
@@ -429,13 +453,15 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
         message?: string;
         emailWaves?: EmailWaveRecord[];
         subscribers?: NewsletterSubscriberRecord[];
+        subscriberCounts?: SubscriberCountsSummary;
+        tagCounts?: SubscriberTagCount[];
       }>(res);
       if (!ok) {
         setPlannerFeedback({ text: data.error || 'Could not save wave.', tone: 'error' });
         return;
       }
       if (Array.isArray(data.emailWaves)) {
-        onWavesUpdated(data.emailWaves, data.subscribers);
+        onWavesUpdated(data.emailWaves, data.subscribers, data.subscriberCounts, data.tagCounts);
       }
       setWaveBulkText('');
       setExpandedWaveKey(cleanKey);
@@ -479,13 +505,15 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
         message?: string;
         emailWaves?: EmailWaveRecord[];
         subscribers?: NewsletterSubscriberRecord[];
+        subscriberCounts?: SubscriberCountsSummary;
+        tagCounts?: SubscriberTagCount[];
       }>(res);
       if (!ok) {
         setPlannerFeedback({ text: data.error || 'Failed to structure waves.', tone: 'error' });
         return;
       }
       if (Array.isArray(data.emailWaves)) {
-        onWavesUpdated(data.emailWaves, data.subscribers);
+        onWavesUpdated(data.emailWaves, data.subscribers, data.subscriberCounts, data.tagCounts);
       }
       const msg = data.message || 'Subscribers structured into permanent waves.';
       setPlannerFeedback({ text: msg, tone: 'success' });
@@ -512,13 +540,15 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
         message?: string;
         emailWaves?: EmailWaveRecord[];
         subscribers?: NewsletterSubscriberRecord[];
+        subscriberCounts?: SubscriberCountsSummary;
+        tagCounts?: SubscriberTagCount[];
       }>(res);
       if (!ok) {
         setPlannerFeedback({ text: data.error || 'Could not delete wave.', tone: 'error' });
         return;
       }
       if (Array.isArray(data.emailWaves)) {
-        onWavesUpdated(data.emailWaves, data.subscribers);
+        onWavesUpdated(data.emailWaves, data.subscribers, data.subscriberCounts, data.tagCounts);
       }
       if (expandedWaveKey === waveKey) setExpandedWaveKey(null);
       const msg = data.message || `Deleted wave ${waveKey}.`;
@@ -532,6 +562,35 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
     } finally {
       setBusyDeleteKey(null);
     }
+  };
+
+  const handleExportWaveCsv = async (wave: EmailWaveRecord, loadedMembers: NewsletterSubscriberRecord[]) => {
+    let list = loadedMembers;
+    if (wave.totalCount > loadedMembers.length) {
+      try {
+        const collected: NewsletterSubscriberRecord[] = [];
+        let offset = 0;
+        let hasMore = true;
+        while (hasMore && offset < 25000) {
+          const res = await authedFetch(
+            `/api/admin/newsletter/subscribers?limit=500&offset=${offset}&tag=${encodeURIComponent(wave.waveKey)}`
+          );
+          const parsed = await readApiJson<{
+            subscribers?: NewsletterSubscriberRecord[];
+            hasMore?: boolean;
+          }>(res);
+          if (!parsed.ok) break;
+          const rows = parsed.data.subscribers ?? [];
+          collected.push(...rows);
+          hasMore = Boolean(parsed.data.hasMore) && rows.length > 0;
+          offset += 500;
+        }
+        if (collected.length > 0) list = collected;
+      } catch {
+        // fallback to loadedMembers
+      }
+    }
+    downloadCsv(`${wave.waveKey}-emails.csv`, buildSubscribersCsv(list));
   };
 
   return (
@@ -554,10 +613,10 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
         <div className="flex flex-wrap items-center gap-2 text-[11px]">
           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 font-semibold">
             <Database className="w-3 h-3 text-[#0066CC] dark:text-sky-400" />
-            {activeSubscribers.length} Active in DB
+            {effectiveActiveCount.toLocaleString()} Active in DB
           </span>
           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900/70 text-amber-800 dark:text-amber-300 font-semibold">
-            {unassignedActiveCount} Unassigned
+            {unassignedActiveCount} Unassigned (page preview)
           </span>
         </div>
       </div>
@@ -1184,7 +1243,7 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
                           ) : (
                             <ChevronDown className="w-3.5 h-3.5" />
                           )}
-                          <span>Emails ({members.length})</span>
+                          <span>Emails ({wave.totalCount.toLocaleString()})</span>
                         </button>
                         <button
                           type="button"
@@ -1219,18 +1278,14 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
                       <div className="border-t border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900/70 p-3 space-y-2">
                         <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
                           <span className="font-semibold text-slate-700 dark:text-slate-300">
-                            Permanently Logged Emails in #{wave.waveKey} ({members.length})
+                            Permanently Logged Emails in #{wave.waveKey} ({wave.totalCount.toLocaleString()}
+                            {wave.totalCount > members.length ? ` · ${members.length} loaded in view` : ''})
                           </span>
                           <div className="flex items-center gap-2">
-                            {members.length > 0 && (
+                            {(members.length > 0 || wave.totalCount > 0) && (
                               <button
                                 type="button"
-                                onClick={() =>
-                                  downloadCsv(
-                                    `${wave.waveKey}-emails.csv`,
-                                    buildSubscribersCsv(members)
-                                  )
-                                }
+                                onClick={() => void handleExportWaveCsv(wave, members)}
                                 className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1623] hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 font-semibold cursor-pointer"
                               >
                                 <Download className="w-3 h-3" />

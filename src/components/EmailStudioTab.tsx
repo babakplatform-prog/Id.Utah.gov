@@ -44,9 +44,13 @@ import type {
   NewsletterCampaignRecord,
   NewsletterSendLogRecord,
   NewsletterSubscriberRecord,
+  PreDispatchCheckReport,
   RegisteredAccountRecord,
   RejectedImportRow,
+  ResendQuotaStatus,
+  SubscriberCountsSummary,
   SubscriberStatus,
+  SubscriberTagCount,
 } from '../types/portal';
 import {
   evaluateRecipientsPreDispatch,
@@ -102,6 +106,12 @@ interface EmailStudioTabProps {
   onRequestSectionChange?: (section: AbundantWorkspaceSection) => void;
   subscribers: NewsletterSubscriberRecord[];
   setSubscribers: React.Dispatch<React.SetStateAction<NewsletterSubscriberRecord[]>>;
+  subscriberCounts?: SubscriberCountsSummary | null;
+  setSubscriberCounts?: React.Dispatch<React.SetStateAction<SubscriberCountsSummary | null>>;
+  tagCounts?: SubscriberTagCount[];
+  setTagCounts?: React.Dispatch<React.SetStateAction<SubscriberTagCount[]>>;
+  resendQuota?: ResendQuotaStatus | null;
+  setResendQuota?: React.Dispatch<React.SetStateAction<ResendQuotaStatus | null>>;
   campaigns: NewsletterCampaignRecord[];
   setCampaigns: React.Dispatch<React.SetStateAction<NewsletterCampaignRecord[]>>;
   dripCampaigns: DripCampaignRecord[];
@@ -154,6 +164,12 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
   onRequestSectionChange,
   subscribers,
   setSubscribers,
+  subscriberCounts,
+  setSubscriberCounts,
+  tagCounts = [],
+  setTagCounts,
+  resendQuota,
+  setResendQuota,
   campaigns,
   setCampaigns,
   dripCampaigns,
@@ -180,8 +196,17 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
     }
     return res;
   };
-  // KPI counts
+  // KPI counts (prefer full-DB server aggregates when available so counts remain exact past 500/page)
   const kpiStats = useMemo(() => {
+    if (subscriberCounts) {
+      return {
+        total: subscriberCounts.total,
+        active: subscriberCounts.subscribed,
+        unsubscribed: subscriberCounts.unsubscribed,
+        bounced: subscriberCounts.bounced,
+        complained: subscriberCounts.complained,
+      };
+    }
     let active = 0;
     let unsubscribed = 0;
     let bounced = 0;
@@ -199,7 +224,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
       bounced,
       complained,
     };
-  }, [subscribers]);
+  }, [subscriberCounts, subscribers]);
 
   const existingStatusByEmail = useMemo(() => {
     const map = new Map<string, SubscriberStatus>();
@@ -210,6 +235,12 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
   }, [subscribers]);
 
   const availableTags = useMemo(() => {
+    if (tagCounts.length > 0) {
+      return tagCounts
+        .filter((entry) => entry.subscribed > 0)
+        .map((entry) => [entry.tag, entry.subscribed] as [string, number])
+        .sort((a, b) => b[1] - a[1]);
+    }
     const counts = new Map<string, number>();
     for (const s of subscribers) {
       if (s.status !== 'subscribed') continue;
@@ -218,7 +249,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
       }
     }
     return Array.from(counts.entries()).sort((a, b) => b[1] - a[1]);
-  }, [subscribers]);
+  }, [tagCounts, subscribers]);
 
   // ---------------------------------------------------------------------------
   // 3-Path Subscriber Importer State
@@ -267,10 +298,18 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
   const [isSyncingResend, setIsSyncingResend] = useState(false);
   const [isImportingPortal, setIsImportingPortal] = useState(false);
 
-  // Subscriber table filter
+  // Subscriber table filter + 500-per-page server pagination
+  const SUBSCRIBERS_PAGE_SIZE = 500;
   const [subSearch, setSubSearch] = useState('');
+  const [debouncedSubSearch, setDebouncedSubSearch] = useState('');
   const [subStatusFilter, setSubStatusFilter] = useState<'all' | SubscriberStatus>('all');
   const [subTagFilter, setSubTagFilter] = useState<string>('all');
+  const [dirPage, setDirPage] = useState(0);
+  const [dirSubscribers, setDirSubscribers] = useState<NewsletterSubscriberRecord[] | null>(null);
+  const [dirFilteredTotal, setDirFilteredTotal] = useState<number | null>(null);
+  const [dirLoading, setDirLoading] = useState(false);
+  const [isExportingFiltered, setIsExportingFiltered] = useState(false);
+  const [dirReloadSeq, setDirReloadSeq] = useState(0);
 
   // Composer & Sending state
   const [campType, setCampType] = useState<'newsletter' | 'promotion'>('newsletter');
@@ -378,6 +417,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
   // Pre-Dispatch Spam & Bounce Check + Persistent Blacklist state
   const [emailBlacklist, setEmailBlacklist] = useState<EmailBlacklistEntry[]>([]);
   const [excludeFlaggedBeforeDispatch, setExcludeFlaggedBeforeDispatch] = useState(true);
+  const [serverPreCheckReport, setServerPreCheckReport] = useState<PreDispatchCheckReport | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -398,6 +438,61 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
       active = false;
     };
   }, [adminToken]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedSubSearch(subSearch.trim());
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [subSearch]);
+
+  useEffect(() => {
+    setDirPage(0);
+  }, [debouncedSubSearch, subStatusFilter, subTagFilter]);
+
+  useEffect(() => {
+    const hasFilter =
+      Boolean(debouncedSubSearch) || subStatusFilter !== 'all' || subTagFilter !== 'all';
+    if (dirPage === 0 && !hasFilter) {
+      setDirSubscribers(null);
+      setDirFilteredTotal(null);
+      setDirLoading(false);
+      return;
+    }
+
+    let active = true;
+    const loadDirectoryPage = async () => {
+      setDirLoading(true);
+      try {
+        const params = new URLSearchParams({
+          limit: String(SUBSCRIBERS_PAGE_SIZE),
+          offset: String(dirPage * SUBSCRIBERS_PAGE_SIZE),
+        });
+        if (debouncedSubSearch) params.set('search', debouncedSubSearch);
+        if (subStatusFilter !== 'all') params.set('status', subStatusFilter);
+        if (subTagFilter !== 'all') params.set('tag', subTagFilter);
+
+        const res = await authedFetch(`/api/admin/newsletter/subscribers?${params.toString()}`);
+        if (!res.ok) return;
+        const { ok, data } = await readApiJson<{
+          subscribers?: NewsletterSubscriberRecord[];
+          filteredTotal?: number;
+        }>(res);
+        if (active && ok) {
+          setDirSubscribers(Array.isArray(data.subscribers) ? data.subscribers : []);
+          setDirFilteredTotal(typeof data.filteredTotal === 'number' ? data.filteredTotal : null);
+        }
+      } catch {
+        // Preserve current list on transient network error
+      } finally {
+        if (active) setDirLoading(false);
+      }
+    };
+    void loadDirectoryPage();
+    return () => {
+      active = false;
+    };
+  }, [adminToken, dirPage, debouncedSubSearch, subStatusFilter, subTagFilter, dirReloadSeq]);
 
   // ---------------------------------------------------------------------------
   // Derived Import Plans & Preview Data
@@ -436,7 +531,14 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
     [subscribers, audienceTag]
   );
 
-  const targetAudienceCount = targetAudienceSubscribers.length;
+  const targetAudienceCount = useMemo(() => {
+    if (audienceTag) {
+      const match = tagCounts.find((entry) => entry.tag === audienceTag);
+      if (match) return match.subscribed;
+      return targetAudienceSubscribers.length;
+    }
+    return subscriberCounts?.subscribed ?? targetAudienceSubscribers.length;
+  }, [audienceTag, tagCounts, subscriberCounts, targetAudienceSubscribers.length]);
 
   const livePreDispatchSummary = useMemo(
     () =>
@@ -448,9 +550,38 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
     [targetAudienceSubscribers, emailBlacklist, audienceTag]
   );
 
-  const effectiveDispatchCount = excludeFlaggedBeforeDispatch
-    ? livePreDispatchSummary.cleanCount
-    : targetAudienceCount;
+  const effectiveDispatchCount = useMemo(() => {
+    if (
+      serverPreCheckReport &&
+      serverPreCheckReport.audienceTag === audienceTag &&
+      serverPreCheckReport.totalScanned === targetAudienceCount
+    ) {
+      return excludeFlaggedBeforeDispatch
+        ? serverPreCheckReport.cleanCount
+        : serverPreCheckReport.totalScanned;
+    }
+    if (!excludeFlaggedBeforeDispatch) return targetAudienceCount;
+    if (targetAudienceCount > targetAudienceSubscribers.length) {
+      return Math.max(0, targetAudienceCount - livePreDispatchSummary.blockedCount);
+    }
+    return livePreDispatchSummary.cleanCount;
+  }, [
+    serverPreCheckReport,
+    audienceTag,
+    targetAudienceCount,
+    excludeFlaggedBeforeDispatch,
+    targetAudienceSubscribers.length,
+    livePreDispatchSummary.cleanCount,
+    livePreDispatchSummary.blockedCount,
+  ]);
+
+  const quotaDailyLimit = resendQuota?.dailyLimit ?? 100;
+  const quotaUsed24h = resendQuota?.totalLast24h ?? 0;
+  const quotaRemaining24h = Math.max(0, quotaDailyLimit - quotaUsed24h);
+  const exceedsDailyFreeQuota =
+    deliveryMode === 'instant'
+      ? effectiveDispatchCount > quotaRemaining24h
+      : dripWaveSize > quotaRemaining24h;
 
   const dripScheduleSummary = useMemo(
     () =>
@@ -549,6 +680,11 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
 
   // All unique tags across every subscriber (for Audience directory filter + filtered CSV export)
   const allSubscriberTags = useMemo(() => {
+    if (tagCounts.length > 0) {
+      return tagCounts
+        .map((entry) => [entry.tag, entry.total] as [string, number])
+        .sort((a, b) => b[1] - a[1]);
+    }
     const counts = new Map<string, number>();
     for (const s of subscribers) {
       for (const tag of s.tags ?? []) {
@@ -556,10 +692,12 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
       }
     }
     return Array.from(counts.entries()).sort((a, b) => b[1] - a[1]);
-  }, [subscribers]);
+  }, [tagCounts, subscribers]);
 
-  // Filtered subscriber directory
+  // Filtered subscriber directory (uses 500/page server query when paged or filtered; uses page 0 locally if <=500 total)
+  const isServerDirectoryMode = dirSubscribers !== null;
   const filteredSubscribers = useMemo(() => {
+    if (dirSubscribers !== null) return dirSubscribers;
     const q = subSearch.trim().toLowerCase();
     return subscribers.filter((s) => {
       if (subStatusFilter !== 'all' && s.status !== subStatusFilter) return false;
@@ -572,13 +710,61 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
         (s.tags ?? []).some((t) => t.toLowerCase().includes(q))
       );
     });
-  }, [subscribers, subSearch, subStatusFilter, subTagFilter]);
+  }, [dirSubscribers, subscribers, subSearch, subStatusFilter, subTagFilter]);
 
-  const handleExportFilteredSubscribersCsv = () => {
-    if (filteredSubscribers.length === 0) {
+  const totalMatchingDirectory = isServerDirectoryMode
+    ? dirFilteredTotal ?? filteredSubscribers.length
+    : subSearch.trim() || subStatusFilter !== 'all' || subTagFilter !== 'all'
+    ? filteredSubscribers.length
+    : kpiStats.total;
+  const dirTotalPages = Math.max(1, Math.ceil(totalMatchingDirectory / SUBSCRIBERS_PAGE_SIZE));
+  const dirRangeStart = totalMatchingDirectory === 0 ? 0 : dirPage * SUBSCRIBERS_PAGE_SIZE + 1;
+  const dirRangeEnd = Math.min(totalMatchingDirectory, dirPage * SUBSCRIBERS_PAGE_SIZE + filteredSubscribers.length);
+
+  const handleExportFilteredSubscribersCsv = async () => {
+    if (totalMatchingDirectory === 0 && filteredSubscribers.length === 0) {
       showStatusMessage('No subscribers match the current filters to export.', 'info');
       return;
     }
+
+    let exportRows = filteredSubscribers;
+    if (totalMatchingDirectory > filteredSubscribers.length) {
+      setIsExportingFiltered(true);
+      showStatusMessage(
+        `Fetching all ${totalMatchingDirectory.toLocaleString()} matching subscribers (500/page)...`,
+        'info'
+      );
+      try {
+        const collected: NewsletterSubscriberRecord[] = [];
+        let offset = 0;
+        let hasMore = true;
+        while (hasMore && offset < 25000) {
+          const params = new URLSearchParams({
+            limit: String(SUBSCRIBERS_PAGE_SIZE),
+            offset: String(offset),
+          });
+          if (debouncedSubSearch) params.set('search', debouncedSubSearch);
+          if (subStatusFilter !== 'all') params.set('status', subStatusFilter);
+          if (subTagFilter !== 'all') params.set('tag', subTagFilter);
+          const res = await authedFetch(`/api/admin/newsletter/subscribers?${params.toString()}`);
+          const parsed = await readApiJson<{
+            subscribers?: NewsletterSubscriberRecord[];
+            hasMore?: boolean;
+          }>(res);
+          if (!parsed.ok) break;
+          const pageRows = parsed.data.subscribers ?? [];
+          collected.push(...pageRows);
+          hasMore = Boolean(parsed.data.hasMore) && pageRows.length > 0;
+          offset += SUBSCRIBERS_PAGE_SIZE;
+        }
+        if (collected.length > 0) exportRows = collected;
+      } catch {
+        // Fallback to current page rows
+      } finally {
+        setIsExportingFiltered(false);
+      }
+    }
+
     const statusSlug = subStatusFilter === 'all' ? 'all' : subStatusFilter;
     const tagSlug =
       subTagFilter === 'all'
@@ -586,10 +772,10 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
         : subTagFilter.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').slice(0, 32);
     const dateStamp = new Date().toISOString().slice(0, 10);
     const filename = `abundant-subscribers-${statusSlug}-${tagSlug}-${dateStamp}.csv`;
-    triggerCsvDownload(filename, buildSubscribersCsv(filteredSubscribers));
+    triggerCsvDownload(filename, buildSubscribersCsv(exportRows));
     showStatusMessage(
-      `Exported ${filteredSubscribers.length.toLocaleString()} filtered subscriber${
-        filteredSubscribers.length === 1 ? '' : 's'
+      `Exported ${exportRows.length.toLocaleString()} filtered subscriber${
+        exportRows.length === 1 ? '' : 's'
       } to ${filename}.`,
       'success'
     );
@@ -721,6 +907,8 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
           rejectedInvalid?: number;
           rejectedRows?: RejectedImportRow[];
           subscribers?: NewsletterSubscriberRecord[];
+          subscriberCounts?: SubscriberCountsSummary;
+          tagCounts?: SubscriberTagCount[];
         }>(res);
         if (!ok) {
           reportImportFeedback(data.error || 'Batch import failed and rolled back.', 'error');
@@ -735,9 +923,12 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
         if (Array.isArray(data.subscribers)) {
           latestSubscribers = data.subscribers;
         }
+        if (data.subscriberCounts) setSubscriberCounts?.(data.subscriberCounts);
+        if (Array.isArray(data.tagCounts)) setTagCounts?.(data.tagCounts);
       }
 
       setSubscribers(latestSubscribers);
+      setDirReloadSeq((s) => s + 1);
       const summary = {
         added: totalAdded,
         skippedDuplicate: skippedDuplicatePreCheck + serverDuplicates,
@@ -760,10 +951,16 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
     } catch (err) {
       if (totalAdded > 0) {
         try {
-          const refreshRes = await authedFetch('/api/admin/newsletter');
-          const refreshed = await readApiJson<{ subscribers?: NewsletterSubscriberRecord[] }>(refreshRes);
+          const refreshRes = await authedFetch('/api/admin/newsletter?limit=500&offset=0');
+          const refreshed = await readApiJson<{
+            subscribers?: NewsletterSubscriberRecord[];
+            subscriberCounts?: SubscriberCountsSummary;
+            tagCounts?: SubscriberTagCount[];
+          }>(refreshRes);
           if (refreshed.ok && Array.isArray(refreshed.data.subscribers)) {
             setSubscribers(refreshed.data.subscribers);
+            if (refreshed.data.subscriberCounts) setSubscriberCounts?.(refreshed.data.subscriberCounts);
+            if (Array.isArray(refreshed.data.tagCounts)) setTagCounts?.(refreshed.data.tagCounts);
           }
         } catch {
           // Keep primary error visible
@@ -819,6 +1016,8 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
         added?: number;
         skippedSuppressed?: number;
         subscribers?: NewsletterSubscriberRecord[];
+        subscriberCounts?: SubscriberCountsSummary;
+        tagCounts?: SubscriberTagCount[];
       }>(res);
       if (!ok) {
         reportImportFeedback(data.error || 'Could not save subscriber.', 'error');
@@ -827,6 +1026,9 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
       if (Array.isArray(data.subscribers)) {
         setSubscribers(data.subscribers);
       }
+      if (data.subscriberCounts) setSubscriberCounts?.(data.subscriberCounts);
+      if (Array.isArray(data.tagCounts)) setTagCounts?.(data.tagCounts);
+      setDirReloadSeq((s) => s + 1);
       if (Number(data.added ?? 0) > 0) {
         setSessionAddedList((prev) => [
           { email: singleNormalized, name: singleName.trim(), tags: rowTags },
@@ -867,12 +1069,17 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
         message?: string;
         added?: number;
         subscribers?: NewsletterSubscriberRecord[];
+        subscriberCounts?: SubscriberCountsSummary;
+        tagCounts?: SubscriberTagCount[];
       }>(res);
       if (!ok) {
         reportImportFeedback(data.error || 'Could not import from URL.', 'error');
         return;
       }
       setSubscribers(data.subscribers || []);
+      if (data.subscriberCounts) setSubscriberCounts?.(data.subscriberCounts);
+      if (Array.isArray(data.tagCounts)) setTagCounts?.(data.tagCounts);
+      setDirReloadSeq((s) => s + 1);
       setImportUrl('');
       reportImportFeedback(data.message || `Imported ${data.added ?? 0} subscribers.`, 'success');
     } catch (err) {
@@ -891,12 +1098,17 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
         error?: string;
         message?: string;
         subscribers?: NewsletterSubscriberRecord[];
+        subscriberCounts?: SubscriberCountsSummary;
+        tagCounts?: SubscriberTagCount[];
       }>(res);
       if (!ok) {
         reportImportFeedback(data.error || 'Could not sync contacts from Resend.', 'error');
         return;
       }
       setSubscribers(data.subscribers || []);
+      if (data.subscriberCounts) setSubscriberCounts?.(data.subscriberCounts);
+      if (Array.isArray(data.tagCounts)) setTagCounts?.(data.tagCounts);
+      setDirReloadSeq((s) => s + 1);
       reportImportFeedback(data.message || 'Synced subscribers from Resend.', 'success');
     } catch (err) {
       reportImportFeedback(
@@ -946,12 +1158,17 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
         error?: string;
         message?: string;
         subscribers?: NewsletterSubscriberRecord[];
+        subscriberCounts?: SubscriberCountsSummary;
+        tagCounts?: SubscriberTagCount[];
       }>(res);
       if (!ok) {
         reportImportFeedback(data.error || 'Failed to import portal emails.', 'error');
         return;
       }
       setSubscribers(data.subscribers || []);
+      if (data.subscriberCounts) setSubscriberCounts?.(data.subscriberCounts);
+      if (Array.isArray(data.tagCounts)) setTagCounts?.(data.tagCounts);
+      setDirReloadSeq((s) => s + 1);
       reportImportFeedback(data.message || 'Imported portal emails.', 'success');
     } catch (err) {
       reportImportFeedback(
@@ -977,9 +1194,14 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
       const { ok, data } = await readApiJson<{
         error?: string;
         subscribers?: NewsletterSubscriberRecord[];
+        subscriberCounts?: SubscriberCountsSummary;
+        tagCounts?: SubscriberTagCount[];
       }>(res);
       if (ok) {
         setSubscribers(data.subscribers || []);
+        if (data.subscriberCounts) setSubscriberCounts?.(data.subscriberCounts);
+        if (Array.isArray(data.tagCounts)) setTagCounts?.(data.tagCounts);
+        setDirReloadSeq((s) => s + 1);
         reportImportFeedback(`${sub.email} updated to ${nextStatus}.`, 'info');
       } else {
         reportImportFeedback(data.error || 'Failed to update subscriber status.', 'error');
@@ -1000,9 +1222,14 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
       const { ok, data } = await readApiJson<{
         error?: string;
         subscribers?: NewsletterSubscriberRecord[];
+        subscriberCounts?: SubscriberCountsSummary;
+        tagCounts?: SubscriberTagCount[];
       }>(res);
       if (ok) {
         setSubscribers(data.subscribers || []);
+        if (data.subscriberCounts) setSubscriberCounts?.(data.subscriberCounts);
+        if (Array.isArray(data.tagCounts)) setTagCounts?.(data.tagCounts);
+        setDirReloadSeq((s) => s + 1);
         reportImportFeedback('Subscriber deleted.', 'info');
       } else {
         reportImportFeedback(data.error || 'Failed to delete subscriber.', 'error');
@@ -1054,7 +1281,11 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
         error?: string;
         message?: string;
         testedAddresses?: string[];
+        resendQuota?: ResendQuotaStatus;
       }>(res);
+      if (data.resendQuota) {
+        setResendQuota?.(data.resendQuota);
+      }
       if (!ok) {
         reportComposerFeedback(data.error || 'Test send failed.', 'error');
         return;
@@ -1184,7 +1415,12 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
           sentCount?: number;
           failedCount?: number;
           suppressedSkipped?: number;
+          dailyQuotaExceeded?: boolean;
+          resendQuota?: ResendQuotaStatus;
         }>(batchRes);
+        if (batchData.resendQuota) {
+          setResendQuota?.(batchData.resendQuota);
+        }
         processed += chunkIds.length;
         if (batchOk) {
           sent += Number(batchData.sentCount ?? 0);
@@ -1200,6 +1436,13 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
           }
         }
         setSendProgress({ total, processed, sent, failed, suppressedSkipped });
+        if (batchData.dailyQuotaExceeded || batchRes.status === 429) {
+          if (!firstBatchError) {
+            firstBatchError =
+              'Resend daily 100-email free quota reached. Remaining chunks stopped so you can resume tomorrow.';
+          }
+          break;
+        }
       }
 
       const doneRes = await authedFetch('/api/admin/newsletter/campaigns/complete', {
@@ -1332,8 +1575,16 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
         error?: string;
         message?: string;
         dripCampaigns?: DripCampaignRecord[];
+        resendQuota?: ResendQuotaStatus;
+        dailyQuotaExceeded?: boolean;
       }>(res);
+      if (data.resendQuota) {
+        setResendQuota?.(data.resendQuota);
+      }
       if (!ok) {
+        if (Array.isArray(data.dripCampaigns)) {
+          setDripCampaigns(data.dripCampaigns);
+        }
         reportComposerFeedback(data.error || `Failed to ${action} drip queue.`, 'error');
         return;
       }
@@ -1344,7 +1595,10 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
       if (inspectedDripId === dripId) {
         void handleInspectDripItems(dripId, true);
       }
-      reportComposerFeedback(data.message || 'Drip queue updated.', 'info');
+      reportComposerFeedback(
+        data.message || 'Drip queue updated.',
+        data.dailyQuotaExceeded ? 'error' : 'info'
+      );
     } catch (err) {
       reportComposerFeedback(
         err instanceof Error ? err.message : 'Network error updating drip queue.',
@@ -2118,12 +2372,12 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                   className="h-8 px-2 text-xs border border-slate-300 dark:border-slate-700 rounded bg-white dark:bg-[#0F1623]"
                   aria-label="Filter subscribers by status"
                 >
-                  <option value="all">All Statuses ({subscribers.length})</option>
-                  <option value="subscribed">Subscribed ({kpiStats.active})</option>
+                  <option value="all">All Statuses ({kpiStats.total.toLocaleString()})</option>
+                  <option value="subscribed">Subscribed ({kpiStats.active.toLocaleString()})</option>
                   <option value="pending">Pending</option>
-                  <option value="unsubscribed">Unsubscribed ({kpiStats.unsubscribed})</option>
-                  <option value="bounced">Bounced ({kpiStats.bounced})</option>
-                  <option value="complained">Complained ({kpiStats.complained})</option>
+                  <option value="unsubscribed">Unsubscribed ({kpiStats.unsubscribed.toLocaleString()})</option>
+                  <option value="bounced">Bounced ({kpiStats.bounced.toLocaleString()})</option>
+                  <option value="complained">Complained ({kpiStats.complained.toLocaleString()})</option>
                 </select>
                 {allSubscriberTags.length > 0 && (
                   <select
@@ -2135,25 +2389,33 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                     <option value="all">All Tags / Waves</option>
                     {allSubscriberTags.map(([tag, count]) => (
                       <option key={tag} value={tag}>
-                        #{tag} ({count})
+                        #{tag} ({count.toLocaleString()})
                       </option>
                     ))}
                   </select>
                 )}
                 <button
                   type="button"
-                  onClick={handleExportFilteredSubscribersCsv}
-                  disabled={filteredSubscribers.length === 0}
+                  onClick={() => void handleExportFilteredSubscribersCsv()}
+                  disabled={totalMatchingDirectory === 0 || isExportingFiltered}
                   className="inline-flex items-center gap-1.5 h-8 px-3 text-[11.5px] font-semibold rounded bg-teal-600 dark:bg-teal-500 text-white dark:text-slate-950 hover:bg-teal-700 dark:hover:bg-teal-400 disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer whitespace-nowrap"
                 >
                   <Download className="w-3.5 h-3.5" />
-                  <span>Export Filtered CSV ({filteredSubscribers.length.toLocaleString()})</span>
+                  <span>
+                    {isExportingFiltered
+                      ? 'Exporting...'
+                      : `Export Filtered CSV (${totalMatchingDirectory.toLocaleString()})`}
+                  </span>
                 </button>
               </div>
               <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
                 <span>
-                  Showing <strong className="text-slate-700 dark:text-slate-200 tabular-nums">{filteredSubscribers.length.toLocaleString()}</strong> of{' '}
-                  <span className="tabular-nums">{subscribers.length.toLocaleString()}</span> contacts — CSV export downloads only the filtered rows shown below.
+                  Showing{' '}
+                  <strong className="text-slate-700 dark:text-slate-200 tabular-nums">
+                    {dirRangeStart.toLocaleString()}–{dirRangeEnd.toLocaleString()}
+                  </strong>{' '}
+                  of <span className="tabular-nums">{totalMatchingDirectory.toLocaleString()}</span> matching contacts (500/page)
+                  {dirLoading ? ' · Loading...' : ''}
                 </span>
                 {(subSearch.trim() || subStatusFilter !== 'all' || subTagFilter !== 'all') && (
                   <button
@@ -2172,7 +2434,11 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
             </div>
 
             <div className="divide-y divide-slate-200 dark:divide-slate-800 max-h-[420px] overflow-y-auto">
-              {filteredSubscribers.length === 0 ? (
+              {dirLoading ? (
+                <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">
+                  Loading 500-contact page...
+                </div>
+              ) : filteredSubscribers.length === 0 ? (
                 <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">
                   No subscribers match your current filter.
                 </div>
@@ -2229,6 +2495,32 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                 ))
               )}
             </div>
+
+            {dirTotalPages > 1 && (
+              <div className="px-4 py-2.5 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/60 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="text-[11px] text-slate-600 dark:text-slate-400 tabular-nums">
+                  Page <strong>{dirPage + 1}</strong> of <strong>{dirTotalPages}</strong> · 500 per page
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={dirPage === 0 || dirLoading}
+                    onClick={() => setDirPage((p) => Math.max(0, p - 1))}
+                    className="h-7 px-2.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1623] text-slate-700 dark:text-slate-200 text-[11px] font-semibold disabled:opacity-45 cursor-pointer"
+                  >
+                    Prev 500
+                  </button>
+                  <button
+                    type="button"
+                    disabled={dirPage + 1 >= dirTotalPages || dirLoading}
+                    onClick={() => setDirPage((p) => Math.min(dirTotalPages - 1, p + 1))}
+                    className="h-7 px-2.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1623] text-slate-700 dark:text-slate-200 text-[11px] font-semibold disabled:opacity-45 cursor-pointer"
+                  >
+                    Next 500
+                  </button>
+                </div>
+              </div>
+            )}
           </section>
             </div>
           )}
@@ -2383,10 +2675,10 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                   onChange={(e) => setAudienceTag(e.target.value)}
                   className="w-full h-8.5 px-2 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded"
                 >
-                  <option value="">All Active Subscribers ({kpiStats.active})</option>
+                  <option value="">All Active Subscribers ({kpiStats.active.toLocaleString()})</option>
                   {availableTags.map(([tag, count]) => (
                     <option key={tag} value={tag}>
-                      Tag: #{tag} ({count})
+                      Tag: #{tag} ({count.toLocaleString()})
                     </option>
                   ))}
                 </select>
@@ -2416,6 +2708,60 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                   </button>
                 </div>
               </div>
+            </div>
+
+            {/* Resend Free Tier 24h Quota Tracker */}
+            <div
+              className={`rounded-lg border px-3 py-2 text-[11px] space-y-1.5 ${
+                quotaRemaining24h === 0 || exceedsDailyFreeQuota
+                  ? 'border-amber-300 dark:border-amber-800/70 bg-amber-50/75 dark:bg-amber-950/35 text-amber-950 dark:text-amber-200'
+                  : 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50 text-slate-700 dark:text-slate-300'
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                  <span className="font-bold">Resend Free Daily Quota (24h):</span>
+                  <span className="font-mono font-semibold tabular-nums">
+                    {quotaUsed24h.toLocaleString()} / {quotaDailyLimit} used
+                  </span>
+                  <span className="text-slate-500 dark:text-slate-400">·</span>
+                  <span
+                    className={`font-semibold tabular-nums ${
+                      quotaRemaining24h === 0
+                        ? 'text-red-700 dark:text-red-400'
+                        : 'text-emerald-700 dark:text-emerald-400'
+                    }`}
+                  >
+                    {quotaRemaining24h} remaining today
+                  </span>
+                </div>
+                {exceedsDailyFreeQuota && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleApplyAutomationPreset('free_daily');
+                      setShowPacingPanel(true);
+                    }}
+                    className="px-2 py-0.5 rounded bg-[#0F2A44] text-white text-[10.5px] font-semibold hover:bg-[#163b5f] cursor-pointer whitespace-nowrap"
+                  >
+                    Switch to Free Tier Safe (45/day)
+                  </button>
+                )}
+              </div>
+              {resendQuota && resendQuota.alertEmailsLast24h > 0 && (
+                <p className="text-[10.5px] leading-snug text-amber-800 dark:text-amber-300">
+                  {resendQuota.alertEmailsLast24h} email{resendQuota.alertEmailsLast24h === 1 ? '' : 's'} in the past 24h came from Admin visitor email alerts. Turn off email alerts in Admin &rarr; Settings (keep Push &amp; Sound Alerts on for free) to save all 100 emails/day for campaign sends.
+                </p>
+              )}
+              {quotaRemaining24h === 0 ? (
+                <p className="text-[10.5px] leading-snug font-medium text-red-700 dark:text-red-300">
+                  Resend&apos;s free 100-email/24h quota is full. Wait until 24h after your earlier batch before sending more, or pick the <strong>Free Tier Daily Safe (45/24h)</strong> preset to keep batches safely under 100/day.
+                </p>
+              ) : exceedsDailyFreeQuota ? (
+                <p className="text-[10.5px] leading-snug">
+                  This dispatch needs more emails than the <strong>{quotaRemaining24h}</strong> remaining on Resend&apos;s free tier today. Use a smaller wave (e.g., <strong>45/batch every 24h</strong>) or wait for the 24h window to roll over.
+                </p>
+              ) : null}
             </div>
 
             {/* Collapsible Sender Identity & Pacing Summary Bar (shown when Advanced unlocked or subdomain needs attention) */}
@@ -2610,7 +2956,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                             </span>
                             <span
                               className={`text-[9.5px] font-bold uppercase px-1.5 py-0.5 rounded border ${
-                                preset.id === 'balanced'
+                                preset.id === 'balanced' || preset.id === 'free_daily'
                                   ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 border-emerald-200 dark:border-emerald-900/70'
                                   : 'bg-slate-100 dark:bg-slate-800/80 text-slate-600 dark:text-slate-400 border-slate-200 dark:border-slate-800'
                               }`}
@@ -2650,6 +2996,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                       className="w-full h-8 px-2 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded"
                     >
                       <option value={25}>25 / batch (Warm-Up)</option>
+                      <option value={45}>45 / batch (Free Tier Safe)</option>
                       <option value={50}>50 / batch (Recommended)</option>
                       <option value={100}>100 / batch (Established)</option>
                       <option value={250}>250 / batch</option>
@@ -2865,6 +3212,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
               blacklist={emailBlacklist}
               setBlacklist={setEmailBlacklist}
               audienceTag={audienceTag}
+              audienceTotalCount={targetAudienceCount}
               draft={{
                 fromEmail: campFromEmail,
                 replyTo: campReplyTo,
@@ -2879,6 +3227,12 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
               setExcludeFlagged={setExcludeFlaggedBeforeDispatch}
               authedFetch={authedFetch}
               showStatusMessage={showStatusMessage}
+              onServerReportChange={setServerPreCheckReport}
+              onCountsUpdated={(nextCounts, nextTags) => {
+                if (nextCounts) setSubscriberCounts?.(nextCounts);
+                if (Array.isArray(nextTags)) setTagCounts?.(nextTags);
+                setDirReloadSeq((s) => s + 1);
+              }}
             />
 
             {/* Large Send Safety Confirmation (>500 recipients) */}
@@ -3423,12 +3777,16 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
           <EmailWavePlanner
             emailWaves={emailWaves}
             subscribers={subscribers}
+            totalActiveSubscribers={kpiStats.active}
             authedFetch={authedFetch}
-            onWavesUpdated={(nextWaves, nextSubs) => {
+            onWavesUpdated={(nextWaves, nextSubs, nextCounts, nextTags) => {
               setEmailWaves(nextWaves);
               if (Array.isArray(nextSubs)) {
                 setSubscribers(nextSubs);
               }
+              if (nextCounts) setSubscriberCounts?.(nextCounts);
+              if (Array.isArray(nextTags)) setTagCounts?.(nextTags);
+              setDirReloadSeq((s) => s + 1);
             }}
             onTargetWaveInComposer={(waveTag, waveLabel) => {
               handleTargetWaveInComposer(waveTag, waveLabel);

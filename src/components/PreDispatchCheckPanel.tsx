@@ -17,6 +17,8 @@ import type {
   PreDispatchCheckReport,
   PreDispatchFlagCategory,
   PreDispatchFlaggedItem,
+  SubscriberCountsSummary,
+  SubscriberTagCount,
 } from '../types/portal';
 import {
   buildFlaggedRecipientsCsv,
@@ -32,6 +34,7 @@ interface PreDispatchCheckPanelProps {
   blacklist: EmailBlacklistEntry[];
   setBlacklist: React.Dispatch<React.SetStateAction<EmailBlacklistEntry[]>>;
   audienceTag: string;
+  audienceTotalCount?: number;
   draft: {
     fromEmail: string;
     replyTo: string;
@@ -47,6 +50,7 @@ interface PreDispatchCheckPanelProps {
   authedFetch: (path: string, init?: RequestInit) => Promise<Response>;
   showStatusMessage: (text: string, tone?: 'success' | 'error' | 'info') => void;
   onServerReportChange?: (report: PreDispatchCheckReport | null) => void;
+  onCountsUpdated?: (counts?: SubscriberCountsSummary, tagCounts?: SubscriberTagCount[]) => void;
 }
 
 type FlagFilterTab =
@@ -102,12 +106,14 @@ export const PreDispatchCheckPanel: React.FC<PreDispatchCheckPanelProps> = ({
   blacklist,
   setBlacklist,
   audienceTag,
+  audienceTotalCount,
   draft,
   excludeFlagged,
   setExcludeFlagged,
   authedFetch,
   showStatusMessage,
   onServerReportChange,
+  onCountsUpdated,
 }) => {
   const [isScanningServer, setIsScanningServer] = useState(false);
   const [serverReport, setServerReport] = useState<PreDispatchCheckReport | null>(null);
@@ -157,17 +163,19 @@ export const PreDispatchCheckPanel: React.FC<PreDispatchCheckPanelProps> = ({
     [audienceRecipients, blacklist, audienceTag]
   );
 
+  const effectiveAudienceCount = Math.max(audienceRecipients.length, audienceTotalCount ?? 0);
+
   // Use server MX-enriched report if it matches the current audience & recipient count; otherwise fall back to live local report
   const activeReport = useMemo(() => {
     if (
       serverReport &&
       serverReport.audienceTag === audienceTag &&
-      serverReport.totalScanned === audienceRecipients.length
+      serverReport.totalScanned === effectiveAudienceCount
     ) {
       return serverReport;
     }
     return localReport;
-  }, [serverReport, audienceTag, audienceRecipients.length, localReport]);
+  }, [serverReport, audienceTag, effectiveAudienceCount, localReport]);
 
   const filteredFlaggedItems = useMemo(() => {
     if (filterTab === 'all') return activeReport.flaggedItems;
@@ -359,6 +367,8 @@ export const PreDispatchCheckPanel: React.FC<PreDispatchCheckPanelProps> = ({
         message?: string;
         subscribers?: NewsletterSubscriberRecord[];
         blacklist?: EmailBlacklistEntry[];
+        subscriberCounts?: SubscriberCountsSummary;
+        tagCounts?: SubscriberTagCount[];
       }>(res);
       if (!ok) {
         showStatusMessage(data.error || 'Could not suppress flagged recipients.', 'error');
@@ -370,6 +380,7 @@ export const PreDispatchCheckPanel: React.FC<PreDispatchCheckPanelProps> = ({
       if (Array.isArray(data.blacklist)) {
         setBlacklist(data.blacklist);
       }
+      onCountsUpdated?.(data.subscriberCounts, data.tagCounts);
       setServerReport(null);
       showStatusMessage(data.message || 'Flagged recipients quarantined.', 'success');
     } catch (err) {
@@ -461,6 +472,13 @@ export const PreDispatchCheckPanel: React.FC<PreDispatchCheckPanelProps> = ({
             </div>
             <p className="text-[11px] text-slate-600 dark:text-slate-400 mt-0.5">
               Checks draft content for spam triggers and screens recipients for syntax errors, disposable domains, blacklists, and missing MX records.
+              {effectiveAudienceCount > audienceRecipients.length &&
+                (!serverReport || serverReport.audienceTag !== audienceTag) && (
+                  <span className="block text-[10.5px] font-medium text-[#0066CC] dark:text-sky-400 mt-0.5">
+                    Local preview covers {audienceRecipients.length.toLocaleString()} loaded contacts — click{' '}
+                    <strong>Run Full Scan (+ MX)</strong> to verify all {effectiveAudienceCount.toLocaleString()} matching DB recipients.
+                  </span>
+                )}
             </p>
           </div>
         </div>
@@ -468,7 +486,7 @@ export const PreDispatchCheckPanel: React.FC<PreDispatchCheckPanelProps> = ({
         <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
-            disabled={isScanningServer || audienceRecipients.length === 0}
+            disabled={isScanningServer || effectiveAudienceCount === 0}
             onClick={handleRunDeepScan}
             className="inline-flex items-center gap-1.5 h-7.5 px-2.5 rounded border border-[#0F2A44] bg-[#0F2A44] text-white hover:bg-[#163b5f] text-[11px] font-semibold disabled:opacity-50 cursor-pointer whitespace-nowrap"
           >

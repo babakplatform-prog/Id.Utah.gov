@@ -2407,17 +2407,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </p>
                 </div>
 
-                <div className="flex items-center gap-2">
-                  <input
-                    type="checkbox"
-                    id="toggle-email-alerts"
-                    checked={settings.emailAlertsEnabled}
-                    onChange={(e) => setSettings({ ...settings, emailAlertsEnabled: e.target.checked })}
-                    className="w-3.5 h-3.5 accent-[#0066CC]"
-                  />
-                  <label htmlFor="toggle-email-alerts" className="text-xs sm:text-[13px] text-slate-700 dark:text-slate-300">
-                    Send real-time email alerts to Connected Professional Mailbox (requires Resend Secrets)
-                  </label>
+                <div className="space-y-1.5">
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="checkbox"
+                      id="toggle-email-alerts"
+                      checked={settings.emailAlertsEnabled}
+                      onChange={(e) => setSettings({ ...settings, emailAlertsEnabled: e.target.checked })}
+                      className="w-3.5 h-3.5 accent-[#0066CC]"
+                    />
+                    <label htmlFor="toggle-email-alerts" className="text-xs sm:text-[13px] text-slate-700 dark:text-slate-300">
+                      Send real-time email alerts to Connected Professional Mailbox (requires Resend Secrets)
+                    </label>
+                  </div>
+                  <p className="text-[11px] text-amber-800 dark:text-amber-300 bg-amber-50/80 dark:bg-amber-950/35 border border-amber-200 dark:border-amber-800/60 rounded px-2.5 py-1.5">
+                    <strong>Resend Free Tier tip:</strong> Every email alert counts toward your 100 emails/24h free Resend quota. Keep this unchecked and click <strong>Save Configuration</strong> if you want to reserve your 100 daily emails for campaign waves — free Browser Push Alerts &amp; Audio Chime still notify you instantly when visitors arrive.
+                  </p>
                 </div>
 
                 <div className="flex items-center gap-2">

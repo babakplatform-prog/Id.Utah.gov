@@ -25,7 +25,9 @@ import {
   getAdminSettings,
   getDripCampaignById,
   getPortalConfig,
+  getResendUsage24h,
   getSessionById,
+  getSubscriberAggregates,
   getSubscriberByIdAndEmail,
   importSubscribersTransactional,
   listActiveSendableSubscribers,
@@ -37,6 +39,8 @@ import {
   listNewsletterCampaigns,
   listNewsletterSendLogs,
   listNewsletterSubscribers,
+  listNewsletterSubscribersPaginated,
+  listSubscriberEmailsByIds,
   markAllRecordsExternalSynced,
   markSessionExternalSync,
   markVerificationLogExternalSync,
@@ -1647,11 +1651,42 @@ app.post('/api/admin/cloud-sync', async (req, res) => {
 // RESEND OPT-IN NEWSLETTER, IMPORT & COMPLIANCE ROUTES
 // ============================================================================
 
-app.get('/api/admin/newsletter', (_req, res) => {
+app.get('/api/admin/newsletter/subscribers', (req, res) => {
+  const limitParam = Math.min(500, Math.max(1, Number(req.query.limit || '500') || 500));
+  const offsetParam = Math.max(0, Number(req.query.offset || '0') || 0);
+  const searchParam = String(req.query.search ?? '');
+  const statusParam = String(req.query.status ?? 'all');
+  const tagParam = String(req.query.tag ?? 'all');
+  const page = listNewsletterSubscribersPaginated(limitParam, offsetParam, {
+    search: searchParam,
+    status: statusParam,
+    tag: tagParam,
+  });
   res.json({
-    subscribers: listNewsletterSubscribers(),
+    ...page,
+    hasMore: page.offset + page.subscribers.length < page.filteredTotal,
+  });
+});
+
+app.get('/api/admin/newsletter', (req, res) => {
+  const limitParam = Math.min(500, Math.max(1, Number(req.query.limit || '500') || 500));
+  const offsetParam = Math.max(0, Number(req.query.offset || '0') || 0);
+  const page = listNewsletterSubscribersPaginated(limitParam, offsetParam);
+  const aggregates = getSubscriberAggregates();
+  res.json({
+    subscribers: page.subscribers,
+    pagination: {
+      limit: page.limit,
+      offset: page.offset,
+      total: page.total,
+      filteredTotal: page.filteredTotal,
+      hasMore: page.offset + page.subscribers.length < page.filteredTotal,
+    },
+    subscriberCounts: aggregates.counts,
+    tagCounts: aggregates.tagCounts,
+    resendQuota: getResendUsage24h(),
     campaigns: listNewsletterCampaigns(),
-    sendLogs: listNewsletterSendLogs(300),
+    sendLogs: listNewsletterSendLogs(150),
     dripCampaigns: listDripCampaigns(),
     emailWaves: listEmailWaves(),
     emailBlacklist: listEmailBlacklist(),
@@ -1742,25 +1777,29 @@ app.post('/api/admin/newsletter/subscribers/bulk-suppress', (req, res) => {
 
   let blacklist = listEmailBlacklist();
   if (addToBlacklist) {
-    const allSubs = listNewsletterSubscribers();
-    const idSet = new Set(subscriberIds);
-    const matchingEmails = allSubs
-      .filter((s) => idSet.has(s.id))
-      .map((s) => ({ pattern: s.email.trim().toLowerCase(), matchType: 'email' as const }));
+    const matchingEmails = listSubscriberEmailsByIds(subscriberIds).map((email) => ({
+      pattern: email,
+      matchType: 'email' as const,
+    }));
     if (matchingEmails.length > 0) {
       blacklist = addEmailBlacklistEntries(matchingEmails, reason, 'Pre-Dispatch Quarantine').blacklist;
     }
   }
 
   const result = bulkSuppressSubscribers(subscriberIds, action, reason);
+  const aggregates = getSubscriberAggregates();
   broadcastEvent('newsletter_updated', {
     subscribers: result.subscribers,
+    subscriberCounts: aggregates.counts,
+    tagCounts: aggregates.tagCounts,
     emailBlacklist: blacklist,
   });
 
   res.json({
     updatedCount: result.updatedCount,
     subscribers: result.subscribers,
+    subscriberCounts: aggregates.counts,
+    tagCounts: aggregates.tagCounts,
     blacklist,
     message:
       action === 'delete'
@@ -1884,10 +1923,12 @@ app.post('/api/admin/newsletter/waves', (req, res) => {
     });
 
     const skipListReturn = Boolean(body.skipListReturn);
+    const aggregates = !skipListReturn ? getSubscriberAggregates() : null;
     if (!skipListReturn) {
       broadcastEvent('newsletter_updated', {
         emailWaves: result.waves,
         subscribers: result.subscribers,
+        ...(aggregates ? { subscriberCounts: aggregates.counts, tagCounts: aggregates.tagCounts } : {}),
       });
     }
 
@@ -1899,6 +1940,7 @@ app.post('/api/admin/newsletter/waves', (req, res) => {
       skippedSuppressed: result.skippedSuppressed,
       rejectedInvalid: result.rejectedInvalid,
       ...(skipListReturn ? {} : { emailWaves: result.waves, subscribers: result.subscribers }),
+      ...(aggregates ? { subscriberCounts: aggregates.counts, tagCounts: aggregates.tagCounts } : {}),
       message:
         entries.length > 0
           ? `Saved ${result.wave.label}: ${result.added} new logged, ${result.assignedExisting} existing assigned to #${result.wave.waveKey}${
@@ -1924,14 +1966,19 @@ app.post('/api/admin/newsletter/waves/auto-structure', (req, res) => {
     includeAlreadyWaved,
   });
 
+  const aggregates = getSubscriberAggregates();
   broadcastEvent('newsletter_updated', {
     emailWaves: result.waves,
     subscribers: result.subscribers,
+    subscriberCounts: aggregates.counts,
+    tagCounts: aggregates.tagCounts,
   });
 
   res.status(200).json({
     ...result,
     emailWaves: result.waves,
+    subscriberCounts: aggregates.counts,
+    tagCounts: aggregates.tagCounts,
     message:
       result.subscribersAssigned > 0
         ? `Structured ${result.subscribersAssigned} active subscribers permanently into ${result.wavesCreated} wave${
@@ -1944,14 +1991,19 @@ app.post('/api/admin/newsletter/waves/auto-structure', (req, res) => {
 app.delete('/api/admin/newsletter/waves/:waveKey', (req, res) => {
   const clearTags = req.query.clearTags === '1' || req.query.clearTags === 'true';
   const result = deleteEmailWave(req.params.waveKey, clearTags);
+  const aggregates = getSubscriberAggregates();
   broadcastEvent('newsletter_updated', {
     emailWaves: result.waves,
     subscribers: result.subscribers,
+    subscriberCounts: aggregates.counts,
+    tagCounts: aggregates.tagCounts,
   });
   res.json({
     ok: result.deleted,
     emailWaves: result.waves,
     subscribers: result.subscribers,
+    subscriberCounts: aggregates.counts,
+    tagCounts: aggregates.tagCounts,
     message: clearTags
       ? `Removed wave #${req.params.waveKey} and cleared its wave tag from subscribers.`
       : `Removed wave #${req.params.waveKey} metadata (subscribers retained in DB).`,
@@ -1983,8 +2035,12 @@ app.post('/api/admin/newsletter/import-batch', (req, res) => {
 
   const skipListReturn = Boolean(req.body?.skipListReturn);
   const result = importSubscribersTransactional(normalizedEntries, sourceLabel, batchTags);
+  const aggregates = !skipListReturn ? getSubscriberAggregates() : null;
   if (!skipListReturn) {
-    broadcastEvent('newsletter_updated', { subscribers: result.subscribers });
+    broadcastEvent('newsletter_updated', {
+      subscribers: result.subscribers,
+      ...(aggregates ? { subscriberCounts: aggregates.counts, tagCounts: aggregates.tagCounts } : {}),
+    });
   }
 
   res.status(201).json({
@@ -1994,6 +2050,7 @@ app.post('/api/admin/newsletter/import-batch', (req, res) => {
     rejectedInvalid: result.rejectedInvalid,
     rejectedRows: result.rejectedRows,
     ...(skipListReturn ? {} : { subscribers: result.subscribers }),
+    ...(aggregates ? { subscriberCounts: aggregates.counts, tagCounts: aggregates.tagCounts } : {}),
     message: `Imported ${result.added} subscriber${result.added === 1 ? '' : 's'} (${result.skippedDuplicate} duplicates, ${result.skippedSuppressed} suppressed preserved, ${result.rejectedInvalid} invalid rejected).`,
   });
 });
@@ -2027,7 +2084,12 @@ app.post('/api/admin/newsletter/subscribers', (req, res) => {
   }
 
   const result = importSubscribersTransactional(entries, consentSource, batchTags);
-  broadcastEvent('newsletter_updated', { subscribers: result.subscribers });
+  const aggregates = getSubscriberAggregates();
+  broadcastEvent('newsletter_updated', {
+    subscribers: result.subscribers,
+    subscriberCounts: aggregates.counts,
+    tagCounts: aggregates.tagCounts,
+  });
 
   res.status(201).json({
     added: result.added,
@@ -2037,6 +2099,8 @@ app.post('/api/admin/newsletter/subscribers', (req, res) => {
     rejectedInvalid: result.rejectedInvalid + invalid.length,
     rejectedRows: result.rejectedRows,
     subscribers: result.subscribers,
+    subscriberCounts: aggregates.counts,
+    tagCounts: aggregates.tagCounts,
   });
 });
 
@@ -2131,7 +2195,12 @@ app.post('/api/admin/newsletter/import-resend', async (_req, res) => {
     }
 
     const result = addNewsletterSubscribers(entries, 'Resend Contacts Sync');
-    broadcastEvent('newsletter_updated', { subscribers: result.subscribers });
+    const aggregates = getSubscriberAggregates();
+    broadcastEvent('newsletter_updated', {
+      subscribers: result.subscribers,
+      subscriberCounts: aggregates.counts,
+      tagCounts: aggregates.tagCounts,
+    });
 
     res.status(200).json({
       added: result.added,
@@ -2139,6 +2208,8 @@ app.post('/api/admin/newsletter/import-resend', async (_req, res) => {
       unsubscribedSkipped,
       totalFetched: entries.length,
       subscribers: result.subscribers,
+      subscriberCounts: aggregates.counts,
+      tagCounts: aggregates.tagCounts,
       message: `Synced from Resend: ${result.added} added, ${result.skipped} already listed${
         unsubscribedSkipped > 0 ? `, ${unsubscribedSkipped} unsubscribed skipped` : ''
       }.`,
@@ -2220,7 +2291,12 @@ app.post('/api/admin/newsletter/import-url', async (req, res) => {
     }
 
     const result = addNewsletterSubscribers(extracted.valid, consentSource);
-    broadcastEvent('newsletter_updated', { subscribers: result.subscribers });
+    const aggregates = getSubscriberAggregates();
+    broadcastEvent('newsletter_updated', {
+      subscribers: result.subscribers,
+      subscriberCounts: aggregates.counts,
+      tagCounts: aggregates.tagCounts,
+    });
 
     res.status(200).json({
       added: result.added,
@@ -2228,6 +2304,8 @@ app.post('/api/admin/newsletter/import-url', async (req, res) => {
       invalidCount: extracted.invalidCount,
       unsubscribedSkipped: extracted.unsubscribedSkipped,
       subscribers: result.subscribers,
+      subscriberCounts: aggregates.counts,
+      tagCounts: aggregates.tagCounts,
       message: `Imported ${result.added} subscriber${result.added === 1 ? '' : 's'} from URL${
         result.skipped > 0 ? ` (${result.skipped} already listed)` : ''
       }.`,
@@ -2260,9 +2338,19 @@ app.patch('/api/admin/newsletter/subscribers/:id', (req, res) => {
     return;
   }
 
-  const subscribers = listNewsletterSubscribers();
-  broadcastEvent('newsletter_updated', { subscribers });
-  res.json({ subscriber: updated, subscribers });
+  const subscribers = listNewsletterSubscribers(500);
+  const aggregates = getSubscriberAggregates();
+  broadcastEvent('newsletter_updated', {
+    subscribers,
+    subscriberCounts: aggregates.counts,
+    tagCounts: aggregates.tagCounts,
+  });
+  res.json({
+    subscriber: updated,
+    subscribers,
+    subscriberCounts: aggregates.counts,
+    tagCounts: aggregates.tagCounts,
+  });
 });
 
 app.delete('/api/admin/newsletter/subscribers/:id', (req, res) => {
@@ -2271,9 +2359,19 @@ app.delete('/api/admin/newsletter/subscribers/:id', (req, res) => {
     res.status(404).json({ error: 'Subscriber not found.' });
     return;
   }
-  const subscribers = listNewsletterSubscribers();
-  broadcastEvent('newsletter_updated', { subscribers });
-  res.json({ ok: true, subscribers });
+  const subscribers = listNewsletterSubscribers(500);
+  const aggregates = getSubscriberAggregates();
+  broadcastEvent('newsletter_updated', {
+    subscribers,
+    subscriberCounts: aggregates.counts,
+    tagCounts: aggregates.tagCounts,
+  });
+  res.json({
+    ok: true,
+    subscribers,
+    subscriberCounts: aggregates.counts,
+    tagCounts: aggregates.tagCounts,
+  });
 });
 
 function parseDohTxtData(raw: string): string {
@@ -2465,6 +2563,7 @@ async function dispatchResendBatch(options: {
 }): Promise<{
   sentCount: number;
   failedCount: number;
+  dailyQuotaExceeded?: boolean;
   errors: string[];
   logs: Array<{
     campaignId: string;
@@ -2507,6 +2606,7 @@ async function dispatchResendBatch(options: {
 
   let sentCount = 0;
   let failedCount = 0;
+  let dailyQuotaExceeded = false;
   const errors: string[] = [];
   const logs: Array<{
     campaignId: string;
@@ -2518,15 +2618,24 @@ async function dispatchResendBatch(options: {
   }> = [];
 
   try {
-    const parseResendError = async (resp: globalThis.Response): Promise<string> => {
+    const parseResendError = async (
+      resp: globalThis.Response
+    ): Promise<{ msg: string; isDailyQuota: boolean }> => {
       const errBody = await resp.text().catch(() => '');
+      const lower = errBody.toLowerCase();
+      const isDailyQuota =
+        lower.includes('daily_quota') ||
+        lower.includes('daily quota') ||
+        lower.includes('quota limit');
       try {
         const parsed = JSON.parse(errBody) as { message?: string };
-        if (parsed?.message) return parsed.message;
+        if (parsed?.message) {
+          return { msg: parsed.message, isDailyQuota };
+        }
       } catch {
         // Use raw body slice
       }
-      return errBody.slice(0, 220);
+      return { msg: errBody.slice(0, 220), isDailyQuota };
     };
 
     if (payloads.length === 1) {
@@ -2552,7 +2661,8 @@ async function dispatchResendBatch(options: {
         });
       } else {
         failedCount = 1;
-        const msg = await parseResendError(resp);
+        const { msg, isDailyQuota } = await parseResendError(resp);
+        if (isDailyQuota) dailyQuotaExceeded = true;
         errors.push(`Resend HTTP ${resp.status}: ${msg}`);
         logs.push({
           campaignId: options.campaignId,
@@ -2565,11 +2675,25 @@ async function dispatchResendBatch(options: {
       }
     } else {
       for (let i = 0; i < payloads.length; i += 100) {
+        const chunk = payloads.slice(i, i + 100);
+        const chunkRecipients = options.recipients.slice(i, i + 100);
+        if (dailyQuotaExceeded) {
+          failedCount += chunk.length;
+          chunkRecipients.forEach((rec) => {
+            logs.push({
+              campaignId: options.campaignId,
+              subscriberId: rec.id,
+              recipientEmail: rec.email,
+              resendMessageId: '',
+              waveTag: rec.waveTag || options.waveTag || '',
+              status: 'failed',
+            });
+          });
+          continue;
+        }
         if (i > 0 && options.delayMs > 0) {
           await new Promise((resolve) => setTimeout(resolve, options.delayMs));
         }
-        const chunk = payloads.slice(i, i + 100);
-        const chunkRecipients = options.recipients.slice(i, i + 100);
         const sendBatch = () =>
           fetch('https://api.resend.com/emails/batch', {
             method: 'POST',
@@ -2581,9 +2705,16 @@ async function dispatchResendBatch(options: {
             signal: AbortSignal.timeout(15000),
           });
         let resp = await sendBatch();
+        let parsed429: { msg: string; isDailyQuota: boolean } | null = null;
         if (resp.status === 429) {
-          await new Promise((resolve) => setTimeout(resolve, 1400));
-          resp = await sendBatch();
+          parsed429 = await parseResendError(resp);
+          if (parsed429.isDailyQuota) {
+            dailyQuotaExceeded = true;
+          } else {
+            await new Promise((resolve) => setTimeout(resolve, 1400));
+            resp = await sendBatch();
+            parsed429 = null;
+          }
         }
         if (resp.ok) {
           const json = (await resp.json().catch(() => ({}))) as { data?: Array<{ id?: string }> };
@@ -2601,7 +2732,8 @@ async function dispatchResendBatch(options: {
           });
         } else {
           failedCount += chunk.length;
-          const msg = await parseResendError(resp);
+          const { msg, isDailyQuota } = parsed429 ?? (await parseResendError(resp));
+          if (isDailyQuota) dailyQuotaExceeded = true;
           errors.push(`Resend batch HTTP ${resp.status}: ${msg}`);
           chunkRecipients.forEach((rec) => {
             logs.push({
@@ -2621,7 +2753,7 @@ async function dispatchResendBatch(options: {
     errors.push(err instanceof Error ? err.message : 'Network error contacting Resend.');
   }
 
-  return { sentCount, failedCount, errors, logs };
+  return { sentCount, failedCount, dailyQuotaExceeded, errors, logs };
 }
 
 function parseCampaignPayload(body: Record<string, unknown>) {
@@ -2826,6 +2958,8 @@ app.post('/api/admin/newsletter/campaigns/send-batch', async (req, res) => {
     sentCount: result.sentCount,
     failedCount: result.failedCount,
     suppressedSkipped,
+    dailyQuotaExceeded: Boolean(result.dailyQuotaExceeded),
+    resendQuota: getResendUsage24h(),
     errors: result.errors,
     campaign,
   });
@@ -2976,10 +3110,13 @@ app.post('/api/admin/newsletter/send', async (req, res) => {
     });
   }
 
+  const resendQuota = parsed.mode !== 'test' ? getResendUsage24h() : undefined;
   if (result.sentCount === 0) {
-    res.status(502).json({
+    res.status(result.dailyQuotaExceeded ? 429 : 502).json({
       error:
         result.errors[0] || 'Resend rejected the campaign request. Verify your sending domain in Resend.',
+      dailyQuotaExceeded: Boolean(result.dailyQuotaExceeded),
+      ...(resendQuota ? { resendQuota } : {}),
       campaign,
     });
     return;
@@ -2988,6 +3125,8 @@ app.post('/api/admin/newsletter/send', async (req, res) => {
   res.json({
     sentCount: result.sentCount,
     failedCount: result.failedCount,
+    dailyQuotaExceeded: Boolean(result.dailyQuotaExceeded),
+    ...(resendQuota ? { resendQuota } : {}),
     testedAddresses: parsed.mode === 'test' ? parsedSeeds.valid : undefined,
     campaign,
     message:
@@ -3108,6 +3247,13 @@ async function processDripWave(dripId: string, allowPaused = false) {
     let failedCount = 0;
     let waveErrors: string[] = [];
 
+    const toSendOutcomes: Array<{
+      itemId: string;
+      status: 'sent' | 'failed' | 'skipped' | 'queued';
+      errorMessage?: string;
+    }> = [...outcomes];
+    let quotaHit = false;
+
     if (toSend.length > 0) {
       const dripFromCheck = validateSendingSubdomainEmail(drip.fromEmail);
       if (!dripFromCheck.ok || !dripFromCheck.email) {
@@ -3118,6 +3264,7 @@ async function processDripWave(dripId: string, allowPaused = false) {
           sentCount: 0,
           failedCount: 0,
           skippedCount: 0,
+          dailyQuotaExceeded: false,
           errors: [dripFromCheck.error || 'Drip campaign From email must use the mail. subdomain.'],
         };
       }
@@ -3155,36 +3302,58 @@ async function processDripWave(dripId: string, allowPaused = false) {
       sentCount = dispatchRes.sentCount;
       failedCount = dispatchRes.failedCount;
       waveErrors = dispatchRes.errors;
+      quotaHit = Boolean(dispatchRes.dailyQuotaExceeded);
       const errMsg = dispatchRes.errors[0] || '';
 
       for (const rec of toSend) {
         const logStatus = logStatusBySubId.get(rec.id);
-        outcomes.push({
-          itemId: rec.itemId,
-          status: logStatus === 'sent' ? 'sent' : 'failed',
-          errorMessage: logStatus === 'sent' ? '' : errMsg || 'Send failed',
-        });
+        if (logStatus === 'sent') {
+          toSendOutcomes.push({ itemId: rec.itemId, status: 'sent', errorMessage: '' });
+        } else if (quotaHit) {
+          toSendOutcomes.push({
+            itemId: rec.itemId,
+            status: 'queued',
+            errorMessage: 'Paused at Resend 100/24h free quota',
+          });
+        } else {
+          toSendOutcomes.push({
+            itemId: rec.itemId,
+            status: 'failed',
+            errorMessage: errMsg || 'Send failed',
+          });
+        }
       }
     }
 
     const nextRunAt = new Date(Date.now() + drip.intervalMinutes * 60_000).toISOString();
-    const updatedDrip = finalizeDripWave(drip.id, outcomes, nextRunAt, waveErrors.join('; '));
+    const updatedDrip = finalizeDripWave(
+      drip.id,
+      toSendOutcomes,
+      nextRunAt,
+      waveErrors.join('; '),
+      quotaHit
+    );
+    const aggregates = getSubscriberAggregates();
 
     broadcastEvent('newsletter_updated', {
       dripCampaigns: listDripCampaigns(),
       campaigns: listNewsletterCampaigns(),
-      subscribers: listNewsletterSubscribers(),
+      subscribers: listNewsletterSubscribers(500),
+      subscriberCounts: aggregates.counts,
+      tagCounts: aggregates.tagCounts,
+      resendQuota: getResendUsage24h(),
       sendLogs: listNewsletterSendLogs(300),
       emailWaves: listEmailWaves(),
     });
 
     return {
-      ok: true,
+      ok: !quotaHit,
       busy: false,
       drip: updatedDrip,
       sentCount,
       failedCount,
       skippedCount: outcomes.filter((o) => o.status === 'skipped').length,
+      dailyQuotaExceeded: quotaHit,
       errors: waveErrors,
     };
   } finally {
@@ -3390,15 +3559,23 @@ app.post('/api/admin/newsletter/drip/:id/run-now', async (req, res) => {
     return;
   }
   if (!result.ok && result.errors.length > 0) {
-    res.status(400).json({ error: result.errors[0], drip: result.drip });
+    res.status(result.dailyQuotaExceeded ? 429 : 400).json({
+      error: result.errors[0],
+      dailyQuotaExceeded: Boolean(result.dailyQuotaExceeded),
+      drip: result.drip,
+      dripCampaigns: listDripCampaigns(),
+      resendQuota: getResendUsage24h(),
+    });
     return;
   }
   res.json({
     drip: result.drip,
     dripCampaigns: listDripCampaigns(),
+    resendQuota: getResendUsage24h(),
     sentCount: result.sentCount,
     failedCount: result.failedCount,
     skippedCount: result.skippedCount,
+    dailyQuotaExceeded: Boolean(result.dailyQuotaExceeded),
     errors: result.errors,
     message: `Wave executed: ${result.sentCount} sent, ${result.failedCount} failed${
       result.skippedCount > 0 ? `, ${result.skippedCount} skipped` : ''
