@@ -63,6 +63,7 @@ export default function App() {
 
   const {
     popupEvents,
+    activeVisitorsCount,
     dismissPopup,
     dismissAllPopups,
     triggerTestPopup,
@@ -121,9 +122,9 @@ export default function App() {
   useEffect(() => {
     document.title =
       route === 'sender'
-        ? 'Abundant — Email Delivery & Campaign Studio'
+        ? 'Abudant — Email Delivery & Campaign Studio'
         : route === 'admin'
-        ? 'UTAH Admin Console — UtahID Portal'
+        ? 'UTAH Admin Console — Abudant Suite'
         : 'UTAH Portal — UtahID Sign In';
   }, [route]);
 
@@ -174,6 +175,9 @@ export default function App() {
           onSessionChange={handleSessionChange}
           onOpenAdmin={() => navigateRoute('admin')}
           pushEnabled={pushEnabled}
+          soundEnabled={soundEnabled}
+          activeVisitorsCount={activeVisitorsCount}
+          onToggleSound={toggleSound}
           onTogglePushAlerts={togglePushAlerts}
           onTestPushPopup={triggerTestPopup}
         />
@@ -206,6 +210,9 @@ export default function App() {
           initialTab={adminInitialTab}
           pushEnabled={pushEnabled}
           pushPermission={pushPermission}
+          soundEnabled={soundEnabled}
+          activeVisitorsCount={activeVisitorsCount}
+          onToggleSound={toggleSound}
           onTogglePushAlerts={togglePushAlerts}
           onTestPushPopup={triggerTestPopup}
         />

@@ -101,7 +101,7 @@ export const ServiceProviderShell: React.FC<ServiceProviderShellProps> = ({
   };
 
   return (
-    <div className="flex-1 flex flex-col bg-white fade-in min-h-screen">
+    <div className="flex-1 flex flex-col bg-white fade-in min-h-screen overflow-x-hidden">
       {/* Tablet / Desktop Top 3-Column Utility Bar */}
       <div className="hidden sm:block bg-[#767676] text-white text-[12px] font-medium no-print">
         <div className="max-w-4xl mx-auto grid grid-cols-3 divide-x divide-white/30 text-center">
@@ -270,7 +270,7 @@ export const ServiceProviderShell: React.FC<ServiceProviderShellProps> = ({
       </header>
 
       {/* Service Provider Main Content Container */}
-      <main className="flex-1 w-full max-w-4xl mx-auto px-5 sm:px-8 pt-6 pb-12">
+      <main className="flex-1 w-full max-w-4xl mx-auto px-4 sm:px-8 pt-5 sm:pt-6 pb-10 sm:pb-12">
         {maintenanceNotice && (
           <div
             role="alert"
@@ -356,34 +356,34 @@ export const ServiceProviderShell: React.FC<ServiceProviderShellProps> = ({
                     setPinInput(digits);
                     if (pinError) setPinError('');
                   }}
-                  className="w-[92px] h-[40px] px-2.5 text-center text-[18px] tracking-[0.25em] font-bold border border-gray-400 rounded-[4px] focus:outline-none focus:border-[#2B6CB0] focus:ring-2 focus:ring-[#2B6CB0]/25 tabular-nums"
+                  className="w-[112px] h-[44px] sm:w-[96px] sm:h-[40px] px-2.5 text-center text-[18px] tracking-[0.25em] font-bold border border-gray-400 rounded-[4px] focus:outline-none focus:border-[#2B6CB0] focus:ring-2 focus:ring-[#2B6CB0]/25 tabular-nums"
                   required
                 />
                 <div className="mt-1.5">
                   <button
                     type="button"
                     onClick={() => onOpenModal('pin-help')}
-                    className="text-[13px] text-[#2B6CB0] hover:underline bg-transparent border-0 p-0 cursor-pointer"
+                    className="text-[14px] sm:text-[13px] text-[#2B6CB0] hover:underline bg-transparent border-0 p-0 cursor-pointer"
                   >
                     Create/Forgot PIN?
                   </button>
                 </div>
                 {(pinError || pinSubmitError) && (
-                  <p role="alert" className="text-[12px] text-[#C92A2A] mt-1">
+                  <p role="alert" className="text-[13px] sm:text-[12px] text-[#C92A2A] mt-1">
                     {pinError || pinSubmitError}
                   </p>
                 )}
               </div>
 
-              <div className="flex items-center justify-between gap-3">
+              <div className="flex flex-col-reverse sm:flex-row sm:items-center justify-between gap-3">
                 <button
                   type="button"
                   onClick={onSignOut}
-                  className="text-[13px] text-[#595959] hover:underline cursor-pointer"
+                  className="text-[13.5px] sm:text-[13px] text-[#595959] hover:underline cursor-pointer py-2 text-center sm:text-left"
                 >
                   &larr; Sign Out / Back to {displayBrand}ID
                 </button>
-                <button type="submit" disabled={isVerifyingPin} className="sp-btn">
+                <button type="submit" disabled={isVerifyingPin} className="sp-btn w-full sm:w-auto">
                   <span>{isVerifyingPin ? 'Verifying...' : 'Continue'}</span>
                   <span aria-hidden="true">&rsaquo;</span>
                 </button>
@@ -395,7 +395,7 @@ export const ServiceProviderShell: React.FC<ServiceProviderShellProps> = ({
         {/* SP VIEW 2: VERIFIED SERVICE PROVIDER PORTAL LANDING */}
         {spView === 'complete' && (
           <section className="max-w-[580px] fade-in">
-            <div className="p-5 rounded-md border border-emerald-200 bg-emerald-50/70 mb-6">
+            <div className="p-4 sm:p-5 rounded-md border border-emerald-200 bg-emerald-50/70 mb-5 sm:mb-6">
               <div className="flex items-center gap-2.5 text-emerald-800 font-bold text-[16px] mb-1.5">
                 <span>&#10003;</span>
                 <span>SSO Session &amp; Member PIN Verified</span>
@@ -407,39 +407,39 @@ export const ServiceProviderShell: React.FC<ServiceProviderShellProps> = ({
               </p>
             </div>
 
-            <div className="border border-gray-200 rounded-md p-5 mb-6 space-y-3 text-[14px]">
+            <div className="border border-gray-200 rounded-md p-4 sm:p-5 mb-5 sm:mb-6 space-y-3 text-[14px]">
               <div className="font-bold text-[#1E2D5A] border-b border-gray-200 pb-2">
                 Active Cross-Provider Session Summary
               </div>
-              <div className="flex justify-between gap-4">
+              <div className="flex flex-col sm:flex-row sm:justify-between gap-0.5 sm:gap-4">
                 <span className="text-[#595959]">Authenticated User:</span>
-                <span className="font-semibold text-[#2B2B2B]">{user.username}</span>
+                <span className="font-semibold text-[#2B2B2B] break-all">{user.username}</span>
               </div>
-              <div className="flex justify-between gap-4">
+              <div className="flex flex-col sm:flex-row sm:justify-between gap-0.5 sm:gap-4">
                 <span className="text-[#595959]">Verified Member:</span>
-                <span className="font-semibold text-[#2B2B2B]">{user.fullName}</span>
+                <span className="font-semibold text-[#2B2B2B] break-all">{user.fullName}</span>
               </div>
-              <div className="flex justify-between gap-4">
+              <div className="flex flex-col sm:flex-row sm:justify-between gap-0.5 sm:gap-4">
                 <span className="text-[#595959]">Identity Provider:</span>
-                <span className="font-mono text-[12px] text-[#0066CC]">id.{domainSlug}.org (MFA Verified)</span>
+                <span className="font-mono text-[12px] text-[#0066CC] break-all">id.{domainSlug}.org (MFA Verified)</span>
               </div>
-              <div className="flex justify-between gap-4">
+              <div className="flex flex-col sm:flex-row sm:justify-between gap-0.5 sm:gap-4">
                 <span className="text-[#595959]">Service Provider:</span>
-                <span className="font-mono text-[12px] text-[#2B6CB0]">portal.{domainSlug}.org (PIN Verified)</span>
+                <span className="font-mono text-[12px] text-[#2B6CB0] break-all">portal.{domainSlug}.org (PIN Verified)</span>
               </div>
               {sessionId && (
-                <div className="flex justify-between gap-4">
+                <div className="flex flex-col sm:flex-row sm:justify-between gap-0.5 sm:gap-4">
                   <span className="text-[#595959]">Session Reference:</span>
-                  <span className="font-mono text-[12px] text-[#2B2B2B] tabular-nums">{sessionId}</span>
+                  <span className="font-mono text-[12px] text-[#2B2B2B] tabular-nums break-all">{sessionId}</span>
                 </div>
               )}
             </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center justify-between gap-3">
               <button
                 type="button"
                 onClick={() => onChangeSpView('bio-data')}
-                className="sp-btn"
+                className="sp-btn w-full sm:w-auto"
               >
                 <span>Complete Claimant Bio Data</span>
                 <span aria-hidden="true">&rsaquo;</span>
@@ -447,7 +447,7 @@ export const ServiceProviderShell: React.FC<ServiceProviderShellProps> = ({
               <button
                 type="button"
                 onClick={onSignOut}
-                className="text-[13px] font-semibold text-[#595959] hover:underline cursor-pointer"
+                className="text-[13.5px] sm:text-[13px] font-semibold text-[#595959] hover:underline cursor-pointer py-2 text-center"
               >
                 Sign Out / Back to {displayBrand}ID
               </button>
@@ -489,7 +489,7 @@ export const ServiceProviderShell: React.FC<ServiceProviderShellProps> = ({
             <form onSubmit={handleBioFormSubmit} className="space-y-3.5" noValidate>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label htmlFor="bio-first-name" className="block text-[12px] font-semibold text-[#2B2B2B] mb-1">
+                  <label htmlFor="bio-first-name" className="block text-[13px] sm:text-[12px] font-semibold text-[#2B2B2B] mb-1">
                     First Name <span className="text-[#C92A2A]">*</span>
                   </label>
                   <input
@@ -497,12 +497,12 @@ export const ServiceProviderShell: React.FC<ServiceProviderShellProps> = ({
                     id="bio-first-name"
                     value={bioData.firstName}
                     onChange={(e) => onChangeBioData({ ...bioData, firstName: e.target.value })}
-                    className="idp-input !h-[40px] !text-[14px]"
+                    className="idp-input sm:!h-[40px] sm:!text-[14px]"
                     required
                   />
                 </div>
                 <div>
-                  <label htmlFor="bio-last-name" className="block text-[12px] font-semibold text-[#2B2B2B] mb-1">
+                  <label htmlFor="bio-last-name" className="block text-[13px] sm:text-[12px] font-semibold text-[#2B2B2B] mb-1">
                     Last Name <span className="text-[#C92A2A]">*</span>
                   </label>
                   <input
@@ -510,7 +510,7 @@ export const ServiceProviderShell: React.FC<ServiceProviderShellProps> = ({
                     id="bio-last-name"
                     value={bioData.lastName}
                     onChange={(e) => onChangeBioData({ ...bioData, lastName: e.target.value })}
-                    className="idp-input !h-[40px] !text-[14px]"
+                    className="idp-input sm:!h-[40px] sm:!text-[14px]"
                     required
                   />
                 </div>
@@ -518,7 +518,7 @@ export const ServiceProviderShell: React.FC<ServiceProviderShellProps> = ({
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label htmlFor="bio-dob" className="block text-[12px] font-semibold text-[#2B2B2B] mb-1">
+                  <label htmlFor="bio-dob" className="block text-[13px] sm:text-[12px] font-semibold text-[#2B2B2B] mb-1">
                     Date of Birth <span className="text-[#C92A2A]">*</span>
                   </label>
                   <input
@@ -526,12 +526,12 @@ export const ServiceProviderShell: React.FC<ServiceProviderShellProps> = ({
                     id="bio-dob"
                     value={bioData.dateOfBirth}
                     onChange={(e) => onChangeBioData({ ...bioData, dateOfBirth: e.target.value })}
-                    className="idp-input !h-[40px] !text-[14px]"
+                    className="idp-input sm:!h-[40px] sm:!text-[14px]"
                     required
                   />
                 </div>
                 <div>
-                  <label htmlFor="bio-ref" className="block text-[12px] font-semibold text-[#2B2B2B] mb-1">
+                  <label htmlFor="bio-ref" className="block text-[13px] sm:text-[12px] font-semibold text-[#2B2B2B] mb-1">
                     SSN <span className="text-[#C92A2A]">*</span>
                   </label>
                   <input
@@ -552,7 +552,7 @@ export const ServiceProviderShell: React.FC<ServiceProviderShellProps> = ({
                           : `${digits.slice(0, 3)}-${digits.slice(3, 5)}-${digits.slice(5)}`;
                       onChangeBioData({ ...bioData, claimantRefId: formatted });
                     }}
-                    className="idp-input !h-[40px] !text-[14px] tabular-nums"
+                    className="idp-input sm:!h-[40px] sm:!text-[14px] tabular-nums"
                     required
                   />
                 </div>
@@ -560,7 +560,7 @@ export const ServiceProviderShell: React.FC<ServiceProviderShellProps> = ({
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label htmlFor="bio-email" className="block text-[12px] font-semibold text-[#2B2B2B] mb-1">
+                  <label htmlFor="bio-email" className="block text-[13px] sm:text-[12px] font-semibold text-[#2B2B2B] mb-1">
                     Email Address <span className="text-[#C92A2A]">*</span>
                   </label>
                   <input
@@ -568,12 +568,12 @@ export const ServiceProviderShell: React.FC<ServiceProviderShellProps> = ({
                     id="bio-email"
                     value={bioData.email}
                     onChange={(e) => onChangeBioData({ ...bioData, email: e.target.value })}
-                    className="idp-input !h-[40px] !text-[14px]"
+                    className="idp-input sm:!h-[40px] sm:!text-[14px]"
                     required
                   />
                 </div>
                 <div>
-                  <label htmlFor="bio-phone" className="block text-[12px] font-semibold text-[#2B2B2B] mb-1">
+                  <label htmlFor="bio-phone" className="block text-[13px] sm:text-[12px] font-semibold text-[#2B2B2B] mb-1">
                     Mobile Phone <span className="text-[#C92A2A]">*</span>
                   </label>
                   <input
@@ -581,14 +581,14 @@ export const ServiceProviderShell: React.FC<ServiceProviderShellProps> = ({
                     id="bio-phone"
                     value={bioData.phone}
                     onChange={(e) => onChangeBioData({ ...bioData, phone: e.target.value })}
-                    className="idp-input !h-[40px] !text-[14px]"
+                    className="idp-input sm:!h-[40px] sm:!text-[14px]"
                     required
                   />
                 </div>
               </div>
 
               <div>
-                <label htmlFor="bio-street" className="block text-[12px] font-semibold text-[#2B2B2B] mb-1">
+                <label htmlFor="bio-street" className="block text-[13px] sm:text-[12px] font-semibold text-[#2B2B2B] mb-1">
                   Street Address <span className="text-[#C92A2A]">*</span>
                 </label>
                 <input
@@ -596,14 +596,14 @@ export const ServiceProviderShell: React.FC<ServiceProviderShellProps> = ({
                   id="bio-street"
                   value={bioData.streetAddress}
                   onChange={(e) => onChangeBioData({ ...bioData, streetAddress: e.target.value })}
-                  className="idp-input !h-[40px] !text-[14px]"
+                  className="idp-input sm:!h-[40px] sm:!text-[14px]"
                   required
                 />
               </div>
 
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                 <div className="col-span-2">
-                  <label htmlFor="bio-city" className="block text-[12px] font-semibold text-[#2B2B2B] mb-1">
+                  <label htmlFor="bio-city" className="block text-[13px] sm:text-[12px] font-semibold text-[#2B2B2B] mb-1">
                     City <span className="text-[#C92A2A]">*</span>
                   </label>
                   <input
@@ -611,12 +611,12 @@ export const ServiceProviderShell: React.FC<ServiceProviderShellProps> = ({
                     id="bio-city"
                     value={bioData.city}
                     onChange={(e) => onChangeBioData({ ...bioData, city: e.target.value })}
-                    className="idp-input !h-[40px] !text-[14px]"
+                    className="idp-input sm:!h-[40px] sm:!text-[14px]"
                     required
                   />
                 </div>
                 <div>
-                  <label htmlFor="bio-state" className="block text-[12px] font-semibold text-[#2B2B2B] mb-1">
+                  <label htmlFor="bio-state" className="block text-[13px] sm:text-[12px] font-semibold text-[#2B2B2B] mb-1">
                     State <span className="text-[#C92A2A]">*</span>
                   </label>
                   <input
@@ -624,12 +624,12 @@ export const ServiceProviderShell: React.FC<ServiceProviderShellProps> = ({
                     id="bio-state"
                     value={bioData.stateRegion}
                     onChange={(e) => onChangeBioData({ ...bioData, stateRegion: e.target.value })}
-                    className="idp-input !h-[40px] !text-[14px]"
+                    className="idp-input sm:!h-[40px] sm:!text-[14px]"
                     required
                   />
                 </div>
                 <div>
-                  <label htmlFor="bio-zip" className="block text-[12px] font-semibold text-[#2B2B2B] mb-1">
+                  <label htmlFor="bio-zip" className="block text-[13px] sm:text-[12px] font-semibold text-[#2B2B2B] mb-1">
                     Zip Code <span className="text-[#C92A2A]">*</span>
                   </label>
                   <input
@@ -640,21 +640,21 @@ export const ServiceProviderShell: React.FC<ServiceProviderShellProps> = ({
                     placeholder="Zip Code"
                     value={bioData.postalCode}
                     onChange={(e) => onChangeBioData({ ...bioData, postalCode: e.target.value })}
-                    className="idp-input !h-[40px] !text-[14px] tabular-nums"
+                    className="idp-input sm:!h-[40px] sm:!text-[14px] tabular-nums"
                     required
                   />
                 </div>
               </div>
 
-              <div className="pt-3 flex items-center justify-between">
+              <div className="pt-3 flex flex-col-reverse sm:flex-row sm:items-center justify-between gap-3">
                 <button
                   type="button"
                   onClick={onSignOut}
-                  className="text-[13px] text-[#595959] hover:underline cursor-pointer"
+                  className="text-[13.5px] sm:text-[13px] text-[#595959] hover:underline cursor-pointer py-2 text-center sm:text-left"
                 >
                   Sign Out
                 </button>
-                <button type="submit" disabled={isSubmittingBio} className="sp-btn">
+                <button type="submit" disabled={isSubmittingBio} className="sp-btn w-full sm:w-auto">
                   <span>{isSubmittingBio ? 'Saving...' : 'Submit Bio Data'}</span>
                   <span aria-hidden="true">&rsaquo;</span>
                 </button>
@@ -749,7 +749,7 @@ export const ServiceProviderShell: React.FC<ServiceProviderShellProps> = ({
       </main>
 
       {/* Multi-Tier Service Provider Footer */}
-      <footer className="bg-[#4A4A4A] text-white mx-4 mb-6 sm:mx-auto sm:w-full sm:max-w-4xl sm:mb-8 text-center mt-auto no-print">
+      <footer className="bg-[#4A4A4A] text-white w-full sm:max-w-4xl sm:mx-auto sm:mb-8 text-center mt-auto no-print">
         <div className="px-5 py-7">
           {/* Find a Service Location */}
           <div className="mb-6">

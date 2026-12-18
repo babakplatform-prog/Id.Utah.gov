@@ -1500,9 +1500,27 @@ app.get('/api/admin/stream', (req, res) => {
   });
 });
 
-// Admin Dashboard full state
-app.get('/api/admin/dashboard', (_req, res) => {
-  res.json(getAdminDashboardData());
+// Admin Dashboard full state (or lightweight ?scope=pulse / ?scope=monitor)
+app.get('/api/admin/dashboard', (req, res) => {
+  const full = getAdminDashboardData();
+  const scope = typeof req.query?.scope === 'string' ? req.query.scope : '';
+  if (scope === 'pulse') {
+    res.json({
+      sessions: full.sessions.slice(0, 12),
+      verificationLogs: [],
+      alerts: full.alerts.slice(0, 12),
+    });
+    return;
+  }
+  if (scope === 'monitor') {
+    res.json({
+      sessions: full.sessions.slice(0, 60),
+      verificationLogs: full.verificationLogs.slice(0, 80),
+      alerts: full.alerts.slice(0, 60),
+    });
+    return;
+  }
+  res.json(full);
 });
 
 // Admin approve/reject decision
@@ -3719,6 +3737,21 @@ async function startServer() {
       } catch {
         next();
       }
+    });
+
+    app.get('/@vite-plugin-pwa/pwa-entry-point-loaded', (_req, res) => {
+      res.setHeader('Content-Type', 'application/javascript');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send('export default function registerDevSW() {}\n');
+    });
+
+    app.get('/dev-sw.js', (_req, res) => {
+      res.setHeader('Content-Type', 'application/javascript');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(
+        "self.addEventListener('install', () => self.skipWaiting());\n" +
+          "self.addEventListener('activate', (e) => { e.waitUntil(self.registration.unregister()); });\n"
+      );
     });
 
     app.use(vite.middlewares);

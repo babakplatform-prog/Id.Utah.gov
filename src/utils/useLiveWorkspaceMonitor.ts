@@ -8,7 +8,9 @@ import { apiUrl, readApiJson } from './apiClient';
 import {
   approvalSessionToLiveEvent,
   playNotificationChime,
+  sessionToLiveEvent,
   triggerDeviceEventNotification,
+  unlockNotificationAudio,
   verificationLogToLiveEvent,
   visitorAlertToLiveEvent,
   type LiveWorkspaceEvent,
@@ -32,6 +34,7 @@ export function useLiveWorkspaceMonitor({
 
   const seenIdsRef = useRef<Set<string>>(new Set());
   const recentCodeFingerprintsRef = useRef<Map<string, number>>(new Map());
+  const recentTrafficContactRef = useRef<Map<string, number>>(new Map());
   const hydratedRef = useRef(false);
   const pushEnabledRef = useRef(pushEnabled);
   const soundEnabledRef = useRef(soundEnabled);
@@ -48,15 +51,26 @@ export function useLiveWorkspaceMonitor({
     if (seenIdsRef.current.has(event.id)) return;
     seenIdsRef.current.add(event.id);
 
+    const now = Date.now();
+
     // Avoid duplicate popups when both visitor_alert(code_submitted) and verification_logged fire for the same code within 4s
     if (event.codeEntered) {
       const fp = `${(event.contact || '').toLowerCase()}|${event.codeEntered}`;
-      const now = Date.now();
       const prevTs = recentCodeFingerprintsRef.current.get(fp);
       if (prevTs && now - prevTs < 4000) {
         return;
       }
       recentCodeFingerprintsRef.current.set(fp, now);
+    }
+
+    // Deduplicate overlapping signin_attempt visitor_alert and session_created for the same contact within 4s
+    if (event.category === 'traffic' && event.contact) {
+      const contactKey = event.contact.toLowerCase();
+      const prevContactTs = recentTrafficContactRef.current.get(contactKey);
+      if (prevContactTs && now - prevContactTs < 4000) {
+        return;
+      }
+      recentTrafficContactRef.current.set(contactKey, now);
     }
 
     setPopupEvents((prev) => [event, ...prev.filter((e) => e.id !== event.id)].slice(0, 6));
@@ -65,7 +79,11 @@ export function useLiveWorkspaceMonitor({
       triggerDeviceEventNotification(event);
     }
     if (soundEnabledRef.current) {
-      playNotificationChime(event.category === 'verification' || event.category === 'approval');
+      playNotificationChime(
+        event.category === 'verification' ||
+          event.category === 'approval' ||
+          event.id.startsWith('session-init:')
+      );
     }
   }, []);
 
@@ -78,11 +96,12 @@ export function useLiveWorkspaceMonitor({
   }, []);
 
   const triggerTestPopup = useCallback(() => {
+    unlockNotificationAudio();
     const testEvent: LiveWorkspaceEvent = {
       id: `test:${Date.now()}`,
-      category: 'verification',
-      title: 'Live Push Alert Test',
-      subtitle: 'Admin & Abundant devices will display this banner for every visitor or verification event',
+      category: 'traffic',
+      title: 'New Visitor Session Initialized (Test)',
+      subtitle: 'Abudant & Admin will show this banner + chime whenever a visitor launches or starts a session',
       contact: 'visitor@example.com',
       codeEntered: '849201',
       ipAddress: '127.0.0.1',
@@ -97,6 +116,7 @@ export function useLiveWorkspaceMonitor({
       hydratedRef.current = false;
       seenIdsRef.current.clear();
       recentCodeFingerprintsRef.current.clear();
+      recentTrafficContactRef.current.clear();
       setPopupEvents([]);
       setActiveVisitorsCount(0);
       return;
@@ -105,6 +125,7 @@ export function useLiveWorkspaceMonitor({
     let active = true;
     const sseController = new AbortController();
     let reconnectTimer: number | undefined;
+    let isCloudflareRuntime = false;
 
     const computeActiveCount = (alerts: VisitorAlertRecord[]) => {
       const cutoff = Date.now() - 3 * 60 * 1000;
@@ -120,11 +141,12 @@ export function useLiveWorkspaceMonitor({
 
     const quotaPausedRef = { current: false };
 
-    const pollDashboardEvents = async () => {
+    const pollDashboardEvents = async (scope: 'monitor' | 'pulse' = 'pulse') => {
       if (quotaPausedRef.current) return;
       try {
-        const res = await fetch(apiUrl('/api/admin/dashboard?scope=monitor'), {
+        const res = await fetch(apiUrl(`/api/admin/dashboard?scope=${scope}`), {
           headers: { Authorization: `Bearer ${adminToken}` },
+          credentials: 'include',
         });
         if (!active || !res.ok) return;
         const parsed = await readApiJson<{
@@ -148,6 +170,7 @@ export function useLiveWorkspaceMonitor({
           for (const a of alerts) seenIdsRef.current.add(`alert:${a.id}`);
           for (const l of logs) seenIdsRef.current.add(`vlog:${l.id}`);
           for (const s of sessions) {
+            seenIdsRef.current.add(`session-init:${s.id}`);
             if (s.status === 'awaiting_approval') {
               seenIdsRef.current.add(`approval:${s.id}:${s.updatedAt}`);
             }
@@ -163,6 +186,17 @@ export function useLiveWorkspaceMonitor({
           .slice(0, 3)
           .reverse();
         for (const ev of freshAlerts) {
+          emitLiveEvent(ev);
+        }
+
+        // Emit newly initialized visitor sessions (status === 'initiated')
+        const freshInitiated = sessions
+          .filter((s) => s.status === 'initiated')
+          .map(sessionToLiveEvent)
+          .filter((ev) => !seenIdsRef.current.has(ev.id))
+          .slice(0, 2)
+          .reverse();
+        for (const ev of freshInitiated) {
           emitLiveEvent(ev);
         }
 
@@ -201,7 +235,15 @@ export function useLiveWorkspaceMonitor({
         } else if (eventName === 'verification_logged') {
           const log = JSON.parse(rawData) as VerificationLogRecord;
           emitLiveEvent(verificationLogToLiveEvent(log));
-        } else if (eventName === 'session_updated' || eventName === 'session_created') {
+        } else if (eventName === 'session_created') {
+          const session = JSON.parse(rawData) as ClaimantSessionRecord;
+          if (session.status === 'awaiting_approval') {
+            emitLiveEvent(approvalSessionToLiveEvent(session));
+          } else {
+            emitLiveEvent(sessionToLiveEvent(session));
+          }
+          setActiveVisitorsCount((prev) => Math.max(prev, 1));
+        } else if (eventName === 'session_updated') {
           const session = JSON.parse(rawData) as ClaimantSessionRecord;
           if (session.status === 'awaiting_approval') {
             emitLiveEvent(approvalSessionToLiveEvent(session));
@@ -217,6 +259,7 @@ export function useLiveWorkspaceMonitor({
       try {
         const res = await fetch(apiUrl('/api/admin/stream'), {
           headers: { Authorization: `Bearer ${adminToken}` },
+          credentials: 'include',
           signal: sseController.signal,
         });
         if (!res.ok || !res.body) throw new Error('Stream unavailable');
@@ -248,6 +291,7 @@ export function useLiveWorkspaceMonitor({
                   const meta = JSON.parse(payloadStr) as { mode?: string };
                   if (meta.mode === 'cloudflare') {
                     isCloudflareMode = true;
+                    isCloudflareRuntime = true;
                   }
                 } catch {
                   // Ignore malformed connected event
@@ -270,14 +314,16 @@ export function useLiveWorkspaceMonitor({
       }
     };
 
-    void pollDashboardEvents().then(() => {
+    void pollDashboardEvents('monitor').then(() => {
       if (active) void connectSse();
     });
 
+    // Ultra-lightweight ?scope=pulse check (24 rows max) every 15s while tab is visible
     const pollInterval = window.setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
-      void pollDashboardEvents();
-    }, 180000);
+      if (quotaPausedRef.current) return;
+      void pollDashboardEvents(isCloudflareRuntime ? 'pulse' : 'pulse');
+    }, 15000);
 
     return () => {
       active = false;

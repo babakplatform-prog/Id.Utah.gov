@@ -630,7 +630,7 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
   const activeMaskedDestination = mfaChannel === 'phone' ? maskedPhone : maskedEmail;
 
   return (
-    <div className="min-h-screen flex flex-col">
+    <div className="min-h-screen flex flex-col overflow-x-hidden">
       {/* PART A: IDENTITY PROVIDER SHELL (id.<brand>.org — Steps 1 to 4 + Redirect) */}
       {shell === 'idp' && (
         <div className="flex-1 flex flex-col">
@@ -648,11 +648,11 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
           />
 
           <main className="flex-1 w-full flex flex-col items-center justify-start sm:py-10 md:py-12 sm:px-6">
-            <div className="w-full max-w-[440px] sm:max-w-[460px] bg-white sm:rounded-xl sm:border sm:border-[#E5E7EB] sm:shadow-[0_8px_28px_-4px_rgba(15,23,42,0.07)] px-6 py-7 sm:px-10 sm:py-9">
+            <div className="w-full max-w-[440px] sm:max-w-[460px] bg-white sm:rounded-xl sm:border sm:border-[#E5E7EB] sm:shadow-[0_8px_28px_-4px_rgba(15,23,42,0.07)] px-4 py-6 sm:px-10 sm:py-9">
               {/* Centered BrandID Logo Block */}
-              <div className="flex flex-col items-center text-center pb-5 mb-5 border-b border-[#E5E7EB]">
+              <div className="flex flex-col items-center text-center pb-4 mb-5 border-b border-[#E5E7EB]">
                 <svg
-                  className="w-[52px] h-[52px] idp-text-primary mb-2"
+                  className="w-[46px] h-[46px] sm:w-[52px] sm:h-[52px] idp-text-primary mb-1.5"
                   viewBox="0 0 24 24"
                   fill="none"
                   stroke="currentColor"
@@ -664,7 +664,7 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
                   <circle cx="12" cy="13" r="3" />
                   <path d="M7 20c0-2.5 2.2-4 5-4s5 1.5 5 4" />
                 </svg>
-                <div className="text-[32px] font-bold tracking-[-0.5px] leading-tight text-[#2B2B2B]">
+                <div className="text-[28px] sm:text-[32px] font-bold tracking-[-0.4px] leading-tight text-[#2B2B2B]">
                   <span>{displayBrand}</span>
                   <span className="idp-text-primary">ID</span>
                 </div>
@@ -703,18 +703,18 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
               {/* IDP STEP 1: SIGN IN — USER IDENTIFIER */}
               {idpView === 'step1' && (
                 <section className="fade-in">
-                  <h1 className="text-[26px] sm:text-[28px] font-bold text-center text-[#2B2B2B] mb-3.5">
+                  <h1 className="text-[24px] sm:text-[28px] font-bold text-center text-[#2B2B2B] mb-3">
                     Sign In
                   </h1>
 
-                  <p className="text-[14px] text-[#595959] leading-[1.5] mb-5">
+                  <p className="text-[14.5px] sm:text-[14px] text-[#595959] leading-[1.5] mb-5">
                     Your <span>{displayBrand}ID</span> serves as a central key, providing secure access to multiple{' '}
                     <span>{displayBrand}</span> systems. Log in here, then return to the appropriate system to accomplish your work.
                   </p>
 
                   <form onSubmit={handleStep1Submit} noValidate>
                     <div className="mb-3.5">
-                      <label htmlFor="idp-username" className="block text-[13px] font-semibold text-[#2B2B2B] mb-1.5">
+                      <label htmlFor="idp-username" className="block text-[14px] sm:text-[13px] font-semibold text-[#2B2B2B] mb-1.5">
                         Username or Email <span className="text-[#C92A2A]">*</span>
                       </label>
                       <input
@@ -732,19 +732,19 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
                         required
                       />
                       {usernameError && (
-                        <p className="text-[12px] text-[#C92A2A] mt-1">{usernameError}</p>
+                        <p className="text-[12.5px] text-[#C92A2A] mt-1">{usernameError}</p>
                       )}
                     </div>
 
-                    <div className="flex items-center gap-2 mb-5">
+                    <div className="flex items-center gap-2.5 py-1 mb-4">
                       <input
                         type="checkbox"
                         id="idp-remember"
                         checked={rememberMe}
                         onChange={(e) => setRememberMe(e.target.checked)}
-                        className="w-4 h-4 idp-accent cursor-pointer rounded-[2px]"
+                        className="w-[18px] h-[18px] sm:w-4 sm:h-4 idp-accent cursor-pointer rounded-[2px]"
                       />
-                      <label htmlFor="idp-remember" className="text-[14px] text-[#2B2B2B] cursor-pointer select-none">
+                      <label htmlFor="idp-remember" className="text-[15px] sm:text-[14px] text-[#2B2B2B] cursor-pointer select-none">
                         Remember Me
                       </label>
                     </div>
@@ -753,8 +753,8 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
                       By accessing and using this workspace computer system you are consenting to system monitoring for security and authorized operational purposes. Unauthorized use of, or access to, this computer system may subject you to administrative action and penalties.
                     </p>
 
-                    <div className="flex flex-col items-end gap-3.5">
-                      <button type="submit" disabled={isSubmitting} className="idp-pill-btn min-w-[136px]">
+                    <div className="flex flex-col items-center sm:items-end gap-4 sm:gap-3.5">
+                      <button type="submit" disabled={isSubmitting} className="idp-pill-btn w-full sm:w-auto sm:min-w-[136px]">
                         {isSubmitting ? (
                           <>
                             <span className="spinner" />
@@ -765,7 +765,7 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
                         )}
                       </button>
 
-                      <div className="text-right text-[14px] flex flex-col gap-2.5">
+                      <div className="text-center sm:text-right text-[14.5px] sm:text-[14px] flex flex-col gap-2.5">
                         <div>
                           Don&apos;t have a <span>{displayBrand}ID</span>?{' '}
                           <button type="button" onClick={() => navigateIdp('register')} className="idp-link">
@@ -786,13 +786,13 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
               {/* IDP STEP 2: SIGN IN — PASSWORD ENTRY */}
               {idpView === 'step2' && (
                 <section className="fade-in">
-                  <h1 className="text-[26px] sm:text-[28px] font-bold text-center text-[#2B2B2B] mb-5">
+                  <h1 className="text-[24px] sm:text-[28px] font-bold text-center text-[#2B2B2B] mb-5">
                     Sign In
                   </h1>
 
                   <form onSubmit={handleStep2Submit} noValidate>
                     <div className="mb-3.5">
-                      <label htmlFor="idp-password" className="block text-[13px] font-semibold text-[#2B2B2B] mb-1.5">
+                      <label htmlFor="idp-password" className="block text-[14px] sm:text-[13px] font-semibold text-[#2B2B2B] mb-1.5">
                         Password <span className="text-[#C92A2A]">*</span>
                       </label>
                       <input
@@ -810,25 +810,25 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
                         required
                       />
                       {passwordError && (
-                        <p className="text-[12px] text-[#C92A2A] mt-1">{passwordError}</p>
+                        <p className="text-[12.5px] text-[#C92A2A] mt-1">{passwordError}</p>
                       )}
                     </div>
 
-                    <div className="flex items-center gap-2 mb-6">
+                    <div className="flex items-center gap-2.5 py-1 mb-6">
                       <input
                         type="checkbox"
                         id="idp-show-pass"
                         checked={showPassword}
                         onChange={(e) => setShowPassword(e.target.checked)}
-                        className="w-4 h-4 idp-accent cursor-pointer rounded-[2px]"
+                        className="w-[18px] h-[18px] sm:w-4 sm:h-4 idp-accent cursor-pointer rounded-[2px]"
                       />
-                      <label htmlFor="idp-show-pass" className="text-[14px] text-[#2B2B2B] cursor-pointer select-none">
+                      <label htmlFor="idp-show-pass" className="text-[15px] sm:text-[14px] text-[#2B2B2B] cursor-pointer select-none">
                         Show password
                       </label>
                     </div>
 
-                    <div className="flex flex-col items-end gap-3.5">
-                      <button type="submit" disabled={isSubmitting} className="idp-pill-btn min-w-[144px]">
+                    <div className="flex flex-col items-center sm:items-end gap-4 sm:gap-3.5">
+                      <button type="submit" disabled={isSubmitting} className="idp-pill-btn w-full sm:w-auto sm:min-w-[144px]">
                         {isSubmitting ? (
                           <>
                             <span className="spinner" />
@@ -839,7 +839,7 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
                         )}
                       </button>
 
-                      <div className="text-right text-[14px] flex flex-col gap-2.5">
+                      <div className="text-center sm:text-right text-[14.5px] sm:text-[14px] flex flex-col gap-2.5">
                         <div>
                           Don&apos;t have a <span>{displayBrand}ID</span>?{' '}
                           <button type="button" onClick={() => navigateIdp('register')} className="idp-link">
@@ -865,15 +865,15 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
               {/* IDP STEP 3: SECURITY CODE DELIVERY (DIRECT EMAIL ACTION BUTTON) */}
               {idpView === 'step3' && (
                 <section className="fade-in">
-                  <h1 className="text-[26px] sm:text-[28px] font-bold text-center text-[#2B2B2B] mb-4">
+                  <h1 className="text-[24px] sm:text-[28px] font-bold text-center text-[#2B2B2B] mb-4">
                     Security Code
                   </h1>
 
-                  <p className="text-[14px] text-[#595959] leading-[1.5] mb-4">
+                  <p className="text-[15px] sm:text-[14px] text-[#595959] leading-[1.5] mb-4">
                     In an effort to keep your account more secure, your account requires the use of an additional security code in order to proceed.
                   </p>
 
-                  <p className="text-[14px] text-[#595959] leading-[1.5] mb-6">
+                  <p className="text-[15px] sm:text-[14px] text-[#595959] leading-[1.5] mb-6">
                     {mfaChannel === 'phone'
                       ? 'Select below to receive your security code via SMS.'
                       : 'Select below to receive your security code via email.'}
@@ -913,8 +913,8 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
                     </span>
                   </button>
 
-                  <div className="flex justify-end">
-                    <button type="button" onClick={handleStartOver} className="idp-link text-[14px]">
+                  <div className="flex justify-center sm:justify-end">
+                    <button type="button" onClick={handleStartOver} className="idp-link text-[14.5px] sm:text-[14px]">
                       Start Over
                     </button>
                   </div>
@@ -924,11 +924,11 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
               {/* IDP STEP 4: SECURITY CODE VERIFICATION */}
               {idpView === 'step4' && (
                 <section className="fade-in">
-                  <h1 className="text-[26px] sm:text-[28px] font-bold text-center text-[#2B2B2B] mb-4">
+                  <h1 className="text-[24px] sm:text-[28px] font-bold text-center text-[#2B2B2B] mb-4">
                     Security Code
                   </h1>
 
-                  <p className="text-[14px] text-[#595959] leading-[1.5] mb-5">
+                  <p className="text-[15px] sm:text-[14px] text-[#595959] leading-[1.5] mb-5">
                     {mfaChannel === 'phone' ? (
                       <>
                         A code has been sent via SMS to{' '}
@@ -944,7 +944,7 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
 
                   <form onSubmit={handleStep4Submit} noValidate>
                     <div className="mb-5">
-                      <label htmlFor="idp-mfa-code" className="block text-[13px] font-semibold text-[#2B2B2B] mb-1.5">
+                      <label htmlFor="idp-mfa-code" className="block text-[14px] sm:text-[13px] font-semibold text-[#2B2B2B] mb-1.5">
                         Security Code <span className="text-[#C92A2A]">*</span>
                       </label>
                       <input
@@ -987,7 +987,7 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
                       </button>
                     </div>
 
-                    <div className="flex flex-col items-end gap-2.5 text-[14px]">
+                    <div className="flex flex-col items-center sm:items-end gap-2.5 text-[14.5px] sm:text-[14px]">
                       <button
                         type="button"
                         onClick={() => setModalKey('where-code')}
@@ -1017,13 +1017,13 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
                     </svg>
                   </div>
                   <h2 className="text-[20px] font-bold text-[#2B2B2B] mb-2">Authentication Verified</h2>
-                  <p className="text-[14px] text-[#595959] mb-4">
+                  <p className="text-[15px] sm:text-[14px] text-[#595959] mb-4">
                     Issuing signed SAML/OIDC assertion token from{' '}
                     <strong className="text-[#2B2B2B]">id.{domainSlug}.org</strong> and redirecting to Service Provider{' '}
                     <strong className="text-[#2B2B2B]">portal.{domainSlug}.org</strong>...
                   </p>
                   {ssoAssertionToken && (
-                    <div className="inline-block px-3 py-1.5 rounded bg-gray-100 font-mono text-[11px] text-gray-600 break-all">
+                    <div className="inline-block px-3 py-1.5 rounded bg-gray-100 font-mono text-xs text-gray-600 break-all">
                       SSO Assertion Token: <span>{ssoAssertionToken}</span>
                     </div>
                   )}
@@ -1033,15 +1033,15 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
               {/* CREATE ACCOUNT */}
               {idpView === 'register' && (
                 <section className="fade-in">
-                  <h1 className="text-[26px] sm:text-[28px] font-bold text-center text-[#2B2B2B] mb-3.5">
+                  <h1 className="text-[24px] sm:text-[28px] font-bold text-center text-[#2B2B2B] mb-3.5">
                     Create Account
                   </h1>
-                  <p className="text-[14px] text-[#595959] mb-5">
+                  <p className="text-[15px] sm:text-[14px] text-[#595959] mb-5">
                     Provision a new <span>{displayBrand}ID</span> in the directory.
                   </p>
                   <form onSubmit={handleRegisterSubmit} noValidate>
                     <div className="mb-3.5">
-                      <label htmlFor="reg-fullname" className="block text-[13px] font-semibold mb-1.5">
+                      <label htmlFor="reg-fullname" className="block text-[14px] sm:text-[13px] font-semibold mb-1.5">
                         Full Name <span className="text-[#C92A2A]">*</span>
                       </label>
                       <input
@@ -1055,7 +1055,7 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
                       />
                     </div>
                     <div className="mb-3.5">
-                      <label htmlFor="reg-username" className="block text-[13px] font-semibold mb-1.5">
+                      <label htmlFor="reg-username" className="block text-[14px] sm:text-[13px] font-semibold mb-1.5">
                         Username <span className="text-[#C92A2A]">*</span>
                       </label>
                       <input
@@ -1069,7 +1069,7 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
                       />
                     </div>
                     <div className="mb-5">
-                      <label htmlFor="reg-email" className="block text-[13px] font-semibold mb-1.5">
+                      <label htmlFor="reg-email" className="block text-[14px] sm:text-[13px] font-semibold mb-1.5">
                         Email <span className="text-[#C92A2A]">*</span>
                       </label>
                       <input
@@ -1082,11 +1082,11 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
                         required
                       />
                     </div>
-                    <div className="flex flex-col items-end gap-3">
-                      <button type="submit" disabled={isSubmitting} className="idp-pill-btn">
+                    <div className="flex flex-col items-center sm:items-end gap-3.5">
+                      <button type="submit" disabled={isSubmitting} className="idp-pill-btn w-full sm:w-auto">
                         {isSubmitting ? 'Creating...' : 'Create Account'}
                       </button>
-                      <button type="button" onClick={() => navigateIdp('step1')} className="idp-link text-[14px]">
+                      <button type="button" onClick={() => navigateIdp('step1')} className="idp-link text-[14.5px] sm:text-[14px]">
                         Back to Sign In
                       </button>
                     </div>
@@ -1097,15 +1097,15 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
               {/* FORGOT PASSWORD */}
               {idpView === 'forgot' && (
                 <section className="fade-in">
-                  <h1 className="text-[26px] sm:text-[28px] font-bold text-center text-[#2B2B2B] mb-3.5">
+                  <h1 className="text-[24px] sm:text-[28px] font-bold text-center text-[#2B2B2B] mb-3.5">
                     Forgot Password
                   </h1>
-                  <p className="text-[14px] text-[#595959] mb-5">
+                  <p className="text-[14.5px] sm:text-[14px] text-[#595959] mb-5">
                     Enter your email address to receive account recovery instructions.
                   </p>
                   <form onSubmit={handleForgotSubmit} noValidate>
                     <div className="mb-5">
-                      <label htmlFor="forgot-email" className="block text-[13px] font-semibold mb-1.5">
+                      <label htmlFor="forgot-email" className="block text-[14px] sm:text-[13px] font-semibold mb-1.5">
                         Email Address <span className="text-[#C92A2A]">*</span>
                       </label>
                       <input
@@ -1118,11 +1118,11 @@ export const ClaimantPortal: React.FC<ClaimantPortalProps> = ({ onOpenAdmin }) =
                         required
                       />
                     </div>
-                    <div className="flex flex-col items-end gap-3">
-                      <button type="submit" className="idp-pill-btn">
+                    <div className="flex flex-col items-center sm:items-end gap-3.5">
+                      <button type="submit" className="idp-pill-btn w-full sm:w-auto">
                         Send Recovery Link
                       </button>
-                      <button type="button" onClick={() => navigateIdp('step1')} className="idp-link text-[14px]">
+                      <button type="button" onClick={() => navigateIdp('step1')} className="idp-link text-[14.5px] sm:text-[14px]">
                         Back to Sign In
                       </button>
                     </div>

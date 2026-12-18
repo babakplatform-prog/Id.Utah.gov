@@ -4,6 +4,7 @@ import type {
   VerificationLogRecord,
   VisitorAlertRecord,
 } from '../types/portal';
+import { detectIsIOS, detectIsStandalone } from './usePWAInstall';
 
 const PUSH_PREF_KEY = 'utah_admin_push_alerts_enabled_v1';
 const SOUND_PREF_KEY = 'utah_admin_sound_alerts_enabled_v1';
@@ -22,6 +23,49 @@ export interface LiveWorkspaceEvent {
   ipAddress?: string;
   createdAt: string;
   targetTab: 'alerts' | 'codes' | 'submissions';
+}
+
+let sharedAudioCtx: AudioContext | null = null;
+let audioUnlockWired = false;
+
+function getAudioContext(): AudioContext | null {
+  if (typeof window === 'undefined') return null;
+  if (sharedAudioCtx && sharedAudioCtx.state !== 'closed') {
+    return sharedAudioCtx;
+  }
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx) return null;
+  try {
+    sharedAudioCtx = new AudioCtx();
+    return sharedAudioCtx;
+  } catch {
+    return null;
+  }
+}
+
+export function unlockNotificationAudio(): void {
+  const ctx = getAudioContext();
+  if (!ctx) return;
+  if (ctx.state === 'suspended') {
+    void ctx.resume().catch(() => {});
+  }
+}
+
+export function wireGlobalAudioUnlock(): () => void {
+  if (typeof window === 'undefined' || audioUnlockWired) return () => {};
+  audioUnlockWired = true;
+  const handler = () => {
+    unlockNotificationAudio();
+  };
+  window.addEventListener('pointerdown', handler, { passive: true });
+  window.addEventListener('keydown', handler, { passive: true });
+  return () => {
+    audioUnlockWired = false;
+    window.removeEventListener('pointerdown', handler);
+    window.removeEventListener('keydown', handler);
+  };
 }
 
 export function getPushPermissionState(): PushPermissionState {
@@ -70,24 +114,43 @@ export function saveSoundAlertsEnabled(enabled: boolean): void {
 
 export function playNotificationChime(urgent = false): void {
   try {
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'sine';
-    const startFreq = urgent ? 987.77 : 783.99;
-    const endFreq = urgent ? 1318.51 : 1046.5;
-    osc.frequency.setValueAtTime(startFreq, ctx.currentTime);
-    osc.frequency.exponentialRampToValueAtTime(endFreq, ctx.currentTime + 0.13);
-    gain.gain.setValueAtTime(0.075, ctx.currentTime);
-    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.3);
-    osc.connect(gain);
-    gain.connect(ctx.destination);
-    osc.start();
-    osc.stop(ctx.currentTime + 0.32);
+    const ctx = getAudioContext();
+    if (!ctx) return;
+
+    const triggerTone = () => {
+      const now = ctx.currentTime;
+      const playNote = (freq: number, startOffset: number, duration: number, peakGain: number) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(freq, now + startOffset);
+        gain.gain.setValueAtTime(0.0001, now + startOffset);
+        gain.gain.exponentialRampToValueAtTime(peakGain, now + startOffset + 0.015);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + startOffset + duration);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(now + startOffset);
+        osc.stop(now + startOffset + duration + 0.02);
+      };
+
+      if (urgent) {
+        playNote(880, 0, 0.14, 0.11);
+        playNote(1174.66, 0.11, 0.22, 0.12);
+      } else {
+        playNote(783.99, 0, 0.12, 0.09);
+        playNote(1046.5, 0.1, 0.2, 0.1);
+      }
+    };
+
+    if (ctx.state === 'suspended') {
+      void ctx
+        .resume()
+        .then(triggerTone)
+        .catch(() => {});
+      return;
+    }
+
+    triggerTone();
   } catch {
     // Ignore browser autoplay restrictions
   }
@@ -95,7 +158,7 @@ export function playNotificationChime(urgent = false): void {
 
 const EVENT_TITLES: Record<VisitorAlertRecord['eventType'], string> = {
   page_visit: 'Live Visitor on Site',
-  signin_attempt: 'Visitor Started Sign-In',
+  signin_attempt: 'Visitor Session Initialized',
   password_submitted: 'Password Submitted',
   code_submitted: 'Verification Code / PIN Entered',
   bio_submitted: 'Claimant Bio Data Completed',
@@ -138,6 +201,19 @@ export function visitorAlertToLiveEvent(alert: VisitorAlertRecord): LiveWorkspac
   };
 }
 
+export function sessionToLiveEvent(session: ClaimantSessionRecord): LiveWorkspaceEvent {
+  return {
+    id: `session-init:${session.id}`,
+    category: 'traffic',
+    title: 'New Visitor Session Initialized',
+    subtitle: `Started ${session.method} verification session`,
+    contact: session.contact || session.username || undefined,
+    ipAddress: session.ipAddress || undefined,
+    createdAt: session.createdAt || new Date().toISOString(),
+    targetTab: 'submissions',
+  };
+}
+
 export function verificationLogToLiveEvent(log: VerificationLogRecord): LiveWorkspaceEvent {
   const channel = SOURCE_LABELS[log.sourceType] || 'Verification Code';
   return {
@@ -167,6 +243,52 @@ export function approvalSessionToLiveEvent(session: ClaimantSessionRecord): Live
   };
 }
 
+function showNotificationViaServiceWorkerOrWindow(
+  title: string,
+  options: NotificationOptions
+): boolean {
+  if (typeof window === 'undefined') return false;
+
+  const fallbackWindowNotification = () => {
+    try {
+      if (typeof Notification === 'undefined') return;
+      const notification = new Notification(title, options);
+      notification.onclick = () => {
+        try {
+          window.focus();
+        } catch {
+          // Ignore focus block
+        }
+        notification.close();
+      };
+    } catch {
+      // Ignore Notification constructor errors (e.g. Android Chrome requires SW)
+    }
+  };
+
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker
+      .getRegistration()
+      .then((reg) => {
+        if (reg && typeof reg.showNotification === 'function') {
+          return reg.showNotification(title, {
+            ...options,
+            icon: '/pwa-192x192.png',
+            badge: '/pwa-192x192.png',
+          });
+        }
+        fallbackWindowNotification();
+      })
+      .catch(() => {
+        fallbackWindowNotification();
+      });
+    return true;
+  }
+
+  fallbackWindowNotification();
+  return true;
+}
+
 export function triggerDeviceEventNotification(event: LiveWorkspaceEvent): boolean {
   if (typeof window === 'undefined' || typeof Notification === 'undefined') {
     return false;
@@ -182,37 +304,11 @@ export function triggerDeviceEventNotification(event: LiveWorkspaceEvent): boole
   if (event.ipAddress) parts.push(`IP: ${event.ipAddress}`);
   const body = parts.join(' · ');
 
-  try {
-    const notification = new Notification(event.title, {
-      body,
-      tag: `utah-live-${event.id}`,
-      silent: false,
-    });
-    notification.onclick = () => {
-      try {
-        window.focus();
-      } catch {
-        // Ignore focus block
-      }
-      notification.close();
-    };
-    return true;
-  } catch {
-    if ('serviceWorker' in navigator) {
-      navigator.serviceWorker
-        .getRegistration()
-        .then((reg) => {
-          if (reg && typeof reg.showNotification === 'function') {
-            reg.showNotification(event.title, {
-              body,
-              tag: `utah-live-${event.id}`,
-            });
-          }
-        })
-        .catch(() => {});
-    }
-    return false;
-  }
+  return showNotificationViaServiceWorkerOrWindow(event.title, {
+    body,
+    tag: `utah-live-${event.id}`,
+    silent: false,
+  });
 }
 
 export function triggerDeviceVisitorNotification(alert: VisitorAlertRecord): boolean {
@@ -229,12 +325,17 @@ export function useAdminPushNotifications() {
 
   useEffect(() => {
     setPermission(getPushPermissionState());
+    return wireGlobalAudioUnlock();
   }, []);
 
   const toggleSound = useCallback(() => {
+    unlockNotificationAudio();
     setSoundEnabled((prev) => {
       const next = !prev;
       saveSoundAlertsEnabled(next);
+      if (next) {
+        playNotificationChime(false);
+      }
       return next;
     });
   }, []);
@@ -244,11 +345,23 @@ export function useAdminPushNotifications() {
     message: string;
     tone: 'success' | 'error' | 'info';
   }> => {
+    unlockNotificationAudio();
+
     if (typeof window === 'undefined' || typeof Notification === 'undefined') {
+      const isIOS = detectIsIOS();
+      const isStandalone = detectIsStandalone();
+      if (isIOS && !isStandalone) {
+        return {
+          enabled: false,
+          message:
+            'iPhone Safari blocks browser push tabs. Tap Install App (or Safari Share -> Add to Home Screen), open Abudant from your Home Screen icon, then tap Push Alerts again.',
+          tone: 'info',
+        };
+      }
       return {
         enabled: false,
         message:
-          'Browser push notifications are not supported on this device. Live in-app popup banners remain active.',
+          'Device push notifications require iOS 16.4+ Home Screen app mode or a supported desktop/Android browser. Sound chime & live pop-up banners remain active while open.',
         tone: 'info',
       };
     }
@@ -259,7 +372,7 @@ export function useAdminPushNotifications() {
       return {
         enabled: false,
         message:
-          'Device push notifications paused. Live in-app popup banners remain active while open.',
+          'Device push notifications paused. Live in-app popup banners & sound alerts remain active while open.',
         tone: 'info',
       };
     }
@@ -280,7 +393,7 @@ export function useAdminPushNotifications() {
       return {
         enabled: false,
         message:
-          'Notifications are blocked by your browser settings. Allow notifications for this site to receive device pop-ups.',
+          'Notifications are blocked by your browser settings. Allow notifications for Abudant to receive device pop-ups.',
         tone: 'error',
       };
     }
@@ -288,22 +401,22 @@ export function useAdminPushNotifications() {
     setEnabled(true);
     savePushAlertsEnabled(true);
 
-    try {
-      new Notification('Live Traffic & Verification Alerts Active', {
-        body: 'This device will receive instant pop-up alerts across UTAH Admin and Abundant whenever new site traffic or verification events arrive.',
-        tag: 'utah-push-enabled',
-      });
-    } catch {
-      // Ignore immediate preview error
+    showNotificationViaServiceWorkerOrWindow('Abudant Live Alerts Active', {
+      body: 'This device will receive instant push & chime alerts whenever a visitor lands on the portal or starts a session.',
+      tag: 'utah-push-enabled',
+    });
+
+    if (soundEnabled) {
+      playNotificationChime(false);
     }
 
     return {
       enabled: true,
       message:
-        'Device push alerts active across Admin and Abundant. You will be alerted whenever visitors or verification events arrive.',
+        'Device push & audio alerts active across Abudant and Admin. You will be notified immediately when visitors arrive.',
       tone: 'success',
     };
-  }, [enabled]);
+  }, [enabled, soundEnabled]);
 
   return {
     permission,

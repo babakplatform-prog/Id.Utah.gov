@@ -21,20 +21,20 @@ export const AbundantBrandMark: React.FC<AbundantLogoProps> = ({ size = 32, clas
     aria-hidden="true"
     className={`shrink-0 ${className}`}
   >
-    <rect width="36" height="36" rx="9" className="fill-teal-600 dark:fill-teal-500" />
+    <defs>
+      <linearGradient id="abudant-mark-grad" x1="0" y1="0" x2="36" y2="36" gradientUnits="userSpaceOnUse">
+        <stop offset="0%" stopColor="#134DF0" />
+        <stop offset="100%" stopColor="#0931AD" />
+      </linearGradient>
+    </defs>
+    <rect width="36" height="36" rx="9" fill="url(#abudant-mark-grad)" />
     <path
       d="M18 8.5L9.5 26.5H13.4L15.1 22.7H20.9L22.6 26.5H26.5L18 8.5Z"
       fill="white"
-      fillOpacity="0.96"
+      fillOpacity="0.97"
     />
-    <path d="M16.4 19.6L18 15.8L19.6 19.6H16.4Z" className="fill-teal-700 dark:fill-teal-600" />
-    <path
-      d="M24.2 10.2C26.4 11.7 27.9 14.2 28.2 17"
-      stroke="white"
-      strokeOpacity="0.55"
-      strokeWidth="1.9"
-      strokeLinecap="round"
-    />
+    <path d="M16.4 19.6L18 15.8L19.6 19.6H16.4Z" fill="#0931AD" />
+    <circle cx="25.8" cy="10.8" r="2.3" fill="#F5A623" />
   </svg>
 );
 
@@ -48,14 +48,14 @@ export const UtahAdminMark: React.FC<AbundantLogoProps> = ({ size = 32, classNam
     aria-hidden="true"
     className={`shrink-0 ${className}`}
   >
-    <rect width="36" height="36" rx="9" className="fill-[#0F2A44] dark:fill-sky-600" />
+    <rect width="36" height="36" rx="9" className="fill-[#0E44E3] dark:fill-blue-600" />
     <path
       d="M12 11.5V19.5C12 22.8 14.5 25.2 18 25.2C21.5 25.2 24 22.8 24 19.5V11.5"
       stroke="white"
       strokeWidth="3"
       strokeLinecap="round"
     />
-    <circle cx="18" cy="12" r="2.2" className="fill-amber-400 dark:fill-white" />
+    <circle cx="18" cy="12" r="2.3" fill="#F5A623" />
   </svg>
 );
 

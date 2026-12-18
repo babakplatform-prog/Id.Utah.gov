@@ -101,7 +101,7 @@ export const LiveTrafficPopupBanner: React.FC<LiveTrafficPopupBannerProps> = ({
       aria-label="Live visitor and verification notifications"
       onMouseEnter={() => setPaused(true)}
       onMouseLeave={() => setPaused(false)}
-      className="fixed z-50 pointer-events-none no-print inset-x-3 bottom-3 sm:inset-x-auto sm:right-5 sm:bottom-5 sm:w-[400px] sm:max-w-[calc(100vw-2.5rem)]"
+      className="fixed z-50 pointer-events-none no-print inset-x-3 bottom-20 lg:bottom-5 sm:inset-x-auto sm:right-5 sm:w-[400px] sm:max-w-[calc(100vw-2.5rem)]"
     >
       {/* Mobile compact single popup (respects 15% mobile sticky cap) */}
       <div className="sm:hidden">
@@ -116,11 +116,11 @@ export const LiveTrafficPopupBanner: React.FC<LiveTrafficPopupBannerProps> = ({
                 animate={{ opacity: 1, y: 0, scale: 1 }}
                 exit={{ opacity: 0, y: 12, scale: 0.98 }}
                 transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
-                className="pointer-events-auto rounded-xl bg-white/95 dark:bg-[#0F1623]/95 backdrop-blur-md border border-slate-200 dark:border-slate-700/90 shadow-lg px-3.5 py-2.5"
+                className="pointer-events-auto rounded-2xl bg-white/95 dark:bg-[#0F1623]/95 backdrop-blur-md border border-[#0E44E3]/25 dark:border-blue-800/70 shadow-xl px-3.5 py-2.5"
               >
                 <div className="flex items-start gap-2.5">
                   <div
-                    className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 mt-0.5 ${cfg.iconSurface}`}
+                    className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 mt-0.5 ${cfg.iconSurface}`}
                   >
                     <Icon className="w-4 h-4" />
                   </div>
@@ -145,14 +145,28 @@ export const LiveTrafficPopupBanner: React.FC<LiveTrafficPopupBannerProps> = ({
                           </>
                         )}
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => onDismiss(latestMobile.id)}
-                        aria-label="Dismiss notification"
-                        className="p-1 -mr-1 rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
-                      >
-                        <X className="w-3.5 h-3.5" />
-                      </button>
+                      <div className="flex items-center gap-0.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={onToggleSound}
+                          aria-label={soundEnabled ? 'Mute alert chime' : 'Unmute alert chime'}
+                          className="p-1 rounded-md text-slate-400 hover:text-[#0E44E3] dark:hover:text-blue-300 cursor-pointer"
+                        >
+                          {soundEnabled ? (
+                            <Volume2 className="w-3.5 h-3.5" />
+                          ) : (
+                            <VolumeX className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onDismiss(latestMobile.id)}
+                          aria-label="Dismiss notification"
+                          className="p-1 -mr-1 rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
                     </div>
                     <div className="text-xs font-bold text-slate-900 dark:text-white truncate">
                       {latestMobile.title}
@@ -171,7 +185,7 @@ export const LiveTrafficPopupBanner: React.FC<LiveTrafficPopupBannerProps> = ({
                       <button
                         type="button"
                         onClick={() => onInspectEvent(latestMobile)}
-                        className="inline-flex items-center gap-1 text-[11px] font-semibold text-sky-700 dark:text-sky-400 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+                        className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#0E44E3] dark:text-blue-400 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
                       >
                         <span>Inspect</span>
                         <ArrowUpRight className="w-3 h-3" />
@@ -187,44 +201,44 @@ export const LiveTrafficPopupBanner: React.FC<LiveTrafficPopupBannerProps> = ({
 
       {/* Desktop / Tablet floating stacked push popup banners */}
       <div className="hidden sm:flex flex-col gap-2.5">
-        {events.length > 1 && (
-          <div className="pointer-events-auto flex items-center justify-between px-1 text-[11px] text-slate-500 dark:text-slate-400">
-            <span className="inline-flex items-center gap-1.5 font-medium">
-              <BellRing className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400" />
-              <span className="tabular-nums">
-                {events.length} live alert{events.length === 1 ? '' : 's'}
-                {hiddenCount > 0 ? ` (+${hiddenCount} queued)` : ''}
-              </span>
-              {pushEnabled && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span className="text-emerald-700 dark:text-emerald-400">Device push on</span>
-                </>
-              )}
+        <div className="pointer-events-auto flex items-center justify-between px-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+          <span className="inline-flex items-center gap-1.5 font-medium">
+            <BellRing className="w-3.5 h-3.5 text-[#0E44E3] dark:text-blue-400" />
+            <span className="tabular-nums">
+              {events.length} live alert{events.length === 1 ? '' : 's'}
+              {hiddenCount > 0 ? ` (+${hiddenCount} queued)` : ''}
             </span>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={onToggleSound}
-                aria-label={soundEnabled ? 'Mute alert chime' : 'Unmute alert chime'}
-                className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-white cursor-pointer"
-              >
-                {soundEnabled ? (
-                  <Volume2 className="w-3.5 h-3.5" />
-                ) : (
-                  <VolumeX className="w-3.5 h-3.5" />
-                )}
-              </button>
-              <button
-                type="button"
-                onClick={onDismissAll}
-                className="font-medium hover:text-slate-900 dark:hover:text-white hover:underline cursor-pointer"
-              >
-                Clear all
-              </button>
-            </div>
+            {pushEnabled && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="text-emerald-700 dark:text-emerald-400">Device push on</span>
+              </>
+            )}
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onToggleSound}
+              aria-label={soundEnabled ? 'Mute alert chime' : 'Unmute alert chime'}
+              title={soundEnabled ? 'Alert sound on (click to mute)' : 'Alert sound muted (click to unmute)'}
+              className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+            >
+              {soundEnabled ? (
+                <Volume2 className="w-3.5 h-3.5 text-[#0E44E3] dark:text-blue-400" />
+              ) : (
+                <VolumeX className="w-3.5 h-3.5" />
+              )}
+              <span>{soundEnabled ? 'Chime On' : 'Muted'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={onDismissAll}
+              className="font-medium hover:text-slate-900 dark:hover:text-white hover:underline cursor-pointer"
+            >
+              Clear
+            </button>
           </div>
-        )}
+        </div>
 
         <AnimatePresence initial={false}>
           {visibleDesktop.map((ev) => {

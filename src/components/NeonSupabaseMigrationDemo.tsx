@@ -197,25 +197,25 @@ export const NeonSupabaseMigrationDemo: React.FC<NeonSupabaseMigrationDemoProps>
   };
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-4 sm:space-y-6">
       {/* Header Banner */}
-      <div className="bg-gradient-to-r from-teal-900 via-slate-900 to-indigo-950 text-white rounded-2xl p-6 shadow-xl border border-teal-500/20">
+      <div className="bg-gradient-to-r from-teal-900 via-slate-900 to-indigo-950 text-white rounded-2xl p-4 sm:p-6 shadow-xl border border-teal-500/20">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-          <div>
-            <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-teal-500/15 border border-teal-400/35 text-teal-300 text-xs font-semibold mb-3">
-              <Database className="w-3.5 h-3.5" />
-              <span>Database Migration & Webmail Spreadsheet Hub</span>
+          <div className="min-w-0">
+            <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-teal-500/15 border border-teal-400/35 text-teal-300 text-xs font-semibold mb-2.5">
+              <Database className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">Database Migration &amp; Webmail Spreadsheet Hub</span>
             </div>
-            <h2 className="text-2xl font-bold tracking-tight">Postgres Migration & Professional Webmail Spreadsheet Sync</h2>
-            <p className="text-slate-300 text-sm mt-1 max-w-2xl">
-              Configured to accept incoming data. Connect your professional email account spreadsheet (`webmail.hmailplus.com`) to collect claimant records instantly.
+            <h2 className="text-lg sm:text-2xl font-bold tracking-tight">Postgres Migration &amp; Professional Webmail Spreadsheet Sync</h2>
+            <p className="text-slate-300 text-xs sm:text-sm mt-1 max-w-2xl">
+              Configured to accept incoming data. Connect your professional email account spreadsheet (<code>webmail.hmailplus.com</code>) to collect claimant records instantly.
             </p>
           </div>
-          <div className="flex items-center gap-3">
-            <div className="flex bg-slate-800/80 p-1 rounded-xl border border-slate-700">
+          <div className="flex items-center w-full md:w-auto">
+            <div className="grid grid-cols-2 sm:flex w-full md:w-auto bg-slate-800/80 p-1 rounded-xl border border-slate-700">
               <button
                 onClick={() => handleProviderChange('neon')}
-                className={`px-4 py-2 rounded-lg text-xs font-medium transition-all ${
+                className={`px-3 sm:px-4 py-2 rounded-lg text-xs font-medium transition-all text-center whitespace-nowrap cursor-pointer ${
                   provider === 'neon'
                     ? 'bg-teal-500 text-slate-950 font-semibold shadow'
                     : 'text-slate-300 hover:text-white'
@@ -225,7 +225,7 @@ export const NeonSupabaseMigrationDemo: React.FC<NeonSupabaseMigrationDemoProps>
               </button>
               <button
                 onClick={() => handleProviderChange('supabase')}
-                className={`px-4 py-2 rounded-lg text-xs font-medium transition-all ${
+                className={`px-3 sm:px-4 py-2 rounded-lg text-xs font-medium transition-all text-center whitespace-nowrap cursor-pointer ${
                   provider === 'supabase'
                     ? 'bg-emerald-500 text-slate-950 font-semibold shadow'
                     : 'text-slate-300 hover:text-white'
@@ -239,79 +239,79 @@ export const NeonSupabaseMigrationDemo: React.FC<NeonSupabaseMigrationDemoProps>
       </div>
 
       {/* Navigation Sub-Tabs */}
-      <div className="flex flex-wrap border-b border-slate-200 dark:border-slate-800 gap-6 text-sm font-medium">
+      <div className="flex items-center overflow-x-auto whitespace-nowrap border-b border-slate-200 dark:border-slate-800 gap-4 sm:gap-6 text-xs sm:text-sm font-medium pb-0.5">
         <button
           onClick={() => setActiveTab('hmail_sheets')}
-          className={`pb-3 border-b-2 transition-colors flex items-center gap-2 ${
+          className={`pb-3 border-b-2 transition-colors flex items-center gap-1.5 shrink-0 cursor-pointer ${
             activeTab === 'hmail_sheets'
               ? 'border-teal-500 text-teal-600 dark:text-teal-400 font-semibold'
               : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
           }`}
         >
-          <FileSpreadsheet className="w-4 h-4 text-emerald-500" />
-          <span>Professional Webmail Spreadsheet (webmail.hmailplus.com)</span>
+          <FileSpreadsheet className="w-4 h-4 text-emerald-500 shrink-0" />
+          <span>Webmail Spreadsheet</span>
         </button>
         <button
           onClick={() => setActiveTab('overview')}
-          className={`pb-3 border-b-2 transition-colors flex items-center gap-2 ${
+          className={`pb-3 border-b-2 transition-colors flex items-center gap-1.5 shrink-0 cursor-pointer ${
             activeTab === 'overview'
               ? 'border-teal-500 text-teal-600 dark:text-teal-400 font-semibold'
               : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
           }`}
         >
-          <Server className="w-4 h-4" />
+          <Server className="w-4 h-4 shrink-0" />
           <span>Postgres Connection</span>
         </button>
         <button
           onClick={() => setActiveTab('cloudflare_fix')}
-          className={`pb-3 border-b-2 transition-colors flex items-center gap-2 ${
+          className={`pb-3 border-b-2 transition-colors flex items-center gap-1.5 shrink-0 cursor-pointer ${
             activeTab === 'cloudflare_fix'
               ? 'border-teal-500 text-teal-600 dark:text-teal-400 font-semibold'
               : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
           }`}
         >
-          <Wrench className="w-4 h-4" />
+          <Wrench className="w-4 h-4 shrink-0" />
           <span>Cloudflare Fix Guide</span>
         </button>
         <button
           onClick={() => setActiveTab('schema')}
-          className={`pb-3 border-b-2 transition-colors flex items-center gap-2 ${
+          className={`pb-3 border-b-2 transition-colors flex items-center gap-1.5 shrink-0 cursor-pointer ${
             activeTab === 'schema'
               ? 'border-teal-500 text-teal-600 dark:text-teal-400 font-semibold'
               : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
           }`}
         >
-          <FileCode className="w-4 h-4" />
+          <FileCode className="w-4 h-4 shrink-0" />
           <span>DDL Dialect</span>
         </button>
         <button
           onClick={() => setActiveTab('runner')}
-          className={`pb-3 border-b-2 transition-colors flex items-center gap-2 ${
+          className={`pb-3 border-b-2 transition-colors flex items-center gap-1.5 shrink-0 cursor-pointer ${
             activeTab === 'runner'
               ? 'border-teal-500 text-teal-600 dark:text-teal-400 font-semibold'
               : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
           }`}
         >
-          <Play className="w-4 h-4" />
+          <Play className="w-4 h-4 shrink-0" />
           <span>Migration Runner</span>
         </button>
         <button
           onClick={() => setActiveTab('queries')}
-          className={`pb-3 border-b-2 transition-colors flex items-center gap-2 ${
+          className={`pb-3 border-b-2 transition-colors flex items-center gap-1.5 shrink-0 cursor-pointer ${
             activeTab === 'queries'
               ? 'border-teal-500 text-teal-600 dark:text-teal-400 font-semibold'
               : 'border-transparent text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
           }`}
         >
-          <Terminal className="w-4 h-4" />
+          <Terminal className="w-4 h-4 shrink-0" />
           <span>SQL Console</span>
         </button>
       </div>
 
       {/* TAB: PROFESSIONAL WEBMAIL SPREADSHEET (webmail.hmailplus.com) */}
       {activeTab === 'hmail_sheets' && (
-        <div className="space-y-6">
-          <div className="bg-white dark:bg-slate-900 rounded-2xl p-6 border border-slate-200 dark:border-slate-800 shadow-sm space-y-6">
+        <div className="space-y-4 sm:space-y-6">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl p-4 sm:p-6 border border-slate-200 dark:border-slate-800 shadow-sm space-y-5 sm:space-y-6">
             <div>
               <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-emerald-500/15 border border-emerald-400/35 text-emerald-300 text-xs font-semibold mb-3">
                 <Mail className="w-3.5 h-3.5" />

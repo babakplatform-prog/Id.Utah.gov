@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { ArrowLeft, CheckCircle2, Eye, EyeOff, KeyRound, Lock, Mail, RotateCcw, UserPlus, Unlock } from 'lucide-react';
 import { AbundantBrandMark, ThemeToggleButton, UtahAdminMark } from './AbundantBrandMark';
+import { OfflineIndicator, PWAInstallButton } from './PWAInstallButton';
 import type { AdminTokenUserClaim } from '../utils/adminAuth';
 import { apiUrl, readApiJson } from '../utils/apiClient';
 import type { WorkspaceTheme } from '../utils/workspaceTheme';
@@ -225,22 +226,23 @@ export const WorkspaceAuthGate: React.FC<WorkspaceAuthGateProps> = ({
   };
 
   return (
-    <div className="min-h-screen bg-[#F6F8FA] dark:bg-[#090D16] text-slate-900 dark:text-slate-100 font-admin-display flex flex-col transition-colors duration-200">
-      <header className="bg-white/90 dark:bg-[#0D1320]/90 backdrop-blur-sm border-b border-slate-200/90 dark:border-slate-800/80">
-        <div className="max-w-5xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-4">
+    <div className="min-h-screen overflow-x-hidden bg-[#F4F6FB] dark:bg-[#090D16] text-slate-900 dark:text-slate-100 font-admin-display flex flex-col transition-colors duration-200">
+      <OfflineIndicator />
+      <header className="bg-gradient-to-r from-[#0E44E3] to-[#0931AD] text-white shadow-xs">
+        <div className="max-w-5xl mx-auto px-3.5 sm:px-6 h-14 flex items-center justify-between gap-2 sm:gap-4">
           <div className="flex items-center gap-2.5 min-w-0">
             {isAbundant ? <AbundantBrandMark size={28} /> : <UtahAdminMark size={28} />}
-            <span className="text-sm font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0">
-              {isAbundant ? 'Abundant' : 'UTAH Admin'}
+            <span className="text-sm font-bold tracking-tight text-white whitespace-nowrap shrink-0">
+              {isAbundant ? 'Abudant' : 'UTAH Admin'}
             </span>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             {onBackToPortal && !isAbundant && (
               <button
                 type="button"
                 onClick={onBackToPortal}
-                className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800/80 transition-colors cursor-pointer whitespace-nowrap"
+                className="inline-flex items-center gap-1 sm:gap-1.5 h-9 px-2.5 sm:px-3 rounded-lg text-xs font-medium text-blue-100 hover:text-white hover:bg-white/10 transition-colors cursor-pointer whitespace-nowrap"
               >
                 <ArrowLeft className="w-3.5 h-3.5" />
                 <span>Portal</span>
@@ -249,19 +251,20 @@ export const WorkspaceAuthGate: React.FC<WorkspaceAuthGateProps> = ({
             <button
               type="button"
               onClick={onNavigateOtherApp}
-              className="inline-flex items-center h-9 px-3 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800/80 transition-colors cursor-pointer whitespace-nowrap"
+              className="inline-flex items-center h-9 px-2.5 sm:px-3 rounded-lg text-xs font-semibold text-white bg-white/15 hover:bg-white/25 transition-colors cursor-pointer whitespace-nowrap"
             >
-              {isAbundant ? 'UTAH Admin' : 'Abundant Sender'}
+              {isAbundant ? 'UTAH Admin' : 'Abudant'}
             </button>
+            <PWAInstallButton variant="header" />
             <ThemeToggleButton theme={theme} onToggle={onToggleTheme} compact />
           </div>
         </div>
       </header>
 
       <main className="flex-1 flex items-center justify-center p-4 sm:p-6">
-        <div className="w-full max-w-md bg-white dark:bg-[#0F1623] border border-slate-200/90 dark:border-slate-800 rounded-2xl p-6 sm:p-8 space-y-5">
+        <div className="w-full max-w-md bg-white dark:bg-[#0F1623] border border-slate-200/90 dark:border-slate-800 rounded-2xl shadow-lg p-5 sm:p-8 space-y-5">
           <div className="flex items-center gap-3">
-            {isAbundant ? <AbundantBrandMark size={40} /> : <UtahAdminMark size={40} />}
+            {isAbundant ? <AbundantBrandMark size={42} /> : <UtahAdminMark size={42} />}
             <div className="min-w-0">
               <h1 className="text-lg font-bold tracking-tight text-slate-900 dark:text-white">
                 {!authStatus.checked
@@ -271,7 +274,7 @@ export const WorkspaceAuthGate: React.FC<WorkspaceAuthGateProps> = ({
                   : authTab === 'email' && isOwnerSetup
                   ? 'Create Owner Account'
                   : isAbundant
-                  ? 'Sign in to Abundant'
+                  ? 'Sign in to Abudant'
                   : 'Sign in to UTAH Admin'}
               </h1>
               <p className="text-xs text-slate-500 dark:text-slate-400">
@@ -383,7 +386,7 @@ export const WorkspaceAuthGate: React.FC<WorkspaceAuthGateProps> = ({
                       value={resetEmail}
                       onChange={(e) => setResetEmail(e.target.value)}
                       placeholder="admin@yourdomain.com"
-                      className="w-full h-10 px-3 text-sm bg-white dark:bg-slate-900/90 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-500/25 focus:border-teal-600 dark:focus:border-teal-400"
+                      className="w-full h-11 sm:h-10 px-3 text-base sm:text-sm bg-white dark:bg-slate-900/90 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-500/25 focus:border-teal-600 dark:focus:border-teal-400"
                       required
                     />
                   </div>
@@ -429,7 +432,7 @@ export const WorkspaceAuthGate: React.FC<WorkspaceAuthGateProps> = ({
                       value={resetEmail}
                       onChange={(e) => setResetEmail(e.target.value)}
                       placeholder="admin@yourdomain.com"
-                      className="w-full h-10 px-3 text-sm bg-white dark:bg-slate-900/90 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-500/25 focus:border-teal-600 dark:focus:border-teal-400"
+                      className="w-full h-11 sm:h-10 px-3 text-base sm:text-sm bg-white dark:bg-slate-900/90 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-500/25 focus:border-teal-600 dark:focus:border-teal-400"
                       required
                     />
                   </div>
@@ -463,7 +466,7 @@ export const WorkspaceAuthGate: React.FC<WorkspaceAuthGateProps> = ({
                         value={resetCode}
                         onChange={(e) => setResetCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
                         placeholder="000000"
-                        className="w-full h-10 px-3 text-sm font-mono tracking-widest bg-white dark:bg-slate-900/90 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-500/25 focus:border-teal-600 dark:focus:border-teal-400"
+                        className="w-full h-11 sm:h-10 px-3 text-base sm:text-sm font-mono tracking-widest bg-white dark:bg-slate-900/90 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-500/25 focus:border-teal-600 dark:focus:border-teal-400"
                         required
                       />
                     </div>
@@ -482,7 +485,7 @@ export const WorkspaceAuthGate: React.FC<WorkspaceAuthGateProps> = ({
                         value={resetAccessCode}
                         onChange={(e) => setResetAccessCode(e.target.value)}
                         placeholder="Enter ADMIN_ACCESS_CODE"
-                        className="w-full h-10 px-3 text-sm bg-white dark:bg-slate-900/90 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-500/25 focus:border-teal-600 dark:focus:border-teal-400"
+                        className="w-full h-11 sm:h-10 px-3 text-base sm:text-sm bg-white dark:bg-slate-900/90 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-500/25 focus:border-teal-600 dark:focus:border-teal-400"
                         required
                       />
                     </div>
@@ -503,7 +506,7 @@ export const WorkspaceAuthGate: React.FC<WorkspaceAuthGateProps> = ({
                         value={resetNewPassword}
                         onChange={(e) => setResetNewPassword(e.target.value)}
                         placeholder={`At least ${authStatus.minPasswordLength} characters`}
-                        className="w-full h-10 pl-3 pr-10 text-sm bg-white dark:bg-slate-900/90 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-500/25 focus:border-teal-600 dark:focus:border-teal-400"
+                        className="w-full h-11 sm:h-10 pl-3 pr-10 text-base sm:text-sm bg-white dark:bg-slate-900/90 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-500/25 focus:border-teal-600 dark:focus:border-teal-400"
                         required
                       />
                       <button
@@ -531,7 +534,7 @@ export const WorkspaceAuthGate: React.FC<WorkspaceAuthGateProps> = ({
                       value={resetConfirmPassword}
                       onChange={(e) => setResetConfirmPassword(e.target.value)}
                       placeholder="Re-enter new password"
-                      className="w-full h-10 px-3 text-sm bg-white dark:bg-slate-900/90 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-500/25 focus:border-teal-600 dark:focus:border-teal-400"
+                      className="w-full h-11 sm:h-10 px-3 text-base sm:text-sm bg-white dark:bg-slate-900/90 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-500/25 focus:border-teal-600 dark:focus:border-teal-400"
                       required
                     />
                   </div>
@@ -617,7 +620,7 @@ export const WorkspaceAuthGate: React.FC<WorkspaceAuthGateProps> = ({
                         value={fullName}
                         onChange={(e) => setFullName(e.target.value)}
                         placeholder="e.g. Workspace Administrator"
-                        className="w-full h-10 px-3 text-sm bg-white dark:bg-slate-900/90 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-500/25 focus:border-teal-600 dark:focus:border-teal-400"
+                        className="w-full h-11 sm:h-10 px-3 text-base sm:text-sm bg-white dark:bg-slate-900/90 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-500/25 focus:border-teal-600 dark:focus:border-teal-400"
                       />
                     </div>
                   )}
@@ -637,7 +640,7 @@ export const WorkspaceAuthGate: React.FC<WorkspaceAuthGateProps> = ({
                       value={email}
                       onChange={(e) => setEmail(e.target.value)}
                       placeholder="admin@yourdomain.com"
-                      className="w-full h-10 px-3 text-sm bg-white dark:bg-slate-900/90 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-500/25 focus:border-teal-600 dark:focus:border-teal-400"
+                      className="w-full h-11 sm:h-10 px-3 text-base sm:text-sm bg-white dark:bg-slate-900/90 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-500/25 focus:border-teal-600 dark:focus:border-teal-400"
                       required
                     />
                   </div>
@@ -672,7 +675,7 @@ export const WorkspaceAuthGate: React.FC<WorkspaceAuthGateProps> = ({
                             ? `At least ${authStatus.minPasswordLength} characters`
                             : 'Enter your password'
                         }
-                        className="w-full h-10 pl-3 pr-10 text-sm bg-white dark:bg-slate-900/90 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-500/25 focus:border-teal-600 dark:focus:border-teal-400"
+                        className="w-full h-11 sm:h-10 pl-3 pr-10 text-base sm:text-sm bg-white dark:bg-slate-900/90 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-500/25 focus:border-teal-600 dark:focus:border-teal-400"
                         required
                       />
                       <button
@@ -701,7 +704,7 @@ export const WorkspaceAuthGate: React.FC<WorkspaceAuthGateProps> = ({
                         value={confirmPassword}
                         onChange={(e) => setConfirmPassword(e.target.value)}
                         placeholder="Re-enter password"
-                        className="w-full h-10 px-3 text-sm bg-white dark:bg-slate-900/90 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-500/25 focus:border-teal-600 dark:focus:border-teal-400"
+                        className="w-full h-11 sm:h-10 px-3 text-base sm:text-sm bg-white dark:bg-slate-900/90 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-500/25 focus:border-teal-600 dark:focus:border-teal-400"
                         required
                       />
                     </div>
@@ -722,7 +725,7 @@ export const WorkspaceAuthGate: React.FC<WorkspaceAuthGateProps> = ({
                         value={claimAccessCode}
                         onChange={(e) => setClaimAccessCode(e.target.value)}
                         placeholder="Required once to authorize owner account setup"
-                        className="w-full h-10 px-3 text-sm bg-white dark:bg-slate-900/90 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-500/25 focus:border-teal-600 dark:focus:border-teal-400"
+                        className="w-full h-11 sm:h-10 px-3 text-base sm:text-sm bg-white dark:bg-slate-900/90 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-500/25 focus:border-teal-600 dark:focus:border-teal-400"
                         required
                       />
                       <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
@@ -734,10 +737,10 @@ export const WorkspaceAuthGate: React.FC<WorkspaceAuthGateProps> = ({
                   <button
                     type="submit"
                     disabled={authSubmitting}
-                    className={`w-full h-11 inline-flex items-center justify-center gap-2 rounded-lg text-white text-sm font-semibold disabled:opacity-60 transition-colors cursor-pointer ${
+                    className={`w-full h-11 inline-flex items-center justify-center gap-2 rounded-full text-sm font-bold disabled:opacity-60 transition-colors cursor-pointer shadow-xs ${
                       isAbundant
-                        ? 'bg-teal-600 hover:bg-teal-700 dark:bg-teal-500 dark:hover:bg-teal-400 dark:text-slate-950'
-                        : 'bg-[#0F2A44] hover:bg-[#173A5C] dark:bg-sky-500 dark:hover:bg-sky-400 dark:text-slate-950'
+                        ? 'bg-[#F5A623] hover:bg-[#E59614] text-slate-950'
+                        : 'bg-[#0E44E3] hover:bg-[#0931AD] text-white'
                     }`}
                   >
                     {isOwnerSetup ? <UserPlus className="w-4 h-4" /> : <Unlock className="w-4 h-4" />}
@@ -747,7 +750,7 @@ export const WorkspaceAuthGate: React.FC<WorkspaceAuthGateProps> = ({
                         : isOwnerSetup
                         ? 'Create Owner Account & Sign In'
                         : isAbundant
-                        ? 'Sign In to Abundant'
+                        ? 'Sign In to Abudant'
                         : 'Sign In to Admin Console'}
                     </span>
                   </button>
@@ -780,7 +783,7 @@ export const WorkspaceAuthGate: React.FC<WorkspaceAuthGateProps> = ({
                             ? `At least ${authStatus.minCodeLength} characters`
                             : 'Enter workspace access code'
                         }
-                        className="w-full h-10 pl-3 pr-10 text-sm bg-white dark:bg-slate-900/90 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-500/25 focus:border-teal-600 dark:focus:border-teal-400"
+                        className="w-full h-11 sm:h-10 pl-3 pr-10 text-base sm:text-sm bg-white dark:bg-slate-900/90 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-500/25 focus:border-teal-600 dark:focus:border-teal-400"
                         required
                       />
                       <button
@@ -809,7 +812,7 @@ export const WorkspaceAuthGate: React.FC<WorkspaceAuthGateProps> = ({
                         value={authConfirmCode}
                         onChange={(e) => setAuthConfirmCode(e.target.value)}
                         placeholder="Re-enter access code"
-                        className="w-full h-10 px-3 text-sm bg-white dark:bg-slate-900/90 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-500/25 focus:border-teal-600 dark:focus:border-teal-400"
+                        className="w-full h-11 sm:h-10 px-3 text-base sm:text-sm bg-white dark:bg-slate-900/90 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 border border-slate-300 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-500/25 focus:border-teal-600 dark:focus:border-teal-400"
                         required
                       />
                     </div>
@@ -818,10 +821,10 @@ export const WorkspaceAuthGate: React.FC<WorkspaceAuthGateProps> = ({
                   <button
                     type="submit"
                     disabled={authSubmitting}
-                    className={`w-full h-11 inline-flex items-center justify-center gap-2 rounded-lg text-white text-sm font-semibold disabled:opacity-60 transition-colors cursor-pointer ${
+                    className={`w-full h-11 inline-flex items-center justify-center gap-2 rounded-full text-sm font-bold disabled:opacity-60 transition-colors cursor-pointer shadow-xs ${
                       isAbundant
-                        ? 'bg-teal-600 hover:bg-teal-700 dark:bg-teal-500 dark:hover:bg-teal-400 dark:text-slate-950'
-                        : 'bg-[#0F2A44] hover:bg-[#173A5C] dark:bg-sky-500 dark:hover:bg-sky-400 dark:text-slate-950'
+                        ? 'bg-[#F5A623] hover:bg-[#E59614] text-slate-950'
+                        : 'bg-[#0E44E3] hover:bg-[#0931AD] text-white'
                     }`}
                   >
                     <Unlock className="w-4 h-4" />
@@ -841,13 +844,13 @@ export const WorkspaceAuthGate: React.FC<WorkspaceAuthGateProps> = ({
           <div className="pt-4 border-t border-slate-200/80 dark:border-slate-800 flex items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
             <span className="inline-flex items-center gap-1.5">
               <Lock className="w-3.5 h-3.5 shrink-0" />
-              <span>One account for Admin &amp; Abundant</span>
+              <span>One account for Admin &amp; Abudant</span>
             </span>
             {!resetMode ? (
               <button
                 type="button"
                 onClick={openPasswordReset}
-                className="text-[11px] font-semibold text-teal-700 dark:text-teal-400 hover:underline cursor-pointer whitespace-nowrap"
+                className="text-[11px] font-semibold text-[#0E44E3] dark:text-blue-400 hover:underline cursor-pointer whitespace-nowrap"
               >
                 Reset password
               </button>

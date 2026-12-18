@@ -1,6 +1,28 @@
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
 
+/* Tailwind v4 Typography & Mobile-Default Scale Configuration */
+@theme {
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", system-ui, Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-display: -apple-system, BlinkMacSystemFont, "SF Pro Display", -apple-system, BlinkMacSystemFont, system-ui, Roboto, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  --text-xs: 0.75rem;
+  --text-xs--line-height: 1.4;
+  --text-sm: 0.875rem;
+  --text-sm--line-height: 1.45;
+  --text-base: 1rem;
+  --text-base--line-height: 1.5;
+  --text-lg: 1.125rem;
+  --text-lg--line-height: 1.45;
+  --text-xl: 1.25rem;
+  --text-xl--line-height: 1.35;
+  --text-2xl: 1.5rem;
+  --text-2xl--line-height: 1.25;
+  --text-3xl: 1.875rem;
+  --text-3xl--line-height: 1.2;
+}
+
 :root {
   --color-primary: #0066CC;
   --color-primary-hover: #0052A3;
@@ -60,19 +82,37 @@
   }
 }
 
+@media (max-width: 639px) {
+  @layer base {
+    input:not([type="checkbox"]):not([type="radio"]):not([type="color"]):not([type="range"]),
+    select,
+    textarea {
+      font-size: 16px;
+    }
+  }
+}
+
 * {
   box-sizing: border-box;
+}
+
+html {
+  font-size: 16px;
+  -webkit-text-size-adjust: 100%;
 }
 
 body {
   margin: 0;
   padding: 0;
-  font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", system-ui, Roboto, "Helvetica Neue", Arial, sans-serif;
+  font-size: 1rem;
+  line-height: 1.5;
   color: var(--color-text-primary);
   background-color: #FFFFFF;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   min-height: 100vh;
+  overflow-x: hidden;
 }
 
 @media (min-width: 640px) {
@@ -89,17 +129,26 @@ body {
 .idp-border-primary { border-color: var(--color-primary); }
 .idp-accent { accent-color: var(--color-primary); }
 
-/* BrandID Form Input (44px height, 4px radius, double-ring focus) */
+/* BrandID Form Input (44px height, 16px mobile font to prevent iOS zoom) */
 .idp-input {
   width: 100%;
+  min-height: 44px;
   height: 44px;
   padding: 0 12px;
-  font-size: 15px;
+  font-family: inherit;
+  font-size: 16px;
   color: var(--color-text-primary);
   background-color: #FFFFFF;
   border: 1px solid var(--color-border);
-  border-radius: 4px;
+  border-radius: 6px;
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+@media (min-width: 640px) {
+  .idp-input {
+    font-size: 15px;
+    border-radius: 4px;
+  }
 }
 
 .idp-input:focus {
@@ -116,13 +165,15 @@ body {
 /* Custom Accessible Select Dropdown matching 44px input spec */
 .idp-select {
   width: 100%;
+  min-height: 44px;
   height: 44px;
   padding: 0 38px 0 12px;
-  font-size: 15px;
+  font-family: inherit;
+  font-size: 16px;
   color: var(--color-text-primary);
   background-color: #FFFFFF;
   border: 1px solid var(--color-border);
-  border-radius: 4px;
+  border-radius: 6px;
   appearance: none;
   -webkit-appearance: none;
   -moz-appearance: none;
@@ -134,28 +185,44 @@ body {
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 
+@media (min-width: 640px) {
+  .idp-select {
+    font-size: 15px;
+    border-radius: 4px;
+  }
+}
+
 .idp-select:focus {
   outline: none;
   border-color: var(--color-primary);
   box-shadow: 0 0 0 3px var(--color-focus-ring);
 }
 
-/* BrandID Pill Button (9999px radius) */
+/* BrandID Pill Button (9999px radius, 44px+ touch target) */
 .idp-pill-btn {
   background-color: var(--color-primary);
   color: #FFFFFF;
-  font-size: 15px;
+  font-family: inherit;
+  font-size: 16px;
   font-weight: 600;
   border: 1.5px solid transparent;
   border-radius: 9999px;
-  padding: 10px 32px;
-  min-height: 42px;
+  padding: 11px 28px;
+  min-height: 46px;
   cursor: pointer;
   transition: background-color 0.15s ease, transform 0.1s ease, opacity 0.15s ease;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 8px;
+}
+
+@media (min-width: 640px) {
+  .idp-pill-btn {
+    font-size: 15px;
+    padding: 10px 32px;
+    min-height: 42px;
+  }
 }
 
 .idp-pill-btn:hover:not(:disabled) {
@@ -175,18 +242,27 @@ body {
 .idp-pill-outline {
   background-color: #FFFFFF;
   color: var(--color-primary);
-  font-size: 15px;
+  font-family: inherit;
+  font-size: 16px;
   font-weight: 600;
   border: 1.5px solid var(--color-primary);
   border-radius: 9999px;
-  padding: 10px 28px;
-  min-height: 42px;
+  padding: 11px 24px;
+  min-height: 46px;
   cursor: pointer;
   transition: background-color 0.15s ease, transform 0.1s ease;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 8px;
+}
+
+@media (min-width: 640px) {
+  .idp-pill-outline {
+    font-size: 15px;
+    padding: 10px 28px;
+    min-height: 42px;
+  }
 }
 
 .idp-pill-outline:hover:not(:disabled) {
@@ -212,16 +288,28 @@ body {
 .sp-btn {
   background-color: var(--color-sp-primary);
   color: #FFFFFF;
-  font-size: 14px;
+  font-family: inherit;
+  font-size: 15px;
   font-weight: 600;
   border: none;
-  border-radius: 4px;
-  padding: 10px 20px;
+  border-radius: 6px;
+  padding: 11px 20px;
+  min-height: 44px;
   cursor: pointer;
   transition: background-color 0.15s ease;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 6px;
+}
+
+@media (min-width: 640px) {
+  .sp-btn {
+    font-size: 14px;
+    border-radius: 4px;
+    padding: 10px 20px;
+    min-height: 40px;
+  }
 }
 
 .sp-btn:hover:not(:disabled) {
@@ -236,14 +324,25 @@ body {
 /* Legacy helpers retained for AdminDashboard & Bio Data forms */
 .proto-input {
   width: 100%;
-  height: 40px;
+  min-height: 44px;
+  height: 44px;
   padding: 0 11px;
-  font-size: 13.5px;
+  font-family: inherit;
+  font-size: 16px;
   color: var(--color-text-primary);
   background-color: #FFFFFF;
   border: 1px solid #CBD5E1;
-  border-radius: 4px;
+  border-radius: 6px;
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+@media (min-width: 640px) {
+  .proto-input {
+    min-height: 40px;
+    height: 40px;
+    font-size: 13.5px;
+    border-radius: 4px;
+  }
 }
 
 .proto-input:focus {
@@ -255,17 +354,26 @@ body {
 .proto-pill-btn {
   background-color: var(--color-primary);
   color: #FFFFFF;
-  font-size: 13px;
+  font-size: 15px;
   font-weight: 600;
   border: none;
   border-radius: 9999px;
-  padding: 8px 22px;
+  padding: 10px 22px;
+  min-height: 44px;
   cursor: pointer;
   transition: background-color 0.15s ease, transform 0.1s ease, opacity 0.15s ease;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 6px;
+}
+
+@media (min-width: 640px) {
+  .proto-pill-btn {
+    font-size: 13px;
+    padding: 8px 22px;
+    min-height: 36px;
+  }
 }
 
 .proto-pill-btn:hover:not(:disabled) {
@@ -306,7 +414,13 @@ body {
 }
 
 .font-admin-display {
-  font-family: 'Plus Jakarta Sans', sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", system-ui, Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+
+@media (min-width: 768px) {
+  .font-admin-display {
+    font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, system-ui, Roboto, sans-serif;
+  }
 }
 
 .tabular-nums {

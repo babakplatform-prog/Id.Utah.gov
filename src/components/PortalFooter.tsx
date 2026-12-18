@@ -22,15 +22,15 @@ export const PortalFooter: React.FC<PortalFooterProps> = ({
   const displayOrg = orgName.trim() || `${displayBrand} Organization`;
 
   return (
-    <footer className="bg-[#4A4A4A] text-white mx-5 mb-6 sm:mx-0 sm:mb-0 px-5 py-7 sm:py-8 text-center mt-auto no-print">
+    <footer className="bg-[#4A4A4A] text-white w-full px-4 py-6 sm:px-5 sm:py-8 text-center mt-auto no-print">
       <div className="max-w-5xl mx-auto">
-        <div className="text-[26px] sm:text-[28px] font-extrabold tracking-[1px] leading-tight mb-1 uppercase">
+        <div className="text-[24px] sm:text-[28px] font-extrabold tracking-[0.8px] leading-tight mb-1 uppercase">
           {displayBrand.toUpperCase()}
         </div>
-        <div className="text-[13px] font-semibold mb-1">{displayTagline}</div>
-        <div className="text-[11px] opacity-90 mb-5">&copy; 2026 {displayOrg}</div>
+        <div className="text-[14px] sm:text-[13px] font-semibold mb-1">{displayTagline}</div>
+        <div className="text-xs opacity-90 mb-4 sm:mb-5">&copy; 2026 {displayOrg}</div>
 
-        <nav className="flex flex-wrap justify-center items-center gap-x-3 gap-y-2 text-[12px]" aria-label="Footer links">
+        <nav className="flex flex-wrap justify-center items-center gap-x-3 gap-y-2.5 text-[13px] sm:text-xs" aria-label="Footer links">
           <button
             type="button"
             onClick={() => onNavigateIdp('step1')}

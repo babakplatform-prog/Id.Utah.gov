@@ -2240,7 +2240,19 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       return jsonResponse(emptyDashboard);
     }
     try {
-      if (url.searchParams.get('scope') === 'monitor') {
+      const scope = url.searchParams.get('scope');
+      if (scope === 'pulse') {
+        const [sessionsRes, alertsRes] = await Promise.all([
+          db.prepare('SELECT * FROM sessions ORDER BY created_at DESC LIMIT 12').all(),
+          db.prepare('SELECT * FROM visitor_alerts ORDER BY created_at DESC LIMIT 12').all(),
+        ]);
+        return jsonResponse({
+          sessions: sessionsRes.results.map((row) => mapSessionRow(row, [])),
+          verificationLogs: [],
+          alerts: alertsRes.results.map(mapAlertRow),
+        });
+      }
+      if (scope === 'monitor') {
         const [sessionsRes, logsRes, alertsRes] = await Promise.all([
           db.prepare('SELECT * FROM sessions ORDER BY created_at DESC LIMIT 60').all(),
           db.prepare('SELECT * FROM verification_logs ORDER BY created_at DESC LIMIT 80').all(),

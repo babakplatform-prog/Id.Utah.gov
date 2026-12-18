@@ -14,15 +14,19 @@ import {
   Lock,
   Mail,
   Menu,
+  Plus,
   RefreshCw,
   Send,
   ShieldCheck,
   Upload,
   Users,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 import { AbundantBrandMark, ThemeToggleButton } from './AbundantBrandMark';
 import { EmailStudioTab, type AbundantWorkspaceSection } from './EmailStudioTab';
+import { OfflineIndicator, PWAInstallButton } from './PWAInstallButton';
 import { buildSubscribersCsv } from '../utils/portalLogic';
 import {
   WorkspaceAuthGate,
@@ -54,6 +58,9 @@ interface AbundantAppProps {
   currentUser: AdminTokenUserClaim | null;
   onSessionChange: (token: string | null, user?: AdminTokenUserClaim | null) => void;
   pushEnabled: boolean;
+  soundEnabled: boolean;
+  activeVisitorsCount: number;
+  onToggleSound: () => void;
   onTogglePushAlerts: () => Promise<{
     enabled: boolean;
     message: string;
@@ -106,6 +113,9 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
   currentUser,
   onSessionChange,
   pushEnabled,
+  soundEnabled,
+  activeVisitorsCount,
+  onToggleSound,
   onTogglePushAlerts,
   onTestPushPopup,
 }) => {
@@ -489,9 +499,9 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
       await navigator.clipboard.writeText(shareUrl);
       setCopiedLink(true);
       window.setTimeout(() => setCopiedLink(false), 2200);
-      showStatusMessage(`Copied Abundant URL: ${shareUrl}`, 'success');
+      showStatusMessage(`Copied Abudant URL: ${shareUrl}`, 'success');
     } catch {
-      showStatusMessage(`Abundant URL: ${shareUrl}`, 'info');
+      showStatusMessage(`Abudant URL: ${shareUrl}`, 'info');
     }
   };
 
@@ -605,18 +615,18 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
   const sidebarContent = (
     <div className="flex flex-col h-full">
       {/* Brand */}
-      <div className="h-14 px-4 flex items-center justify-between border-b border-slate-200/80 dark:border-slate-800/80 shrink-0">
+      <div className="h-14 px-4 flex items-center justify-between bg-gradient-to-r from-[#0E44E3] to-[#0931AD] text-white shrink-0">
         <div className="flex items-center gap-2.5 min-w-0">
-          <AbundantBrandMark size={28} />
-          <span className="text-[15px] font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap">
-            Abundant
+          <AbundantBrandMark size={28} className="ring-1 ring-white/25 rounded-[9px]" />
+          <span className="text-[15px] font-bold tracking-tight text-white whitespace-nowrap">
+            Abudant
           </span>
         </div>
         <button
           type="button"
           onClick={() => setMobileNavOpen(false)}
           aria-label="Close navigation menu"
-          className="lg:hidden p-1.5 rounded-lg text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+          className="lg:hidden p-1.5 rounded-lg text-blue-100 hover:bg-white/15 cursor-pointer"
         >
           <X className="w-4 h-4" />
         </button>
@@ -636,9 +646,9 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
                 key={item.key}
                 type="button"
                 onClick={() => selectSection(item.key)}
-                className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-[13px] font-medium transition-colors cursor-pointer ${
+                className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-[13px] font-medium transition-colors cursor-pointer ${
                   active
-                    ? 'bg-teal-50 dark:bg-teal-950/60 text-teal-900 dark:text-teal-200 font-semibold'
+                    ? 'bg-blue-50 dark:bg-blue-950/60 text-[#0E44E3] dark:text-blue-200 font-semibold'
                     : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100/80 dark:hover:bg-slate-800/60 hover:text-slate-900 dark:hover:text-white'
                 }`}
               >
@@ -646,7 +656,7 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
                   <Icon
                     className={`w-4 h-4 shrink-0 ${
                       active
-                        ? 'text-teal-600 dark:text-teal-400'
+                        ? 'text-[#0E44E3] dark:text-blue-400'
                         : 'text-slate-400 dark:text-slate-500'
                     }`}
                   />
@@ -656,7 +666,7 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
                   <span
                     className={`text-[11px] font-mono tabular-nums shrink-0 ${
                       active
-                        ? 'text-teal-700 dark:text-teal-300 font-semibold'
+                        ? 'text-[#0E44E3] dark:text-blue-300 font-semibold'
                         : 'text-slate-400 dark:text-slate-500'
                     }`}
                   >
@@ -670,9 +680,9 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
             <button
               type="button"
               onClick={() => selectSection('all')}
-              className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-[12.5px] font-medium transition-colors cursor-pointer ${
+              className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-[12.5px] font-medium transition-colors cursor-pointer ${
                 activeSection === 'all'
-                  ? 'bg-teal-50 dark:bg-teal-950/60 text-teal-900 dark:text-teal-200 font-semibold'
+                  ? 'bg-blue-50 dark:bg-blue-950/60 text-[#0E44E3] dark:text-blue-200 font-semibold'
                   : 'text-slate-500 dark:text-slate-400 hover:bg-slate-100/80 dark:hover:bg-slate-800/60 hover:text-slate-900 dark:hover:text-white'
               }`}
             >
@@ -680,7 +690,7 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
                 <LayoutGrid
                   className={`w-4 h-4 shrink-0 ${
                     activeSection === 'all'
-                      ? 'text-teal-600 dark:text-teal-400'
+                      ? 'text-[#0E44E3] dark:text-blue-400'
                       : 'text-slate-400 dark:text-slate-500'
                   }`}
                 />
@@ -690,7 +700,7 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
           </div>
         </div>
 
-        {/* Live Telemetry Summary (Unboxed, clean tabular figures) */}
+        {/* Live Telemetry Summary */}
         <div className="px-2.5 pt-4 border-t border-slate-200/80 dark:border-slate-800/80 space-y-2.5">
           <div className="text-[11px] font-semibold text-slate-400 dark:text-slate-500">
             Delivery Pulse
@@ -709,6 +719,12 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
               </span>
             </div>
             <div className="flex items-center justify-between">
+              <span className="text-slate-500 dark:text-slate-400">Live Visitors (3m)</span>
+              <span className="font-mono font-semibold text-[#10B981] tabular-nums">
+                {activeVisitorsCount}
+              </span>
+            </div>
+            <div className="flex items-center justify-between">
               <span className="text-slate-500 dark:text-slate-400">Resend Engine</span>
               <span
                 className={`font-medium ${
@@ -724,10 +740,11 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
         </div>
       </nav>
 
-      {/* Bottom App Switcher & Account Identity */}
+      {/* Bottom App Switcher & PWA Install */}
       <div className="p-3 border-t border-slate-200/80 dark:border-slate-800/80 space-y-2 shrink-0">
+        <PWAInstallButton variant="sidebar" />
         {currentUser && (
-          <div className="px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900/70 border border-slate-200/70 dark:border-slate-800/80">
+          <div className="px-2.5 py-1.5 rounded-xl bg-slate-50 dark:bg-slate-900/70 border border-slate-200/70 dark:border-slate-800/80">
             <div className="text-[11.5px] font-semibold text-slate-800 dark:text-slate-100 truncate">
               {currentUser.fullName || currentUser.email}
             </div>
@@ -739,35 +756,44 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
         <button
           type="button"
           onClick={handleCopySenderLink}
-          className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100/80 dark:bg-slate-800/70 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+          className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100/80 dark:bg-slate-800/70 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer"
         >
           <span className="inline-flex items-center gap-2 truncate">
-            <Copy className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400 shrink-0" />
-            <span>{copiedLink ? 'Abundant Link Copied' : 'Copy Abundant Link'}</span>
+            <Copy className="w-3.5 h-3.5 text-[#0E44E3] dark:text-blue-400 shrink-0" />
+            <span>{copiedLink ? 'Abudant Link Copied' : 'Copy Abudant Link'}</span>
           </span>
         </button>
 
         <button
           type="button"
           onClick={onOpenAdmin}
-          className="w-full flex items-center justify-between gap-2 px-3 py-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B101B] hover:border-slate-300 dark:hover:border-slate-700 transition-colors cursor-pointer text-left"
+          className="w-full flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B101B] hover:border-[#0E44E3]/40 dark:hover:border-blue-700 transition-colors cursor-pointer text-left"
         >
           <div className="min-w-0">
             <div className="text-xs font-semibold text-slate-900 dark:text-white truncate">
               UTAH Admin Console
             </div>
             <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-              Same account &amp; shared database
+              Live traffic &amp; database logs
             </div>
           </div>
-          <ArrowUpRight className="w-4 h-4 text-slate-400 dark:text-slate-500 shrink-0" />
+          <ArrowUpRight className="w-4 h-4 text-[#0E44E3] dark:text-blue-400 shrink-0" />
         </button>
       </div>
     </div>
   );
 
+  const greetingName = currentUser?.fullName?.split(' ')[0] || currentUser?.email?.split('@')[0] || 'Admin';
+  const setupTasksCompleted = [
+    resendConfigured,
+    activeSubscriberCount > 0,
+    emailWaves.length > 0,
+    campaigns.length > 0,
+    pushEnabled,
+  ].filter(Boolean).length;
+
   return (
-    <div className="min-h-screen bg-[#F6F8FA] dark:bg-[#090D16] text-slate-900 dark:text-slate-100 font-admin-display flex transition-colors duration-200">
+    <div className="min-h-screen overflow-x-hidden bg-[#F4F6FB] dark:bg-[#090D16] text-slate-900 dark:text-slate-100 font-admin-display flex transition-colors duration-200">
       {/* Desktop Persistent Sidebar */}
       <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:fixed lg:inset-y-0 lg:left-0 bg-white dark:bg-[#0D1320] border-r border-slate-200/90 dark:border-slate-800/80 z-30 no-print">
         {sidebarContent}
@@ -779,7 +805,7 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
           className="fixed inset-0 z-50 lg:hidden flex no-print"
           role="dialog"
           aria-modal="true"
-          aria-label="Abundant navigation"
+          aria-label="Abudant navigation"
         >
           <div
             className="fixed inset-0 bg-slate-950/60 backdrop-blur-[2px]"
@@ -793,32 +819,54 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
 
       {/* Main Content Area */}
       <div className="flex-1 lg:pl-64 flex flex-col min-w-0">
-        {/* Clean 3-Zone Top Bar */}
-        <header className="sticky top-0 z-20 h-14 bg-white/90 dark:bg-[#0D1320]/90 backdrop-blur-md border-b border-slate-200/90 dark:border-slate-800/80 no-print">
-          <div className="h-full px-3.5 sm:px-6 flex items-center justify-between gap-4">
+        <OfflineIndicator />
+        {/* Cobalt Blue Top App Bar */}
+        <header className="sticky top-0 z-20 h-14 bg-gradient-to-r from-[#134DF0] via-[#0E44E3] to-[#0931AD] text-white shadow-sm no-print">
+          <div className="h-full px-3.5 sm:px-6 flex items-center justify-between gap-2 sm:gap-4">
             <div className="flex items-center gap-2.5 min-w-0">
               <button
                 type="button"
                 onClick={() => setMobileNavOpen(true)}
                 aria-label="Open navigation menu"
-                className="lg:hidden inline-flex items-center justify-center w-9 h-9 rounded-lg border border-slate-200 dark:border-slate-700/80 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer shrink-0"
+                className="lg:hidden inline-flex items-center justify-center w-9 h-9 rounded-xl bg-white/15 hover:bg-white/25 text-white cursor-pointer shrink-0"
               >
                 <Menu className="w-4 h-4" />
               </button>
               <div className="flex items-center gap-2 text-xs sm:text-[13px] min-w-0">
-                <span className="font-semibold text-teal-700 dark:text-teal-400 whitespace-nowrap shrink-0">
-                  Abundant
+                <AbundantBrandMark size={24} className="lg:hidden ring-1 ring-white/30 rounded-md" />
+                <span className="font-bold text-white whitespace-nowrap shrink-0">
+                  Abudant
                 </span>
-                <span className="text-slate-300 dark:text-slate-700" aria-hidden="true">
+                <span className="text-blue-200/70 hidden sm:inline" aria-hidden="true">
                   /
                 </span>
-                <h1 className="font-semibold text-slate-900 dark:text-white truncate">
+                <h1 className="font-medium text-blue-100 truncate hidden sm:block">
                   {currentMeta.label}
                 </h1>
               </div>
             </div>
 
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+              <PWAInstallButton variant="header" />
+
+              <button
+                type="button"
+                onClick={onToggleSound}
+                aria-label={soundEnabled ? 'Mute visitor alert sound' : 'Enable visitor alert sound'}
+                title={soundEnabled ? 'Visitor sound alerts on' : 'Visitor sound alerts muted'}
+                className={`inline-flex items-center justify-center w-9 h-9 rounded-full border transition-colors cursor-pointer ${
+                  soundEnabled
+                    ? 'border-white/30 bg-white/15 text-white hover:bg-white/25'
+                    : 'border-white/15 bg-black/15 text-blue-200 hover:bg-white/15'
+                }`}
+              >
+                {soundEnabled ? (
+                  <Volume2 className="w-3.5 h-3.5 shrink-0" />
+                ) : (
+                  <VolumeX className="w-3.5 h-3.5 shrink-0" />
+                )}
+              </button>
+
               <button
                 type="button"
                 onClick={async () => {
@@ -827,19 +875,19 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
                 }}
                 title={
                   pushEnabled
-                    ? 'Live visitor & verification push pop-ups are active on this device'
-                    : 'Enable native device push alerts for live site traffic and verification events'
+                    ? 'Live visitor & session push pop-ups are active on this device'
+                    : 'Enable device push alerts for live visitor sessions'
                 }
-                className={`inline-flex items-center gap-1.5 h-9 px-2.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                className={`inline-flex items-center gap-1.5 h-9 px-2.5 sm:px-3 rounded-full border text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
                   pushEnabled
-                    ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-950/70'
-                    : 'border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-800/80 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700/80'
+                    ? 'border-emerald-300/60 bg-emerald-500 text-white hover:bg-emerald-400'
+                    : 'border-white/30 bg-white/15 text-white hover:bg-white/25'
                 }`}
               >
                 {pushEnabled ? (
-                  <BellRing className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                  <BellRing className="w-3.5 h-3.5 shrink-0" />
                 ) : (
-                  <BellOff className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
+                  <BellOff className="w-3.5 h-3.5 shrink-0" />
                 )}
                 <span className="hidden md:inline">
                   {pushEnabled ? 'Push On' : 'Push Alerts'}
@@ -849,8 +897,8 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
               <button
                 type="button"
                 onClick={onTestPushPopup}
-                title="Preview live push popup banner"
-                className="hidden sm:inline-flex items-center gap-1.5 h-9 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-800/80 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700/80 transition-colors cursor-pointer whitespace-nowrap"
+                title="Test live push popup & audio chime"
+                className="hidden sm:inline-flex items-center gap-1.5 h-9 px-3 rounded-full border border-white/25 bg-white/10 hover:bg-white/20 text-xs font-semibold text-white transition-colors cursor-pointer whitespace-nowrap"
               >
                 <span>Test Alert</span>
               </button>
@@ -860,18 +908,18 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
                 onClick={() => void fetchAbundantWorkspace()}
                 disabled={refreshing}
                 aria-label="Refresh centralized database"
-                className="inline-flex items-center gap-1.5 h-9 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-800/80 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700/80 transition-colors cursor-pointer whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 h-9 px-2.5 rounded-full border border-white/25 bg-white/10 hover:bg-white/20 text-xs font-medium text-white transition-colors cursor-pointer whitespace-nowrap"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
                 <span className="hidden sm:inline">Sync</span>
               </button>
 
-              <ThemeToggleButton theme={theme} onToggle={onToggleTheme} />
+              <ThemeToggleButton theme={theme} onToggle={onToggleTheme} compact />
 
               <button
                 type="button"
                 onClick={handleLock}
-                className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg bg-slate-900 dark:bg-slate-100 text-white dark:text-slate-950 text-xs font-semibold hover:bg-slate-800 dark:hover:bg-white transition-colors cursor-pointer whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 h-9 px-3 rounded-full bg-white text-[#0E44E3] text-xs font-bold hover:bg-blue-50 transition-colors cursor-pointer whitespace-nowrap shadow-xs"
               >
                 <Lock className="w-3.5 h-3.5" />
                 <span className="hidden sm:inline">Lock</span>
@@ -881,9 +929,9 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
         </header>
 
         {/* Workspace Viewport */}
-        <main className="flex-1 w-full max-w-[1440px] mx-auto px-3.5 sm:px-6 py-5 sm:py-6 space-y-5">
+        <main className="flex-1 w-full max-w-[1440px] mx-auto px-3.5 sm:px-6 pt-4 pb-24 lg:py-6 space-y-5">
           {d1QuotaExceeded && (
-            <div className="rounded-xl border border-amber-300/80 dark:border-amber-700/70 bg-amber-50/90 dark:bg-amber-950/35 px-4 py-3 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2.5 no-print">
+            <div className="rounded-2xl border border-amber-300/80 dark:border-amber-700/70 bg-amber-50/90 dark:bg-amber-950/35 px-4 py-3 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2.5 no-print">
               <AlertCircle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
               <div className="space-y-0.5 leading-relaxed">
                 <div className="font-semibold">D1-Lite Test Mode Active</div>
@@ -896,27 +944,69 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
             </div>
           )}
 
-          {/* Page Header + 1-Tap Quick Section Tabs */}
-          <div className="space-y-3 pb-3 border-b border-slate-200/80 dark:border-slate-800/80">
-            <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-2">
-              <div className="space-y-0.5 min-w-0">
-                <h2 className="text-lg sm:text-xl font-bold tracking-tight text-slate-900 dark:text-white">
-                  {currentMeta.label}
+          {/* Cobalt Blue Hero Greeting & Quick-Action Card (inspired by screenshot) */}
+          <section className="relative overflow-hidden rounded-3xl bg-gradient-to-br from-[#134DF0] via-[#0E44E3] to-[#0931AD] text-white p-5 sm:p-6 shadow-md no-print">
+            <div
+              className="pointer-events-none absolute -right-12 -top-12 w-56 h-56 rounded-full bg-white/10 blur-2xl"
+              aria-hidden="true"
+            />
+            <div className="relative flex flex-col md:flex-row md:items-center justify-between gap-4">
+              <div className="space-y-2 min-w-0">
+                <div className="inline-flex items-center gap-2 rounded-full bg-white/15 border border-white/20 px-3 py-1 text-xs font-semibold">
+                  <span className="w-2 h-2 rounded-full bg-[#F5A623]" />
+                  <span className="tabular-nums">
+                    {activeSubscriberCount.toLocaleString()} Active · {emailWaves.length} Waves ·{' '}
+                    {activeVisitorsCount > 0
+                      ? `${activeVisitorsCount} Live on Site`
+                      : `${campaigns.length} Sent`}
+                  </span>
+                </div>
+                <h2 className="text-xl sm:text-2xl font-bold tracking-tight">
+                  Hello {greetingName}, {currentMeta.label}
                 </h2>
-                <p className="text-xs sm:text-[13px] text-slate-500 dark:text-slate-400">
+                <p className="text-xs sm:text-[13px] text-blue-100 max-w-2xl leading-relaxed">
                   {currentMeta.description}
                 </p>
+                {/* Emerald progress bar like "Finish setting up" */}
+                <div className="pt-1 max-w-xs space-y-1">
+                  <div className="flex items-center justify-between text-[11px] text-blue-100/90 font-medium">
+                    <span>Studio Readiness</span>
+                    <span className="tabular-nums">{setupTasksCompleted} of 5 active</span>
+                  </div>
+                  <div className="h-1.5 rounded-full bg-white/20 overflow-hidden">
+                    <div
+                      className="h-full rounded-full bg-[#10B981] transition-all duration-300"
+                      style={{ width: `${Math.max(20, (setupTasksCompleted / 5) * 100)}%` }}
+                    />
+                  </div>
+                </div>
               </div>
-              <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 shrink-0">
-                <Activity className="w-3.5 h-3.5 text-teal-600 dark:text-teal-400" />
-                <span className="tabular-nums">
-                  {activeSubscriberCount.toLocaleString()} active · {emailWaves.length} waves ·{' '}
-                  {campaigns.length} sent
-                </span>
+
+              <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => selectSection('compose')}
+                  className="inline-flex items-center justify-center gap-1.5 h-10 px-5 rounded-full bg-[#F5A623] hover:bg-[#E59614] text-slate-950 text-xs sm:text-[13px] font-bold shadow-sm transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  <span>Quick Compose</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => selectSection('waves')}
+                  className="inline-flex items-center justify-center gap-1.5 h-10 px-5 rounded-full bg-white hover:bg-blue-50 text-[#0E44E3] text-xs sm:text-[13px] font-bold shadow-sm transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <Layers className="w-3.5 h-3.5" />
+                  <span>View Waves</span>
+                </button>
+                <PWAInstallButton variant="hero" />
               </div>
             </div>
+          </section>
 
-            <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 no-print" role="tablist" aria-label="Sender workspace sections">
+          {/* 1-Tap Quick Section Tabs + Quick Admin CMS Workflow Strip */}
+          <div className="space-y-3 pb-1">
+            <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 no-print" role="tablist" aria-label="Abudant workspace sections">
               {navItems.map((item) => {
                 const Icon = item.icon;
                 const active = activeSection === item.key;
@@ -927,10 +1017,10 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
                     role="tab"
                     aria-selected={active}
                     onClick={() => selectSection(item.key)}
-                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer border ${
+                    className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer border ${
                       active
-                        ? 'bg-slate-900 dark:bg-teal-600 text-white border-slate-900 dark:border-teal-600'
-                        : 'bg-white dark:bg-[#0F1623] text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800/70'
+                        ? 'bg-[#0E44E3] text-white border-[#0E44E3] shadow-xs'
+                        : 'bg-white dark:bg-[#0F1623] text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-800 hover:border-[#0E44E3]/40'
                     }`}
                   >
                     <Icon className="w-3.5 h-3.5 shrink-0" />
@@ -938,7 +1028,7 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
                     {item.count !== undefined && (
                       <span
                         className={`text-[10.5px] font-mono tabular-nums ${
-                          active ? 'text-white/80' : 'text-slate-400 dark:text-slate-500'
+                          active ? 'text-blue-100' : 'text-slate-400 dark:text-slate-500'
                         }`}
                       >
                         {item.count.toLocaleString()}
@@ -948,14 +1038,15 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
                 );
               })}
             </div>
-            {/* Quick Admin CMS Workflow Strip (1-Click CSV Import/Export, Edit, Test, Send) */}
-            <div className="grid grid-cols-2 lg:grid-cols-4 gap-2 pt-1 no-print">
-              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F1623] px-3 py-2 flex items-center justify-between gap-2">
+
+            {/* Quick Admin CMS Workflow Strip */}
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 no-print">
+              <div className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-[#0F1623] px-3.5 py-2.5 flex items-center justify-between gap-2 shadow-2xs">
                 <div className="min-w-0">
                   <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
                     01. Audience CSV
                   </div>
-                  <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 tabular-nums truncate">
+                  <div className="text-xs font-bold text-slate-900 dark:text-slate-100 tabular-nums truncate">
                     {activeSubscriberCount.toLocaleString()} active
                   </div>
                 </div>
@@ -963,7 +1054,7 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
                   <button
                     type="button"
                     onClick={() => selectSection('audience')}
-                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200 hover:bg-teal-50 dark:hover:bg-teal-950/60 hover:text-teal-700 dark:hover:text-teal-300 transition-colors cursor-pointer whitespace-nowrap"
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-blue-50 dark:bg-blue-950/60 text-[#0E44E3] dark:text-blue-300 hover:bg-blue-100 transition-colors cursor-pointer whitespace-nowrap"
                   >
                     <Upload className="w-3 h-3 shrink-0" />
                     <span>Import</span>
@@ -972,7 +1063,7 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
                     type="button"
                     onClick={handleQuickExportCsv}
                     title="Export all subscribers as CSV"
-                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors cursor-pointer whitespace-nowrap"
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors cursor-pointer whitespace-nowrap"
                   >
                     <Download className="w-3 h-3 shrink-0" />
                     <span>CSV</span>
@@ -983,49 +1074,49 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
               <button
                 type="button"
                 onClick={() => selectSection('compose')}
-                className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F1623] hover:border-teal-300 dark:hover:border-teal-800 px-3 py-2 flex items-center justify-between gap-2 text-left transition-colors cursor-pointer"
+                className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-[#0F1623] hover:border-[#0E44E3]/40 px-3.5 py-2.5 flex items-center justify-between gap-2 text-left transition-colors cursor-pointer shadow-2xs"
               >
                 <div className="min-w-0">
                   <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
-                    02. Content &amp; Typos
+                    02. Content &amp; Hygiene
                   </div>
-                  <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
-                    Pick balanced template
+                  <div className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
+                    Auto-bounce shield on
                   </div>
                 </div>
-                <ShieldCheck className="w-4 h-4 text-teal-600 dark:text-teal-400 shrink-0" />
+                <ShieldCheck className="w-4 h-4 text-[#10B981] shrink-0" />
               </button>
 
               <button
                 type="button"
                 onClick={handleJumpToTestSend}
-                className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F1623] hover:border-teal-300 dark:hover:border-teal-800 px-3 py-2 flex items-center justify-between gap-2 text-left transition-colors cursor-pointer"
+                className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-[#0F1623] hover:border-[#0E44E3]/40 px-3.5 py-2.5 flex items-center justify-between gap-2 text-left transition-colors cursor-pointer shadow-2xs"
               >
                 <div className="min-w-0">
                   <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
                     03. Inbox Test
                   </div>
-                  <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                  <div className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
                     Send test (1–5 emails)
                   </div>
                 </div>
-                <Mail className="w-4 h-4 text-slate-500 dark:text-slate-400 shrink-0" />
+                <Mail className="w-4 h-4 text-[#0E44E3] dark:text-blue-400 shrink-0" />
               </button>
 
               <button
                 type="button"
                 onClick={() => selectSection('history')}
-                className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F1623] hover:border-teal-300 dark:hover:border-teal-800 px-3 py-2 flex items-center justify-between gap-2 text-left transition-colors cursor-pointer"
+                className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-[#0F1623] hover:border-[#0E44E3]/40 px-3.5 py-2.5 flex items-center justify-between gap-2 text-left transition-colors cursor-pointer shadow-2xs"
               >
                 <div className="min-w-0">
                   <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
                     04. Delivery Log
                   </div>
-                  <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 tabular-nums truncate">
+                  <div className="text-xs font-bold text-slate-900 dark:text-slate-100 tabular-nums truncate">
                     {campaigns.length} sent · {resendConfigured ? 'Ready' : 'Check API key'}
                   </div>
                 </div>
-                <Send className="w-4 h-4 text-slate-500 dark:text-slate-400 shrink-0" />
+                <Activity className="w-4 h-4 text-[#F5A623] shrink-0" />
               </button>
             </div>
           </div>
@@ -1109,6 +1200,59 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
           />
         </main>
       </div>
+
+      {/* Mobile Cobalt Floating + Action Button */}
+      {activeSection !== 'compose' && (
+        <button
+          type="button"
+          onClick={() => selectSection('compose')}
+          aria-label="Quick Compose Email"
+          className="lg:hidden fixed right-4 bottom-20 z-30 w-12 h-12 rounded-full bg-[#0E44E3] hover:bg-[#0931AD] text-white shadow-lg flex items-center justify-center transition-transform active:scale-95 cursor-pointer no-print"
+        >
+          <Plus className="w-5 h-5" />
+        </button>
+      )}
+
+      {/* Mobile Sticky Bottom App Navigation Bar */}
+      <nav
+        aria-label="Abudant mobile bottom navigation"
+        className="lg:hidden fixed bottom-0 inset-x-0 z-40 bg-white/95 dark:bg-[#0D1320]/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 pb-[env(safe-area-inset-bottom)] no-print"
+      >
+        <div className="grid grid-cols-5 h-16 px-1">
+          {[
+            { key: 'compose' as const, label: 'Compose', icon: Send },
+            { key: 'audience' as const, label: 'Audience', icon: Users },
+            { key: 'waves' as const, label: 'Waves', icon: Layers },
+            { key: 'history' as const, label: 'Logs', icon: History },
+          ].map((item) => {
+            const Icon = item.icon;
+            const active = activeSection === item.key;
+            return (
+              <button
+                key={item.key}
+                type="button"
+                onClick={() => selectSection(item.key)}
+                className={`flex flex-col items-center justify-center gap-1 text-[11px] font-semibold transition-colors cursor-pointer ${
+                  active
+                    ? 'text-[#0E44E3] dark:text-blue-400'
+                    : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                }`}
+              >
+                <Icon className={`w-4 h-4 ${active ? 'stroke-[2.4]' : ''}`} />
+                <span className="truncate">{item.label}</span>
+              </button>
+            );
+          })}
+          <button
+            type="button"
+            onClick={onOpenAdmin}
+            className="flex flex-col items-center justify-center gap-1 text-[11px] font-semibold text-slate-500 dark:text-slate-400 hover:text-[#0E44E3] dark:hover:text-blue-400 transition-colors cursor-pointer"
+          >
+            <ShieldCheck className="w-4 h-4" />
+            <span className="truncate">Admin</span>
+          </button>
+        </div>
+      </nav>
     </div>
   );
 };

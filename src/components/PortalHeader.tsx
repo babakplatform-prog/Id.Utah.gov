@@ -28,28 +28,28 @@ export const PortalHeader: React.FC<PortalHeaderProps> = ({
 
   return (
     <header className="w-full bg-white border-b border-[#E5E7EB] relative z-40 no-print">
-      <div className="max-w-5xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between">
+      <div className="max-w-5xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-2">
         {/* Left: BRAND | BrandID Lockup */}
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
           <button
             type="button"
             onClick={() => onNavigateIdp('step1')}
-            className="flex flex-col text-left leading-[1.1] focus:outline-none cursor-pointer"
+            className="flex flex-col text-left leading-[1.1] focus:outline-none cursor-pointer min-w-0"
           >
-            <span className="text-[20px] sm:text-[22px] font-extrabold tracking-[0.5px] idp-text-primary uppercase">
+            <span className="text-[19px] sm:text-[22px] font-extrabold tracking-[0.4px] idp-text-primary uppercase truncate">
               {displayBrand.toUpperCase()}
             </span>
-            <span className="text-[9px] sm:text-[10px] font-medium idp-text-primary">
+            <span className="text-[11px] sm:text-[11.5px] font-medium idp-text-primary truncate">
               {displaySubtitle}
             </span>
           </button>
 
-          <div className="w-[1px] h-7 bg-[#CCCCCC]" />
+          <div className="w-[1px] h-7 bg-[#CCCCCC] shrink-0" />
 
           <button
             type="button"
             onClick={() => onNavigateIdp('step1')}
-            className="inline-flex items-center gap-1.5 idp-bg-badge px-3 py-1 rounded-full font-bold text-[15px] sm:text-[16px] text-[#2B2B2B] focus:outline-none cursor-pointer"
+            className="inline-flex items-center gap-1.5 idp-bg-badge px-2.5 sm:px-3 py-1 rounded-full font-bold text-[14px] sm:text-[16px] text-[#2B2B2B] focus:outline-none cursor-pointer shrink-0 whitespace-nowrap"
           >
             <svg
               width="16"
@@ -73,14 +73,14 @@ export const PortalHeader: React.FC<PortalHeaderProps> = ({
           </button>
         </div>
 
-        {/* Right: Hamburger / Close Toggle Button */}
+        {/* Right: Hamburger / Close Toggle Button (44x44px touch target) */}
         <button
           type="button"
           id="idp-menu-btn"
           onClick={() => onToggleMenu()}
           aria-expanded={menuOpen}
           aria-label="Toggle main menu"
-          className="w-10 h-10 rounded-md border border-transparent hover:border-gray-200 flex items-center justify-center text-[#2B2B2B] focus:outline-none transition-colors cursor-pointer"
+          className="w-11 h-11 rounded-md border border-transparent hover:border-gray-200 flex items-center justify-center text-[#2B2B2B] focus:outline-none transition-colors cursor-pointer shrink-0"
         >
           {menuOpen ? (
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round">
