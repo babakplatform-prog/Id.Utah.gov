@@ -49,14 +49,16 @@ import {
   createDripCampaignD1,
   deleteEmailBlacklistEntryD1,
   deleteEmailWaveD1,
-  dispatchResendBatchD1,
+  dispatchMultiProviderBatchD1,
   ensureComplianceTablesD1,
   generateIdD1,
+  getConfiguredEmailProvidersD1,
   getResendUsage24hD1,
   getSubscriberAggregatesD1,
   getUnsubscribeSecretD1,
   handleResendWebhookRequestD1,
   handleUnsubscribeRequestD1,
+  hasAnyEmailProviderD1,
   importSubscribersBatchD1,
   listActiveSendableSubscribersD1,
   listCampaignsD1,
@@ -78,6 +80,11 @@ import {
   updateSubscriberStatusD1,
   upsertEmailWaveAndAddEmailsD1,
 } from '../_compliance';
+import {
+  buildMultiProviderQuotaStatus,
+  EMAIL_PROVIDER_META,
+  parsePreferredEmailRoute,
+} from '../../src/utils/emailProviders';
 import {
   ADMIN_RESET_CODE_TTL_MS,
   ADMIN_RESET_MAX_ATTEMPTS,
@@ -460,7 +467,7 @@ async function getAdminSettingsD1(db: D1Database): Promise<AdminSettings> {
     alertEmail: map.get('alertEmail') || 'alerts@loveportal.org',
     webhookUrl: map.get('webhookUrl') || '',
     externalDbApiKey: map.get('externalDbApiKey') || '',
-    emailAlertsEnabled: map.get('emailAlertsEnabled') !== 'false',
+    emailAlertsEnabled: map.get('emailAlertsEnabled') === 'true',
     soundAlertsEnabled: map.get('soundAlertsEnabled') !== 'false',
   };
 }
@@ -555,7 +562,7 @@ async function getAdminDashboardDataD1(db: D1Database, env: PagesEnv) {
     alertEmail: settingsMap.get('alertEmail') || 'alerts@loveportal.org',
     webhookUrl: settingsMap.get('webhookUrl') || '',
     externalDbApiKey: settingsMap.get('externalDbApiKey') || '',
-    emailAlertsEnabled: settingsMap.get('emailAlertsEnabled') !== 'false',
+    emailAlertsEnabled: settingsMap.get('emailAlertsEnabled') === 'true',
     soundAlertsEnabled: settingsMap.get('soundAlertsEnabled') !== 'false',
   };
   const portalConfig = sanitizePortalConfig({
@@ -594,7 +601,8 @@ async function getAdminDashboardDataD1(db: D1Database, env: PagesEnv) {
     newsletterSendLogs: [],
     dripCampaigns: [],
     emailWaves: [],
-    resendConfigured: Boolean(env.RESEND_API_KEY && env.RESEND_API_KEY.trim()),
+    resendConfigured: hasAnyEmailProviderD1(env),
+    configuredProviders: getConfiguredEmailProvidersD1(env),
     defaultFromEmail: REQUIRED_FROM_EMAIL,
     settings,
     portalConfig,
@@ -1020,10 +1028,18 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       ok: true,
       service: 'UTAH Portal (Cloudflare Pages)',
       databaseBound: Boolean(env.DB),
-      resendConfigured: Boolean(env.RESEND_API_KEY && env.RESEND_API_KEY.trim()),
+      resendConfigured: hasAnyEmailProviderD1(env),
+      configuredProviders: getConfiguredEmailProvidersD1(env),
       configuredSecrets: {
         ADMIN_ACCESS_CODE: Boolean(env.ADMIN_ACCESS_CODE && env.ADMIN_ACCESS_CODE.trim()),
         RESEND_API_KEY: Boolean(env.RESEND_API_KEY && env.RESEND_API_KEY.trim()),
+        BREVO_API_KEY: Boolean(env.BREVO_API_KEY && env.BREVO_API_KEY.trim()),
+        MAILJET_API_KEY: Boolean(
+          env.MAILJET_API_KEY &&
+            env.MAILJET_API_KEY.trim() &&
+            env.MAILJET_SECRET_KEY &&
+            env.MAILJET_SECRET_KEY.trim()
+        ),
         RESEND_WEBHOOK_SECRET: Boolean(
           env.RESEND_WEBHOOK_SECRET && env.RESEND_WEBHOOK_SECRET.trim()
         ),
@@ -2233,7 +2249,8 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       newsletterSendLogs: [],
       dripCampaigns: [],
       emailWaves: [],
-      resendConfigured: Boolean(env.RESEND_API_KEY && env.RESEND_API_KEY.trim()),
+      resendConfigured: hasAnyEmailProviderD1(env),
+      configuredProviders: getConfiguredEmailProvidersD1(env),
       defaultFromEmail: REQUIRED_FROM_EMAIL,
       portalConfig: DEFAULT_PORTAL_CONFIG,
       d1QuotaExceeded: true,
@@ -2502,7 +2519,8 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
   // GET /api/admin/newsletter
   if (method === 'GET' && subPath === 'admin/newsletter') {
     const baseMeta = {
-      resendConfigured: Boolean(env.RESEND_API_KEY && env.RESEND_API_KEY.trim()),
+      resendConfigured: hasAnyEmailProviderD1(env),
+      configuredProviders: getConfiguredEmailProvidersD1(env),
       webhookConfigured: Boolean(env.RESEND_WEBHOOK_SECRET && env.RESEND_WEBHOOK_SECRET.trim()),
       unsubscribeSecretConfigured: Boolean(env.UNSUBSCRIBE_SECRET && env.UNSUBSCRIBE_SECRET.trim()),
       defaultFromEmail: REQUIRED_FROM_EMAIL,
@@ -2520,7 +2538,16 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
         complained: 0,
       },
       tagCounts: [],
-      resendQuota: { sentLast24h: 0, alertEmailsLast24h: 0, totalLast24h: 0, dailyLimit: 100 },
+      resendQuota: buildMultiProviderQuotaStatus(
+        {},
+        0,
+        {
+          resendApiKey: env.RESEND_API_KEY,
+          brevoApiKey: env.BREVO_API_KEY,
+          mailjetApiKey: env.MAILJET_API_KEY,
+          mailjetSecretKey: env.MAILJET_SECRET_KEY,
+        }
+      ),
       campaigns: [],
       sendLogs: [],
       dripCampaigns: [],
@@ -2547,7 +2574,7 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       ] = await Promise.all([
         listSubscribersPaginatedD1(db, limitParam, offsetParam),
         getSubscriberAggregatesD1(db),
-        getResendUsage24hD1(db),
+        getResendUsage24hD1(db, env),
         listCampaignsD1(db),
         listSendLogsD1(db, 150),
         listDripCampaignsD1(db),
@@ -3447,6 +3474,7 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
     const audienceTag = String(body.audienceTag ?? '').trim().toLowerCase().slice(0, 64);
     const delayMs = Math.min(3000, Math.max(250, Number(body.batchDelayMs ?? 600) || 600));
     const rawTestInput = (body.testEmails ?? body.testEmail ?? '') as string | string[];
+    const providerRoute = parsePreferredEmailRoute(body.providerRoute ?? body.provider);
     return {
       mode,
       campaignType,
@@ -3462,17 +3490,17 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       audienceTag,
       delayMs,
       rawTestInput,
+      providerRoute,
     };
   };
 
   // POST /api/admin/newsletter/campaigns/prepare
   if (method === 'POST' && subPath === 'admin/newsletter/campaigns/prepare') {
-    const resendApiKey = (env.RESEND_API_KEY || '').trim();
-    if (!resendApiKey) {
+    if (!hasAnyEmailProviderD1(env)) {
       return jsonResponse(
         {
           error:
-            'RESEND_API_KEY is not active on this Cloudflare Pages deployment. Confirm it is saved under Settings -> Environment variables (for BOTH Production and Preview), then open Deployments -> click ••• on the latest deployment -> Retry deployment.',
+            'No email provider API key is active on this Cloudflare Pages deployment. Add RESEND_API_KEY, BREVO_API_KEY, or MAILJET_API_KEY + MAILJET_SECRET_KEY under Settings -> Environment variables (for BOTH Production and Preview), then click Deployments -> ••• -> Retry deployment.',
         },
         500
       );
@@ -3523,10 +3551,16 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
 
     const cmpId = generateIdD1('cmp');
     const now = new Date().toISOString();
+    const initialProvider =
+      parsed.providerRoute === 'auto'
+        ? getConfiguredEmailProvidersD1(env).length > 1
+          ? 'multi'
+          : getConfiguredEmailProvidersD1(env)[0] ?? 'resend'
+        : parsed.providerRoute;
     await db
       .prepare(
         `INSERT INTO newsletter_campaigns (id, from_name, from_email, reply_to, subject, preview_text, body_text, physical_address, audience_tag, recipient_count, sent_count, failed_count, provider, status, error_summary, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 'resend', 'sending', '', ?)`
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, 'sending', '', ?)`
       )
       .bind(
         cmpId,
@@ -3539,6 +3573,7 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
         parsed.physicalAddress,
         parsed.audienceTag,
         recipients.length,
+        initialProvider,
         now
       )
       .run();
@@ -3559,9 +3594,8 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
 
   // POST /api/admin/newsletter/campaigns/send-batch
   if (method === 'POST' && subPath === 'admin/newsletter/campaigns/send-batch') {
-    const resendApiKey = (env.RESEND_API_KEY || '').trim();
-    if (!resendApiKey) {
-      return jsonResponse({ error: 'RESEND_API_KEY is not configured in Cloudflare Pages variables.' }, 500);
+    if (!hasAnyEmailProviderD1(env)) {
+      return jsonResponse({ error: 'No email provider API key is configured in Cloudflare Pages variables.' }, 500);
     }
     const unsubSecret = getUnsubscribeSecretD1(env);
     if (!unsubSecret) {
@@ -3598,8 +3632,8 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       return jsonResponse({ sentCount: 0, failedCount: 0, suppressedSkipped });
     }
 
-    const result = await dispatchResendBatchD1({
-      resendApiKey,
+    const result = await dispatchMultiProviderBatchD1(db, env, {
+      preferredRoute: parsed.providerRoute,
       unsubSecret,
       campaignId,
       recipients: activeBatch.map((s) => ({
@@ -3627,31 +3661,42 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       await recordSendLogsAndStatsD1(db, result.logs);
     }
 
-    const existing = await db.prepare('SELECT error_summary FROM newsletter_campaigns WHERE id = ?').bind(campaignId).first();
+    const existing = await db.prepare('SELECT provider, error_summary FROM newsletter_campaigns WHERE id = ?').bind(campaignId).first();
     const nextErr = [String(existing?.error_summary ?? ''), result.errors.join('; ')]
       .filter(Boolean)
       .join('; ')
       .slice(0, 300);
+    const prevProv = String(existing?.provider ?? '');
+    const batchProv =
+      result.providersUsed.length > 1
+        ? 'multi'
+        : result.providersUsed.length === 1
+        ? prevProv && prevProv !== result.providersUsed[0] && prevProv !== 'multi'
+          ? 'multi'
+          : result.providersUsed[0]
+        : prevProv || 'resend';
 
     await db
       .prepare(
         `UPDATE newsletter_campaigns
          SET sent_count = sent_count + ?,
              failed_count = failed_count + ?,
+             provider = ?,
              status = 'sending',
              error_summary = ?
          WHERE id = ?`
       )
-      .bind(result.sentCount, result.failedCount, nextErr, campaignId)
+      .bind(result.sentCount, result.failedCount, batchProv, nextErr, campaignId)
       .run();
 
     const updatedRow = await db.prepare('SELECT * FROM newsletter_campaigns WHERE id = ?').bind(campaignId).first();
-    const resendQuota = await getResendUsage24hD1(db);
+    const resendQuota = await getResendUsage24hD1(db, env);
     return jsonResponse({
       sentCount: result.sentCount,
       failedCount: result.failedCount,
       suppressedSkipped,
       dailyQuotaExceeded: Boolean(result.dailyQuotaExceeded),
+      providersUsed: result.providersUsed,
       resendQuota,
       errors: result.errors,
       campaign: updatedRow ? mapCampaignRowD1(updatedRow) : null,
@@ -3683,12 +3728,11 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
 
   // POST /api/admin/newsletter/send
   if (method === 'POST' && subPath === 'admin/newsletter/send') {
-    const resendApiKey = (env.RESEND_API_KEY || '').trim();
-    if (!resendApiKey) {
+    if (!hasAnyEmailProviderD1(env)) {
       return jsonResponse(
         {
           error:
-            'RESEND_API_KEY is not active on this Cloudflare Pages deployment. If you already added it under Settings -> Environment variables, verify it is set for BOTH Production and Preview (exact name: RESEND_API_KEY) and click Retry deployment in Cloudflare Deployments.',
+            'No email provider API key is active on this Cloudflare Pages deployment. Add RESEND_API_KEY, BREVO_API_KEY, or MAILJET_API_KEY + MAILJET_SECRET_KEY under Settings -> Environment variables (for BOTH Production and Preview) and click Retry deployment in Cloudflare Deployments.',
         },
         500
       );
@@ -3762,8 +3806,8 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
     }
 
     const campaignId = parsed.mode === 'test' ? 'test' : generateIdD1('cmp');
-    const result = await dispatchResendBatchD1({
-      resendApiKey,
+    const result = await dispatchMultiProviderBatchD1(db, env, {
+      preferredRoute: parsed.providerRoute,
       unsubSecret,
       campaignId,
       recipients,
@@ -3781,6 +3825,12 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       delayMs: parsed.delayMs,
     });
 
+    const usedLabels = result.providersUsed.map((id) => EMAIL_PROVIDER_META[id].label).join(' + ') || 'Email Provider';
+    const recordedProvider =
+      result.providersUsed.length > 1
+        ? 'multi'
+        : result.providersUsed[0] ?? (parsed.providerRoute === 'auto' ? 'resend' : parsed.providerRoute);
+
     const campaignStatus: NewsletterCampaignRecord['status'] =
       result.failedCount === 0 ? 'sent' : result.sentCount > 0 ? 'partial' : 'failed';
 
@@ -3790,7 +3840,7 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       await db
         .prepare(
           `INSERT INTO newsletter_campaigns (id, from_name, from_email, reply_to, subject, preview_text, body_text, physical_address, audience_tag, recipient_count, sent_count, failed_count, provider, status, error_summary, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'resend', ?, ?, ?)`
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .bind(
           campaignId,
@@ -3805,6 +3855,7 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
           recipients.length,
           result.sentCount,
           result.failedCount,
+          recordedProvider,
           campaignStatus,
           result.errors.join('; ').slice(0, 300),
           now
@@ -3817,13 +3868,13 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       campaign = row ? mapCampaignRowD1(row) : null;
     }
 
-    const resendQuota = parsed.mode !== 'test' ? await getResendUsage24hD1(db) : undefined;
+    const resendQuota = parsed.mode !== 'test' ? await getResendUsage24hD1(db, env) : undefined;
     if (result.sentCount === 0) {
       return jsonResponse(
         {
           error:
             result.errors[0] ||
-            'Resend rejected the campaign request. Verify your sending domain in Resend.',
+            'Email provider rejected the campaign request. Verify your sending domain and API keys.',
           dailyQuotaExceeded: Boolean(result.dailyQuotaExceeded),
           ...(resendQuota ? { resendQuota } : {}),
           campaign,
@@ -3836,13 +3887,14 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       sentCount: result.sentCount,
       failedCount: result.failedCount,
       dailyQuotaExceeded: Boolean(result.dailyQuotaExceeded),
+      providersUsed: result.providersUsed,
       ...(resendQuota ? { resendQuota } : {}),
       testedAddresses: parsed.mode === 'test' ? parsedSeeds.valid : undefined,
       campaign,
       message:
         parsed.mode === 'test'
-          ? `Sent inbox placement test to ${parsedSeeds.valid.join(', ')} via Resend.`
-          : `Campaign sent via Resend: ${result.sentCount} delivered, ${result.failedCount} failed.`,
+          ? `Sent inbox placement test to ${parsedSeeds.valid.join(', ')} via ${usedLabels}.`
+          : `Campaign sent via ${usedLabels}: ${result.sentCount} delivered, ${result.failedCount} failed.`,
     });
   }
 
@@ -3863,9 +3915,14 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
 
   // POST /api/admin/newsletter/drip
   if (method === 'POST' && subPath === 'admin/newsletter/drip') {
-    const resendApiKey = (env.RESEND_API_KEY || '').trim();
-    if (!resendApiKey) {
-      return jsonResponse({ error: 'RESEND_API_KEY is not configured in Cloudflare Pages variables.' }, 500);
+    if (!hasAnyEmailProviderD1(env)) {
+      return jsonResponse(
+        {
+          error:
+            'No email provider API key is configured in Cloudflare Pages variables (RESEND_API_KEY, BREVO_API_KEY, or MAILJET_API_KEY + MAILJET_SECRET_KEY).',
+        },
+        500
+      );
     }
     const unsubSecret = getUnsubscribeSecretD1(env);
     if (!unsubSecret) {
@@ -4056,7 +4113,7 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       return jsonResponse({
         drip: waveRes.drip,
         dripCampaigns: await listDripCampaignsD1(db),
-        resendQuota: await getResendUsage24hD1(db),
+        resendQuota: await getResendUsage24hD1(db, env),
         sentCount: waveRes.sentCount,
         failedCount: waveRes.failedCount,
         skippedCount: waveRes.skippedCount,

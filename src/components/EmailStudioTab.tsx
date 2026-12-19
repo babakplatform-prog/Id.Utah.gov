@@ -31,6 +31,7 @@ import {
   UserPlus,
   XCircle,
 } from 'lucide-react';
+import { AnimatedCounter } from './AnimatedCounter';
 import { EmailPreviewModal } from './EmailPreviewModal';
 import { EmailWavePlanner } from './EmailWavePlanner';
 import { PreDispatchCheckPanel } from './PreDispatchCheckPanel';
@@ -40,6 +41,8 @@ import type {
   DripCampaignRecord,
   DripQueueItemRecord,
   EmailBlacklistEntry,
+  EmailDispatchRoute,
+  EmailProviderId,
   EmailWaveRecord,
   NewsletterCampaignRecord,
   NewsletterSendLogRecord,
@@ -122,6 +125,7 @@ interface EmailStudioTabProps {
   sessions: ClaimantSessionRecord[];
   accounts: RegisteredAccountRecord[];
   resendConfigured: boolean;
+  configuredProviders?: EmailProviderId[];
   webhookConfigured?: boolean;
   adminAlertEmail?: string;
   showStatusMessage: (text: string, tone?: 'success' | 'error' | 'info') => void;
@@ -180,6 +184,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
   sessions,
   accounts,
   resendConfigured,
+  configuredProviders: configuredProvidersProp,
   webhookConfigured = false,
   adminAlertEmail = '',
   showStatusMessage,
@@ -329,6 +334,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
     'Department of Workforce Services, Claimant Communications Office, P.O. Box 1400'
   );
   const [audienceTag, setAudienceTag] = useState('');
+  const [providerRoute, setProviderRoute] = useState<EmailDispatchRoute>('auto');
   const [batchDelayMs, setBatchDelayMs] = useState(600);
   const [deliveryMode, setDeliveryMode] = useState<'instant' | 'drip'>('drip');
   const [dripWaveSize, setDripWaveSize] = useState(50);
@@ -341,6 +347,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>('');
   const [showSenderAdvanced, setShowSenderAdvanced] = useState(false);
   const [showPacingPanel, setShowPacingPanel] = useState(false);
+  const [showInstructionsGuide, setShowInstructionsGuide] = useState(true);
   const [editingDripId, setEditingDripId] = useState<string | null>(null);
   const [editDripWaveSize, setEditDripWaveSize] = useState(50);
   const [editDripIntervalMinutes, setEditDripIntervalMinutes] = useState(45);
@@ -575,8 +582,26 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
     livePreDispatchSummary.blockedCount,
   ]);
 
-  const quotaDailyLimit = resendQuota?.dailyLimit ?? 100;
-  const quotaUsed24h = resendQuota?.totalLast24h ?? 0;
+  const configuredProviders = useMemo<EmailProviderId[]>(() => {
+    if (configuredProvidersProp && configuredProvidersProp.length > 0) {
+      return configuredProvidersProp;
+    }
+    if (resendQuota?.configuredProviders && resendQuota.configuredProviders.length > 0) {
+      return resendQuota.configuredProviders;
+    }
+    return resendConfigured ? ['resend'] : [];
+  }, [configuredProvidersProp, resendQuota?.configuredProviders, resendConfigured]);
+
+  const activeProviderCount = configuredProviders.length;
+  const combinedDailyLimit = resendQuota?.dailyLimit ?? 100;
+  const selectedProviderDetail =
+    providerRoute !== 'auto' ? resendQuota?.providers?.[providerRoute] : undefined;
+  const quotaDailyLimit = selectedProviderDetail
+    ? selectedProviderDetail.dailyLimit
+    : combinedDailyLimit;
+  const quotaUsed24h = selectedProviderDetail
+    ? selectedProviderDetail.usedLast24h
+    : resendQuota?.totalLast24h ?? 0;
   const quotaRemaining24h = Math.max(0, quotaDailyLimit - quotaUsed24h);
   const exceedsDailyFreeQuota =
     deliveryMode === 'instant'
@@ -1275,6 +1300,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
           ctaUrl: campCtaUrl,
           physicalAddress: campPhysicalAddress,
           testEmails: testEmailInput,
+          providerRoute,
         }),
       });
       const { ok, data } = await readApiJson<{
@@ -1293,7 +1319,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
       if (Array.isArray(data.testedAddresses)) {
         setLastTestedSeeds(data.testedAddresses);
       }
-      reportComposerFeedback(data.message || 'Test email sent via Resend.', 'success');
+      reportComposerFeedback(data.message || 'Test email sent.', 'success');
     } catch (err) {
       reportComposerFeedback(err instanceof Error ? err.message : 'Network error sending test email.', 'error');
     } finally {
@@ -1358,6 +1384,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
           physicalAddress: campPhysicalAddress,
           audienceTag,
           batchDelayMs,
+          providerRoute,
           excludeFlagged: excludeFlaggedBeforeDispatch,
         }),
       });
@@ -1406,6 +1433,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
             physicalAddress: campPhysicalAddress,
             audienceTag,
             batchDelayMs,
+            providerRoute,
             excludeFlagged: excludeFlaggedBeforeDispatch,
           }),
         });
@@ -1438,8 +1466,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
         setSendProgress({ total, processed, sent, failed, suppressedSkipped });
         if (batchData.dailyQuotaExceeded || batchRes.status === 429) {
           if (!firstBatchError) {
-            firstBatchError =
-              'Resend daily 100-email free quota reached. Remaining chunks stopped so you can resume tomorrow.';
+            firstBatchError = `Daily sending quota (${quotaDailyLimit}/24h) reached. Remaining chunks paused cleanly so you can resume after rollover.`;
           }
           break;
         }
@@ -1525,6 +1552,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
           ctaUrl: campCtaUrl,
           physicalAddress: campPhysicalAddress,
           audienceTag,
+          providerRoute,
           waveSize: dripWaveSize,
           intervalMinutes: dripIntervalMinutes,
           startDelayMinutes: dripStartDelayMinutes,
@@ -2529,6 +2557,96 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
         {(showComposer || showDeliverability) && (
         <div className={activeSection === 'all' ? 'lg:col-span-7 space-y-5' : 'lg:col-span-12 space-y-5'}>
           {showComposer && (
+          <div className="space-y-4">
+            {/* STRICT INSTRUCTIONS AND GUIDE TO FOLLOW */}
+            <section
+              aria-labelledby="strict-sender-guide-heading"
+              className="bg-white dark:bg-[#0F1623] border-2 border-[#0F2A44]/25 dark:border-teal-700/60 rounded-xl overflow-hidden shadow-2xs"
+            >
+              <div className="px-4 py-3 bg-[#0F2A44] text-white flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <ShieldCheck className="w-4 h-4 text-amber-300 shrink-0" />
+                  <h2
+                    id="strict-sender-guide-heading"
+                    className="text-xs sm:text-[13px] font-bold tracking-wide uppercase"
+                  >
+                    STRICT INSTRUCTIONS AND GUIDE TO FOLLOW
+                  </h2>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowInstructionsGuide((v) => !v)}
+                  className="inline-flex items-center gap-1 text-[11px] font-semibold px-2.5 py-1 rounded border border-white/25 bg-white/10 hover:bg-white/20 text-white cursor-pointer"
+                >
+                  <span>{showInstructionsGuide ? 'Collapse Guide' : 'Read Instructions'}</span>
+                  {showInstructionsGuide ? (
+                    <ChevronUp className="w-3.5 h-3.5" />
+                  ) : (
+                    <ChevronDown className="w-3.5 h-3.5" />
+                  )}
+                </button>
+              </div>
+
+              {showInstructionsGuide && (
+                <div className="p-4 space-y-3.5 text-xs text-slate-700 dark:text-slate-300">
+                  <p className="text-[11.5px] leading-relaxed text-slate-600 dark:text-slate-300">
+                    Follow these steps in exact order every time you prepare a campaign so emails reach primary inboxes and your sending domain stays protected:
+                  </p>
+
+                  <ol className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-[11.5px] leading-relaxed">
+                    <li className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900/60 p-2.5">
+                      <div className="font-bold text-slate-900 dark:text-slate-100 mb-0.5">
+                        1. Always Run a Seed Test First
+                      </div>
+                      <p>
+                        Before messaging subscribers, enter 1&ndash;5 test addresses and click <strong>Send Test</strong>. Open the email in your inbox to verify the subject, layout, and links look clean.
+                      </p>
+                    </li>
+                    <li className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900/60 p-2.5">
+                      <div className="font-bold text-slate-900 dark:text-slate-100 mb-0.5">
+                        2. Keep &ldquo;Automated Batches&rdquo; &amp; &ldquo;Auto Overflow&rdquo; On
+                      </div>
+                      <p>
+                        Leave <strong>Sending Route</strong> on <strong>Auto Overflow</strong> and <strong>Delivery Mode</strong> on <strong>Automated Batches</strong> (recommended: <strong>Multi-Engine 500/Day</strong> or <strong>Optimal Balanced Pace</strong>).
+                      </p>
+                    </li>
+                    <li className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900/60 p-2.5">
+                      <div className="font-bold text-slate-900 dark:text-slate-100 mb-0.5">
+                        3. Respect the 24-Hour Daily Capacity
+                      </div>
+                      <p>
+                        Check the <strong>Combined Daily Quota (24h)</strong> bar below before starting a queue. Never stack multiple large campaigns on the same day when remaining capacity is low.
+                      </p>
+                    </li>
+                    <li className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900/60 p-2.5">
+                      <div className="font-bold text-slate-900 dark:text-slate-100 mb-0.5">
+                        4. Keep Hygiene Enabled &amp; Email Alerts Off
+                      </div>
+                      <p>
+                        Keep <strong>Exclude Flagged Emails</strong> checked so invalid addresses are skipped automatically, and leave Admin email alerts unchecked so 100% of daily capacity goes to recipients.
+                      </p>
+                    </li>
+                  </ol>
+
+                  <div className="rounded-lg border border-amber-300 dark:border-amber-800/80 bg-amber-50/90 dark:bg-amber-950/35 px-3.5 py-2.5 text-amber-950 dark:text-amber-200 flex items-start gap-2.5">
+                    <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                    <div className="space-y-1 text-[11.5px] leading-relaxed">
+                      <div className="font-bold uppercase tracking-wide text-[11px]">
+                        IMPORTANT WARNING: DO NOT BE IMPATIENT OR RUSH SENDS
+                      </div>
+                      <p>
+                        Automated batches are paced deliberately on timed intervals so Gmail, Outlook, and Yahoo trust your domain and deliver messages to the inbox instead of Spam.{' '}
+                        <strong>
+                          Do NOT click Send multiple times, do NOT switch large lists to &ldquo;Send All Now&rdquo;, and do NOT force a new campaign immediately if a queue pauses at its 24-hour capacity.
+                        </strong>{' '}
+                        Let the scheduler complete each wave naturally&mdash;rushing triggers spam filters, causes delivery failures, and can temporarily block your sending domain.
+                      </p>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </section>
+
           <div className={isFocusedCompose ? 'grid grid-cols-1 xl:grid-cols-12 gap-5 items-start' : 'space-y-5'}>
           <section
             ref={composerSectionRef}
@@ -2613,7 +2731,11 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                       : 'bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-900/70'
                   }`}
                 >
-                  {resendConfigured ? 'Resend Ready' : 'Missing RESEND_API_KEY'}
+                  {resendConfigured
+                    ? activeProviderCount > 1
+                      ? `${activeProviderCount} Providers Ready (${combinedDailyLimit}/d)`
+                      : 'Resend Ready'
+                    : 'Missing Email API Key'}
                 </span>
               </div>
             </div>
@@ -2663,8 +2785,8 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
               </div>
             </div>
 
-            {/* Compact Audience & Delivery Bar */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 rounded-lg p-3">
+            {/* Compact Audience, Routing & Delivery Bar */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 rounded-lg p-3">
               <div>
                 <label htmlFor="cmp-audience" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                   Target Audience ({targetAudienceCount.toLocaleString()} eligible)
@@ -2681,6 +2803,30 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                       Tag: #{tag} ({count.toLocaleString()})
                     </option>
                   ))}
+                </select>
+              </div>
+              <div>
+                <label htmlFor="cmp-provider-route" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Sending Route ({combinedDailyLimit}/day)
+                </label>
+                <select
+                  id="cmp-provider-route"
+                  value={providerRoute}
+                  onChange={(e) => setProviderRoute(e.target.value as EmailDispatchRoute)}
+                  className="w-full h-8.5 px-2 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded"
+                >
+                  <option value="auto">
+                    Auto Overflow ({configuredProviders.length > 0 ? configuredProviders.map((id) => id === 'resend' ? 'Resend' : id === 'brevo' ? 'Brevo' : 'Mailjet').join(' → ') : 'Resend → Brevo → Mailjet'})
+                  </option>
+                  <option value="resend">
+                    Resend Only (100/day){resendQuota?.providers?.resend && !resendQuota.providers.resend.configured ? ' — not set' : ''}
+                  </option>
+                  <option value="brevo">
+                    Brevo Only (300/day){resendQuota?.providers?.brevo && !resendQuota.providers.brevo.configured ? ' — add BREVO_API_KEY' : ''}
+                  </option>
+                  <option value="mailjet">
+                    Mailjet Only (200/day){resendQuota?.providers?.mailjet && !resendQuota.providers.mailjet.configured ? ' — add MAILJET keys' : ''}
+                  </option>
                 </select>
               </div>
               <div>
@@ -2710,9 +2856,9 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
               </div>
             </div>
 
-            {/* Resend Free Tier 24h Quota Tracker */}
+            {/* Multi-Provider 24h Quota Tracker */}
             <div
-              className={`rounded-lg border px-3 py-2 text-[11px] space-y-1.5 ${
+              className={`rounded-lg border px-3 py-2 text-[11px] space-y-2 ${
                 quotaRemaining24h === 0 || exceedsDailyFreeQuota
                   ? 'border-amber-300 dark:border-amber-800/70 bg-amber-50/75 dark:bg-amber-950/35 text-amber-950 dark:text-amber-200'
                   : 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50 text-slate-700 dark:text-slate-300'
@@ -2720,7 +2866,11 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                  <span className="font-bold">Resend Free Daily Quota (24h):</span>
+                  <span className="font-bold">
+                    {providerRoute === 'auto'
+                      ? 'Combined Daily Quota (24h):'
+                      : `${selectedProviderDetail?.label ?? providerRoute} Daily Quota (24h):`}
+                  </span>
                   <span className="font-mono font-semibold tabular-nums">
                     {quotaUsed24h.toLocaleString()} / {quotaDailyLimit} used
                   </span>
@@ -2739,27 +2889,53 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                   <button
                     type="button"
                     onClick={() => {
-                      handleApplyAutomationPreset('free_daily');
+                      handleApplyAutomationPreset(combinedDailyLimit >= 500 ? 'multi_daily' : 'free_daily');
                       setShowPacingPanel(true);
                     }}
                     className="px-2 py-0.5 rounded bg-[#0F2A44] text-white text-[10.5px] font-semibold hover:bg-[#163b5f] cursor-pointer whitespace-nowrap"
                   >
-                    Switch to Free Tier Safe (45/day)
+                    {combinedDailyLimit >= 500
+                      ? 'Use 500/Day Multi-Engine'
+                      : 'Switch to Safe 45/Day'}
                   </button>
                 )}
               </div>
+
+              {resendQuota?.providers && (
+                <div className="grid grid-cols-3 gap-2">
+                  {(['resend', 'brevo', 'mailjet'] as EmailProviderId[]).map((pid) => {
+                    const p = resendQuota.providers![pid];
+                    return (
+                      <div
+                        key={pid}
+                        className={`rounded border px-2 py-1 text-[10.5px] flex items-center justify-between gap-1 ${
+                          p.configured
+                            ? 'bg-white/90 dark:bg-[#0F1623] border-slate-200 dark:border-slate-700'
+                            : 'bg-slate-100/60 dark:bg-slate-900/40 border-dashed border-slate-300 dark:border-slate-800 text-slate-500 dark:text-slate-500'
+                        }`}
+                      >
+                        <span className="font-semibold truncate">{p.label}</span>
+                        <span className="font-mono tabular-nums shrink-0">
+                          {p.configured ? `${p.usedLast24h}/${p.dailyLimit}` : `0/${p.dailyLimit} off`}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
               {resendQuota && resendQuota.alertEmailsLast24h > 0 && (
                 <p className="text-[10.5px] leading-snug text-amber-800 dark:text-amber-300">
-                  {resendQuota.alertEmailsLast24h} email{resendQuota.alertEmailsLast24h === 1 ? '' : 's'} in the past 24h came from Admin visitor email alerts. Turn off email alerts in Admin &rarr; Settings (keep Push &amp; Sound Alerts on for free) to save all 100 emails/day for campaign sends.
+                  {resendQuota.alertEmailsLast24h} email{resendQuota.alertEmailsLast24h === 1 ? '' : 's'} in the past 24h came from Admin visitor email alerts (counted on Resend). Keep email alerts unchecked in Admin &rarr; Settings (use Browser Push &amp; Sound Alerts instead) to reserve all {quotaDailyLimit} emails/day for campaign sends.
                 </p>
               )}
               {quotaRemaining24h === 0 ? (
                 <p className="text-[10.5px] leading-snug font-medium text-red-700 dark:text-red-300">
-                  Resend&apos;s free 100-email/24h quota is full. Wait until 24h after your earlier batch before sending more, or pick the <strong>Free Tier Daily Safe (45/24h)</strong> preset to keep batches safely under 100/day.
+                  Daily {quotaDailyLimit}-email quota is full for the selected route. Wait for the 24h window to roll over before launching the next wave.
                 </p>
               ) : exceedsDailyFreeQuota ? (
                 <p className="text-[10.5px] leading-snug">
-                  This dispatch needs more emails than the <strong>{quotaRemaining24h}</strong> remaining on Resend&apos;s free tier today. Use a smaller wave (e.g., <strong>45/batch every 24h</strong>) or wait for the 24h window to roll over.
+                  This dispatch needs more emails than the <strong>{quotaRemaining24h}</strong> remaining today ({quotaDailyLimit}/day active capacity). Pick a smaller daily batch (e.g., <strong>{combinedDailyLimit >= 500 ? '500/day multi-engine' : '45/day on Resend'}</strong>) or wait for the 24h window to roll over.
                 </p>
               ) : null}
             </div>
@@ -2956,7 +3132,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                             </span>
                             <span
                               className={`text-[9.5px] font-bold uppercase px-1.5 py-0.5 rounded border ${
-                                preset.id === 'balanced' || preset.id === 'free_daily'
+                                preset.id === 'multi_daily' || preset.id === 'balanced' || preset.id === 'free_daily'
                                   ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 border-emerald-200 dark:border-emerald-900/70'
                                   : 'bg-slate-100 dark:bg-slate-800/80 text-slate-600 dark:text-slate-400 border-slate-200 dark:border-slate-800'
                               }`}
@@ -2996,7 +3172,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                       className="w-full h-8 px-2 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded"
                     >
                       <option value={25}>25 / batch (Warm-Up)</option>
-                      <option value={45}>45 / batch (Free Tier Safe)</option>
+                      <option value={45}>45 / batch (Daily Safe)</option>
                       <option value={50}>50 / batch (Recommended)</option>
                       <option value={100}>100 / batch (Established)</option>
                       <option value={250}>250 / batch</option>
@@ -3270,31 +3446,44 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                 Math.round((sendProgress.processed / Math.max(1, sendProgress.total)) * 100)
               );
               return (
-                <div className="p-3 rounded-lg bg-gradient-to-r from-blue-50 to-slate-50 border border-blue-200 dark:border-sky-900/70 space-y-2 text-xs shadow-2xs">
-                  <div className="flex flex-wrap items-center justify-between gap-2 font-semibold text-[#0F2A44] dark:text-teal-400">
-                    <span className="inline-flex items-center gap-2">
-                      <span className="relative flex h-2.5 w-2.5">
-                        <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#0066CC] opacity-75" />
-                        <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-[#0066CC]" />
+                <div className="p-3.5 rounded-lg bg-gradient-to-r from-blue-50/95 via-white to-slate-50 dark:from-sky-950/50 dark:via-[#0F1623] dark:to-slate-900/90 border border-blue-200/90 dark:border-sky-800/70 space-y-2.5 text-xs wave-card-active-sky transition-colors duration-300">
+                  <div className="flex flex-wrap items-center justify-between gap-2 font-semibold text-[#0F2A44] dark:text-teal-300">
+                    <span className="inline-flex items-center gap-2.5">
+                      <span className="relative flex h-2.5 w-2.5 shrink-0 items-center justify-center" aria-hidden="true">
+                        <span className="wave-beacon-ring absolute inset-0 rounded-full bg-[#0066CC] dark:bg-teal-400" />
+                        <span className="wave-beacon-ring-delayed absolute inset-0 rounded-full bg-[#0066CC] dark:bg-teal-400" />
+                        <span className="wave-beacon-core relative inline-flex h-2 w-2 rounded-full bg-[#0066CC] dark:bg-teal-400" />
                       </span>
                       <span>
-                        Dispatching Batch Campaign: {sendProgress.processed.toLocaleString()} /{' '}
-                        {sendProgress.total.toLocaleString()} ({totalPct}%)
+                        Dispatching Batch Campaign:{' '}
+                        <AnimatedCounter value={sendProgress.processed} className="font-bold" /> /{' '}
+                        <AnimatedCounter value={sendProgress.total} highlightOnChange={false} /> (
+                        <AnimatedCounter value={totalPct} suffix="%" className="font-bold" />)
                       </span>
                     </span>
-                    <span className="tabular-nums text-[11px]">
-                      <strong className="text-emerald-700 dark:text-emerald-400">{sendProgress.sent} sent</strong>
+                    <span className="tabular-nums text-[11px] flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
+                      <strong className="text-emerald-700 dark:text-emerald-400">
+                        <AnimatedCounter value={sendProgress.sent} /> sent
+                      </strong>
                       {sendProgress.failed > 0 ? (
-                        <span className="text-red-700 dark:text-red-400 ml-2">{sendProgress.failed} failed</span>
+                        <span className="text-red-700 dark:text-red-400 font-semibold">
+                          <AnimatedCounter value={sendProgress.failed} /> failed
+                        </span>
                       ) : null}
                       {sendProgress.suppressedSkipped > 0 ? (
-                        <span className="text-amber-700 dark:text-amber-300 ml-2">
-                          {sendProgress.suppressedSkipped} suppressed skipped
+                        <span className="text-amber-700 dark:text-amber-300 font-semibold">
+                          <AnimatedCounter value={sendProgress.suppressedSkipped} /> suppressed skipped
                         </span>
                       ) : null}
                     </span>
                   </div>
-                  <div className="w-full h-2.5 bg-blue-100 rounded-full overflow-hidden flex">
+                  <div
+                    className="w-full h-2.5 bg-blue-100/90 dark:bg-slate-800/90 border border-blue-200/70 dark:border-slate-700/80 rounded-full overflow-hidden flex"
+                    role="progressbar"
+                    aria-valuenow={totalPct}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                  >
                     <div
                       className="h-full bg-gradient-to-r from-[#0F2A44] via-[#0066CC] to-[#2B6CB0] wave-progress-fill wave-progress-stripes wave-progress-shimmer"
                       style={{ width: `${Math.max(sentPct, totalPct > 0 ? 2 : 0)}%` }}
@@ -3451,10 +3640,10 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                 {!resendConfigured && (
                   <div className="rounded-lg border border-amber-200 dark:border-amber-900/70 bg-amber-50/70 dark:bg-amber-950/30 px-3 py-2 text-amber-900 dark:text-amber-200 space-y-1">
                     <p className="font-semibold">
-                      This live deployment does not see <code>RESEND_API_KEY</code> yet.
+                      This live deployment does not see any Email Provider API key yet.
                     </p>
                     <p className="text-[10.5px] leading-snug">
-                      If you already saved <code>RESEND_API_KEY</code> in Cloudflare Pages &rarr; <strong>Settings &rarr; Environment variables</strong>, make sure it is added to <strong>both Production and Preview</strong>, then go to <strong>Deployments &rarr; click ••• on the latest deploy &rarr; Retry deployment</strong> (Cloudflare only injects new secrets on a fresh deploy).
+                      Add <code>RESEND_API_KEY</code>, <code>BREVO_API_KEY</code>, or <code>MAILJET_API_KEY</code> + <code>MAILJET_SECRET_KEY</code> in Cloudflare Pages &rarr; <strong>Settings &rarr; Environment variables</strong> for <strong>both Production and Preview</strong>, then click <strong>Deployments &rarr; ••• &rarr; Retry deployment</strong>.
                     </p>
                   </div>
                 )}
@@ -3546,6 +3735,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
               )}
             </div>
           </section>
+          </div>
           </div>
           )}
 
@@ -3835,18 +4025,50 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
               const busy = dripActionBusyId === drip.id;
               const isEditing = editingDripId === drip.id;
               const isInspecting = inspectedDripId === drip.id;
+              const isSendingCard = drip.status === 'sending' || busy;
+              const isScheduledCard = drip.status === 'scheduled' && drip.queuedCount > 0;
               return (
-                <div key={drip.id} className="p-4 space-y-2.5 text-xs">
+                <div
+                  key={drip.id}
+                  className={`p-4 space-y-2.5 text-xs transition-colors duration-300 ${
+                    isSendingCard
+                      ? 'bg-emerald-50/35 dark:bg-emerald-950/20 wave-card-active-emerald'
+                      : isScheduledCard
+                      ? 'bg-blue-50/25 dark:bg-sky-950/15 wave-card-active-sky'
+                      : ''
+                  }`}
+                >
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <div className="space-y-0.5 min-w-0">
                       <div className="flex flex-wrap items-center gap-2">
+                        {(isSendingCard || isScheduledCard) && (
+                          <span className="relative flex h-2.5 w-2.5 shrink-0 items-center justify-center" aria-hidden="true">
+                            <span
+                              className={`wave-beacon-ring absolute inset-0 rounded-full ${
+                                isSendingCard ? 'bg-emerald-500' : 'bg-[#0066CC] dark:bg-teal-400'
+                              }`}
+                            />
+                            <span
+                              className={`wave-beacon-ring-delayed absolute inset-0 rounded-full ${
+                                isSendingCard ? 'bg-emerald-500' : 'bg-[#0066CC] dark:bg-teal-400'
+                              }`}
+                            />
+                            <span
+                              className={`wave-beacon-core relative inline-flex h-2 w-2 rounded-full ${
+                                isSendingCard ? 'bg-emerald-600 dark:bg-emerald-400' : 'bg-[#0066CC] dark:bg-teal-400'
+                              }`}
+                            />
+                          </span>
+                        )}
                         <span className="font-bold text-slate-900 dark:text-slate-100">{drip.subject}</span>
                         <span
                           className={`px-2 py-0.5 text-[10.5px] font-semibold uppercase rounded border ${
                             drip.status === 'completed'
                               ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 border-emerald-200 dark:border-emerald-900/70'
                               : drip.status === 'sending' || drip.status === 'scheduled'
-                              ? 'bg-blue-50 dark:bg-sky-950/40 text-[#0F2A44] dark:text-teal-400 border-blue-200 dark:border-sky-900/70'
+                              ? isSendingCard
+                                ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800/80'
+                                : 'bg-blue-50 dark:bg-sky-950/40 text-[#0F2A44] dark:text-teal-400 border-blue-200 dark:border-sky-900/70'
                               : drip.status === 'paused'
                               ? 'bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-900/70'
                               : 'bg-slate-100 dark:bg-slate-800/80 text-slate-600 dark:text-slate-400 border-slate-200 dark:border-slate-800'
@@ -3865,7 +4087,9 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                           Cadence: <strong>{drip.waveSize}</strong> emails /{' '}
                           <strong>{drip.intervalMinutes}m</strong>
                         </span>
-                        <span>Batches completed: {drip.wavesCompleted}</span>
+                        <span>
+                          Batches completed: <AnimatedCounter value={drip.wavesCompleted} className="font-semibold text-slate-700 dark:text-slate-300" />
+                        </span>
                         {drip.nextRunAt && drip.status === 'scheduled' && (
                           <span>Next batch: {new Date(drip.nextRunAt).toLocaleString()}</span>
                         )}
@@ -4017,51 +4241,75 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                     );
 
                     return (
-                      <div className="space-y-1.5">
+                      <div className="space-y-2">
                         <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] tabular-nums text-slate-600 dark:text-slate-400">
-                          <span className="inline-flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                          <span className="inline-flex flex-wrap items-center gap-x-2.5 gap-y-1">
                             {(isSendingNow || isActiveScheduled) && (
-                              <span className="relative flex h-2 w-2 shrink-0">
+                              <span className="relative flex h-2.5 w-2.5 shrink-0 items-center justify-center" aria-hidden="true">
                                 <span
-                                  className={`animate-ping absolute inline-flex h-full w-full rounded-full opacity-75 ${
-                                    isSendingNow ? 'bg-emerald-500' : 'bg-[#0066CC]'
+                                  className={`wave-beacon-ring absolute inset-0 rounded-full ${
+                                    isSendingNow ? 'bg-emerald-500' : 'bg-[#0066CC] dark:bg-teal-400'
                                   }`}
                                 />
                                 <span
-                                  className={`relative inline-flex rounded-full h-2 w-2 ${
-                                    isSendingNow ? 'bg-emerald-600' : 'bg-[#0066CC]'
+                                  className={`wave-beacon-ring-delayed absolute inset-0 rounded-full ${
+                                    isSendingNow ? 'bg-emerald-500' : 'bg-[#0066CC] dark:bg-teal-400'
+                                  }`}
+                                />
+                                <span
+                                  className={`wave-beacon-core relative inline-flex rounded-full h-1.5 w-1.5 ${
+                                    isSendingNow ? 'bg-emerald-600 dark:bg-emerald-400' : 'bg-[#0066CC] dark:bg-teal-400'
                                   }`}
                                 />
                               </span>
                             )}
                             <span>
                               <strong className="text-emerald-700 dark:text-emerald-400">
-                                {drip.sentCount.toLocaleString()}
+                                <AnimatedCounter value={drip.sentCount} />
                               </strong>{' '}
                               sent ·{' '}
-                              <strong>{drip.queuedCount.toLocaleString()}</strong> queued
-                              {drip.failedCount > 0 ? ` · ${drip.failedCount} failed` : ''}
-                              {drip.skippedCount > 0 ? ` · ${drip.skippedCount} skipped` : ''}
+                              <strong className="text-slate-800 dark:text-slate-200">
+                                <AnimatedCounter value={drip.queuedCount} />
+                              </strong>{' '}
+                              queued
+                              {drip.failedCount > 0 && (
+                                <>
+                                  {' · '}
+                                  <span className="text-red-700 dark:text-red-400 font-semibold">
+                                    <AnimatedCounter value={drip.failedCount} /> failed
+                                  </span>
+                                </>
+                              )}
+                              {drip.skippedCount > 0 && (
+                                <>
+                                  {' · '}
+                                  <span className="text-amber-700 dark:text-amber-300 font-semibold">
+                                    <AnimatedCounter value={drip.skippedCount} /> skipped
+                                  </span>
+                                </>
+                              )}
                             </span>
                             {isSendingNow && (
-                              <span className="px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-900/70 font-semibold text-[10px]">
-                                Dispatching batch {Math.min(totalBatchesEst, drip.wavesCompleted + 1)} of {totalBatchesEst}...
+                              <span className="px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/80 font-semibold text-[10px]">
+                                Dispatching batch <AnimatedCounter value={Math.min(totalBatchesEst, drip.wavesCompleted + 1)} /> of {totalBatchesEst}...
                               </span>
                             )}
                             {!isSendingNow && countdownText && (
-                              <span className="px-1.5 py-0.5 rounded bg-blue-50 dark:bg-sky-950/40 text-[#0F2A44] dark:text-teal-400 border border-blue-200 dark:border-sky-900/70 font-semibold text-[10px]">
+                              <span className="px-1.5 py-0.5 rounded bg-blue-50 dark:bg-sky-950/40 text-[#0F2A44] dark:text-teal-300 border border-blue-200 dark:border-sky-800/80 font-semibold text-[10px]">
                                 Next batch in {countdownText}
                               </span>
                             )}
                           </span>
                           <span className="font-semibold text-slate-800 dark:text-slate-200">
-                            {processed.toLocaleString()} / {drip.totalRecipients.toLocaleString()} ({pct}%)
+                            <AnimatedCounter value={processed} /> /{' '}
+                            <AnimatedCounter value={drip.totalRecipients} highlightOnChange={false} /> (
+                            <AnimatedCounter value={pct} suffix="%" />)
                           </span>
                         </div>
 
                         {/* Smooth Multi-Segment Animated Progress Bar */}
                         <div
-                          className="w-full h-2.5 bg-slate-100 dark:bg-slate-800/80 rounded-full overflow-hidden flex border border-slate-200/70"
+                          className="w-full h-2.5 bg-slate-100 dark:bg-slate-800/90 rounded-full overflow-hidden flex border border-slate-200/80 dark:border-slate-700/70"
                           role="progressbar"
                           aria-valuenow={pct}
                           aria-valuemin={0}
@@ -4292,7 +4540,14 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                           <span className="text-slate-400">—</span>
                         )}
                       </td>
-                      <td className="py-2 px-3 capitalize font-medium">{l.status}</td>
+                      <td className="py-2 px-3 capitalize font-medium">
+                        <span>{l.status}</span>
+                        {l.provider ? (
+                          <span className="ml-1.5 text-[10px] uppercase px-1 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 font-mono">
+                            {l.provider}
+                          </span>
+                        ) : null}
+                      </td>
                       <td className="py-2 px-3 font-mono text-[10.5px] text-slate-500 dark:text-slate-400 truncate max-w-[120px]">
                         {l.resendMessageId || '—'}
                       </td>

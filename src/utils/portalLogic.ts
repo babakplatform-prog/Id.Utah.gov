@@ -2000,7 +2000,7 @@ export function computeDripScheduleSummary(
 }
 
 export interface BatchAutomationPreset {
-  id: 'free_daily' | 'warmup' | 'balanced' | 'growth' | 'daily';
+  id: 'free_daily' | 'multi_daily' | 'warmup' | 'balanced' | 'growth' | 'daily';
   label: string;
   badge: string;
   waveSize: number;
@@ -2015,14 +2015,24 @@ export interface BatchAutomationPreset {
  */
 export const BATCH_AUTOMATION_PRESETS: BatchAutomationPreset[] = [
   {
+    id: 'multi_daily',
+    label: 'Multi-Engine 500/Day',
+    badge: '600/d Stack',
+    waveSize: 500,
+    intervalMinutes: 1440,
+    dailyMaxEstimate: 500,
+    bestFor: 'Resend (100) + Brevo (300) + Mailjet (200) — dispatches up to 500/day',
+    rationale: 'Auto-overflows across Resend (100), Brevo (300), and Mailjet (200) every 24h while keeping 100/day headroom for alerts and inbox tests.',
+  },
+  {
     id: 'free_daily',
-    label: 'Free Tier Daily Safe',
-    badge: 'Free Tier',
+    label: 'Single-Engine Safe (Resend)',
+    badge: 'Daily Safe',
     waveSize: 45,
     intervalMinutes: 1440,
     dailyMaxEstimate: 45,
-    bestFor: 'Resend Free (100 emails/24h limit) — leaves headroom for inbox tests',
-    rationale: 'Dispatches 45 emails every 24 hours so you stay safely under Resend’s 100/day hard limit without triggering quota blocks.',
+    bestFor: 'Resend only (100 emails/24h limit) — leaves headroom for inbox tests',
+    rationale: 'Dispatches 45 emails every 24 hours so you stay safely under Resend’s 100/day daily limit without triggering quota blocks.',
   },
   {
     id: 'warmup',
@@ -2042,7 +2052,7 @@ export const BATCH_AUTOMATION_PRESETS: BatchAutomationPreset[] = [
     intervalMinutes: 45,
     dailyMaxEstimate: 1600,
     bestFor: 'Best all-around cadence for inbox placement + steady speed',
-    rationale: '50 emails every 45 minutes keeps hourly volume gentle (~67/hr), bounce feedback fast, and Resend well under rate limits.',
+    rationale: '50 emails every 45 minutes keeps hourly volume gentle (~67/hr), bounce feedback fast, and stays well under rate limits.',
   },
   {
     id: 'growth',

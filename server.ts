@@ -25,6 +25,7 @@ import {
   getAdminSettings,
   getDripCampaignById,
   getPortalConfig,
+  getProcessEmailProviderConfig,
   getResendUsage24h,
   getSessionById,
   getSubscriberAggregates,
@@ -83,12 +84,18 @@ import type {
   AdminAccountRole,
   BioDataPayload,
   ClaimantSessionRecord,
-  NewsletterSendLogRecord,
+  NewsletterCampaignRecord,
   SignInMethod,
   SubscriberStatus,
 } from './src/types/portal.ts';
 import {
-  buildResendEmailPayload,
+  dispatchWithProviderOverflow,
+  EMAIL_PROVIDER_META,
+  getConfiguredEmailProviders,
+  hasAnyEmailProviderConfigured,
+  parsePreferredEmailRoute,
+} from './src/utils/emailProviders.ts';
+import {
   CANONICAL_SITE_URL,
   escapeHtml,
   evaluateDeliverabilityRecords,
@@ -116,7 +123,6 @@ import {
 } from './src/utils/preDispatchCheck.ts';
 import {
   renderUnsubscribeHtmlPage,
-  signUnsubscribeToken,
   verifyResendWebhookSignature,
   verifyUnsubscribeToken,
 } from './src/utils/unsubscribeToken.ts';
@@ -502,10 +508,12 @@ async function sendAdminAlertEmail(alert: {
 // ============================================================================
 
 app.get('/api/health', (_req, res) => {
+  const providerConfig = getProcessEmailProviderConfig();
   res.json({
     ok: true,
     service: 'UTAH Portal',
-    resendConfigured: Boolean(process.env.RESEND_API_KEY && process.env.RESEND_API_KEY.trim()),
+    resendConfigured: hasAnyEmailProviderConfigured(providerConfig),
+    configuredProviders: getConfiguredEmailProviders(providerConfig),
   });
 });
 
@@ -1673,6 +1681,7 @@ app.get('/api/admin/newsletter', (req, res) => {
   const offsetParam = Math.max(0, Number(req.query.offset || '0') || 0);
   const page = listNewsletterSubscribersPaginated(limitParam, offsetParam);
   const aggregates = getSubscriberAggregates();
+  const providerConfig = getProcessEmailProviderConfig();
   res.json({
     subscribers: page.subscribers,
     pagination: {
@@ -1690,7 +1699,8 @@ app.get('/api/admin/newsletter', (req, res) => {
     dripCampaigns: listDripCampaigns(),
     emailWaves: listEmailWaves(),
     emailBlacklist: listEmailBlacklist(),
-    resendConfigured: Boolean(process.env.RESEND_API_KEY && process.env.RESEND_API_KEY.trim()),
+    resendConfigured: hasAnyEmailProviderConfigured(providerConfig),
+    configuredProviders: getConfiguredEmailProviders(providerConfig),
     webhookConfigured: Boolean(process.env.RESEND_WEBHOOK_SECRET && process.env.RESEND_WEBHOOK_SECRET.trim()),
     unsubscribeSecretConfigured: Boolean(process.env.UNSUBSCRIBE_SECRET && process.env.UNSUBSCRIBE_SECRET.trim()),
     defaultFromEmail: REQUIRED_FROM_EMAIL,
@@ -2543,219 +2553,6 @@ app.post('/api/admin/newsletter/deliverability-check', async (req, res) => {
   res.json({ report });
 });
 
-async function dispatchResendBatch(options: {
-  resendApiKey: string;
-  campaignId: string;
-  recipients: Array<{ id: string; email: string; name: string; waveTag?: string }>;
-  fromName: string;
-  fromEmail: string;
-  replyTo: string;
-  subject: string;
-  previewText: string;
-  bodyText: string;
-  physicalAddress: string;
-  campaignType: 'newsletter' | 'promotion';
-  ctaLabel: string;
-  ctaUrl: string;
-  waveTag?: string;
-  isTest: boolean;
-  delayMs: number;
-}): Promise<{
-  sentCount: number;
-  failedCount: number;
-  dailyQuotaExceeded?: boolean;
-  errors: string[];
-  logs: Array<{
-    campaignId: string;
-    subscriberId: string;
-    recipientEmail: string;
-    resendMessageId: string;
-    waveTag?: string;
-    status: NewsletterSendLogRecord['status'];
-  }>;
-}> {
-  const secret = getUnsubscribeSecret();
-  if (!options.isTest && !secret) {
-    throw new Error('UNSUBSCRIBE_SECRET is not configured in server environment variables.');
-  }
-  const payloads = await Promise.all(
-    options.recipients.map(async (r) => {
-      const signedToken = options.isTest
-        ? 'test-preview'
-        : await signUnsubscribeToken(r.id, r.email, secret);
-      const unsubUrl = `${CANONICAL_SITE_URL}/unsubscribe?token=${encodeURIComponent(signedToken)}`;
-      return buildResendEmailPayload({
-        fromName: options.fromName,
-        fromEmail: options.fromEmail,
-        replyTo: options.replyTo,
-        toEmail: r.email,
-        recipientName: r.name,
-        waveTag: r.waveTag || options.waveTag || '',
-        subject: options.isTest ? `[TEST] ${options.subject}` : options.subject,
-        previewText: options.previewText,
-        bodyText: options.bodyText,
-        physicalAddress: options.physicalAddress,
-        unsubscribeUrl: unsubUrl,
-        preferencesUrl: unsubUrl,
-        campaignType: options.campaignType,
-        ctaLabel: options.ctaLabel,
-        ctaUrl: options.ctaUrl,
-      });
-    })
-  );
-
-  let sentCount = 0;
-  let failedCount = 0;
-  let dailyQuotaExceeded = false;
-  const errors: string[] = [];
-  const logs: Array<{
-    campaignId: string;
-    subscriberId: string;
-    recipientEmail: string;
-    resendMessageId: string;
-    waveTag?: string;
-    status: NewsletterSendLogRecord['status'];
-  }> = [];
-
-  try {
-    const parseResendError = async (
-      resp: globalThis.Response
-    ): Promise<{ msg: string; isDailyQuota: boolean }> => {
-      const errBody = await resp.text().catch(() => '');
-      const lower = errBody.toLowerCase();
-      const isDailyQuota =
-        lower.includes('daily_quota') ||
-        lower.includes('daily quota') ||
-        lower.includes('quota limit');
-      try {
-        const parsed = JSON.parse(errBody) as { message?: string };
-        if (parsed?.message) {
-          return { msg: parsed.message, isDailyQuota };
-        }
-      } catch {
-        // Use raw body slice
-      }
-      return { msg: errBody.slice(0, 220), isDailyQuota };
-    };
-
-    if (payloads.length === 1) {
-      const resp = await fetch('https://api.resend.com/emails', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${options.resendApiKey}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(payloads[0]),
-        signal: AbortSignal.timeout(15000),
-      });
-      if (resp.ok) {
-        const json = (await resp.json().catch(() => ({}))) as { id?: string };
-        sentCount = 1;
-        logs.push({
-          campaignId: options.campaignId,
-          subscriberId: options.recipients[0].id,
-          recipientEmail: options.recipients[0].email,
-          resendMessageId: String(json.id ?? ''),
-          waveTag: options.recipients[0].waveTag || options.waveTag || '',
-          status: 'sent',
-        });
-      } else {
-        failedCount = 1;
-        const { msg, isDailyQuota } = await parseResendError(resp);
-        if (isDailyQuota) dailyQuotaExceeded = true;
-        errors.push(`Resend HTTP ${resp.status}: ${msg}`);
-        logs.push({
-          campaignId: options.campaignId,
-          subscriberId: options.recipients[0].id,
-          recipientEmail: options.recipients[0].email,
-          resendMessageId: '',
-          waveTag: options.recipients[0].waveTag || options.waveTag || '',
-          status: 'failed',
-        });
-      }
-    } else {
-      for (let i = 0; i < payloads.length; i += 100) {
-        const chunk = payloads.slice(i, i + 100);
-        const chunkRecipients = options.recipients.slice(i, i + 100);
-        if (dailyQuotaExceeded) {
-          failedCount += chunk.length;
-          chunkRecipients.forEach((rec) => {
-            logs.push({
-              campaignId: options.campaignId,
-              subscriberId: rec.id,
-              recipientEmail: rec.email,
-              resendMessageId: '',
-              waveTag: rec.waveTag || options.waveTag || '',
-              status: 'failed',
-            });
-          });
-          continue;
-        }
-        if (i > 0 && options.delayMs > 0) {
-          await new Promise((resolve) => setTimeout(resolve, options.delayMs));
-        }
-        const sendBatch = () =>
-          fetch('https://api.resend.com/emails/batch', {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${options.resendApiKey}`,
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify(chunk),
-            signal: AbortSignal.timeout(15000),
-          });
-        let resp = await sendBatch();
-        let parsed429: { msg: string; isDailyQuota: boolean } | null = null;
-        if (resp.status === 429) {
-          parsed429 = await parseResendError(resp);
-          if (parsed429.isDailyQuota) {
-            dailyQuotaExceeded = true;
-          } else {
-            await new Promise((resolve) => setTimeout(resolve, 1400));
-            resp = await sendBatch();
-            parsed429 = null;
-          }
-        }
-        if (resp.ok) {
-          const json = (await resp.json().catch(() => ({}))) as { data?: Array<{ id?: string }> };
-          const ids = Array.isArray(json.data) ? json.data : [];
-          sentCount += chunk.length;
-          chunkRecipients.forEach((rec, idx) => {
-            logs.push({
-              campaignId: options.campaignId,
-              subscriberId: rec.id,
-              recipientEmail: rec.email,
-              resendMessageId: String(ids[idx]?.id ?? ''),
-              waveTag: rec.waveTag || options.waveTag || '',
-              status: 'sent',
-            });
-          });
-        } else {
-          failedCount += chunk.length;
-          const { msg, isDailyQuota } = parsed429 ?? (await parseResendError(resp));
-          if (isDailyQuota) dailyQuotaExceeded = true;
-          errors.push(`Resend batch HTTP ${resp.status}: ${msg}`);
-          chunkRecipients.forEach((rec) => {
-            logs.push({
-              campaignId: options.campaignId,
-              subscriberId: rec.id,
-              recipientEmail: rec.email,
-              resendMessageId: '',
-              waveTag: rec.waveTag || options.waveTag || '',
-              status: 'failed',
-            });
-          });
-        }
-      }
-    }
-  } catch (err) {
-    failedCount = options.recipients.length - sentCount;
-    errors.push(err instanceof Error ? err.message : 'Network error contacting Resend.');
-  }
-
-  return { sentCount, failedCount, dailyQuotaExceeded, errors, logs };
-}
-
 function parseCampaignPayload(body: Record<string, unknown>) {
   const mode = body.mode === 'test' ? 'test' : 'broadcast';
   const campaignType: 'newsletter' | 'promotion' =
@@ -2774,6 +2571,7 @@ function parseCampaignPayload(body: Record<string, unknown>) {
   const audienceTag = String(body.audienceTag ?? '').trim().toLowerCase().slice(0, 64);
   const delayMs = Math.min(3000, Math.max(250, Number(body.batchDelayMs ?? 600) || 600));
   const rawTestInput = (body.testEmails ?? body.testEmail ?? '') as string | string[];
+  const providerRoute = parsePreferredEmailRoute(body.providerRoute ?? body.provider);
   return {
     mode,
     campaignType,
@@ -2789,13 +2587,17 @@ function parseCampaignPayload(body: Record<string, unknown>) {
     audienceTag,
     delayMs,
     rawTestInput,
+    providerRoute,
   };
 }
 
 app.post('/api/admin/newsletter/campaigns/prepare', (req, res) => {
-  const resendApiKey = (process.env.RESEND_API_KEY || '').trim();
-  if (!resendApiKey) {
-    res.status(500).json({ error: 'RESEND_API_KEY is not configured in server Secrets.' });
+  const providerConfig = getProcessEmailProviderConfig();
+  if (!hasAnyEmailProviderConfigured(providerConfig)) {
+    res.status(500).json({
+      error:
+        'No email provider API key is configured in server Secrets (set RESEND_API_KEY, BREVO_API_KEY, or MAILJET_API_KEY + MAILJET_SECRET_KEY).',
+    });
     return;
   }
   if (!getUnsubscribeSecret()) {
@@ -2846,6 +2648,14 @@ app.post('/api/admin/newsletter/campaigns/prepare', (req, res) => {
     return;
   }
 
+  const configuredProviders = getConfiguredEmailProviders(providerConfig);
+  const initialProvider =
+    parsed.providerRoute === 'auto'
+      ? configuredProviders.length > 1
+        ? 'multi'
+        : configuredProviders[0] ?? 'resend'
+      : parsed.providerRoute;
+
   const campaign = recordNewsletterCampaign({
     fromName: parsed.fromName,
     fromEmail: domainCheck.email,
@@ -2858,6 +2668,7 @@ app.post('/api/admin/newsletter/campaigns/prepare', (req, res) => {
     recipientCount: recipients.length,
     sentCount: 0,
     failedCount: 0,
+    provider: initialProvider,
     status: 'sending',
     errorSummary: '',
   });
@@ -2874,12 +2685,16 @@ app.post('/api/admin/newsletter/campaigns/prepare', (req, res) => {
 });
 
 app.post('/api/admin/newsletter/campaigns/send-batch', async (req, res) => {
-  const resendApiKey = (process.env.RESEND_API_KEY || '').trim();
-  if (!resendApiKey) {
-    res.status(500).json({ error: 'RESEND_API_KEY is not configured in server Secrets.' });
+  const providerConfig = getProcessEmailProviderConfig();
+  if (!hasAnyEmailProviderConfigured(providerConfig)) {
+    res.status(500).json({
+      error:
+        'No email provider API key is configured in server Secrets (set RESEND_API_KEY, BREVO_API_KEY, or MAILJET_API_KEY + MAILJET_SECRET_KEY).',
+    });
     return;
   }
-  if (!getUnsubscribeSecret()) {
+  const unsubSecret = getUnsubscribeSecret();
+  if (!unsubSecret) {
     res.status(500).json({ error: 'UNSUBSCRIBE_SECRET is not configured in server Secrets.' });
     return;
   }
@@ -2919,8 +2734,11 @@ app.post('/api/admin/newsletter/campaigns/send-batch', async (req, res) => {
     return;
   }
 
-  const result = await dispatchResendBatch({
-    resendApiKey,
+  const result = await dispatchWithProviderOverflow({
+    env: providerConfig,
+    quotaStatus: getResendUsage24h(),
+    preferredRoute: parsed.providerRoute,
+    unsubSecret,
     campaignId,
     recipients: activeBatch.map((s) => ({
       id: s.id,
@@ -2946,12 +2764,17 @@ app.post('/api/admin/newsletter/campaigns/send-batch', async (req, res) => {
   if (result.logs.length > 0) {
     recordSendLogsAndStats(result.logs);
   }
+  const batchProvider =
+    result.providersUsed.length > 1
+      ? 'multi'
+      : result.providersUsed[0];
   const campaign = updateNewsletterCampaignProgress(
     campaignId,
     result.sentCount,
     result.failedCount,
     'sending',
-    result.errors.join('; ')
+    result.errors.join('; '),
+    batchProvider
   );
 
   res.json({
@@ -2959,6 +2782,7 @@ app.post('/api/admin/newsletter/campaigns/send-batch', async (req, res) => {
     failedCount: result.failedCount,
     suppressedSkipped,
     dailyQuotaExceeded: Boolean(result.dailyQuotaExceeded),
+    providersUsed: result.providersUsed,
     resendQuota: getResendUsage24h(),
     errors: result.errors,
     campaign,
@@ -2992,17 +2816,18 @@ app.post('/api/admin/newsletter/campaigns/complete', (req, res) => {
 });
 
 app.post('/api/admin/newsletter/send', async (req, res) => {
-  const resendApiKey = (process.env.RESEND_API_KEY || '').trim();
-  if (!resendApiKey) {
+  const providerConfig = getProcessEmailProviderConfig();
+  if (!hasAnyEmailProviderConfigured(providerConfig)) {
     res.status(500).json({
       error:
-        'RESEND_API_KEY is not configured in server Secrets. Add your Resend API key in environment secrets to send campaigns.',
+        'No email provider API key is configured in server Secrets. Set RESEND_API_KEY, BREVO_API_KEY, or MAILJET_API_KEY + MAILJET_SECRET_KEY in environment secrets to send campaigns.',
     });
     return;
   }
 
   const parsed = parseCampaignPayload((req.body ?? {}) as Record<string, unknown>);
-  if (parsed.mode !== 'test' && !getUnsubscribeSecret()) {
+  const unsubSecret = getUnsubscribeSecret();
+  if (parsed.mode !== 'test' && !unsubSecret) {
     res.status(500).json({
       error:
         'UNSUBSCRIBE_SECRET is not configured in server Secrets. Live broadcasts require UNSUBSCRIBE_SECRET to sign one-click unsubscribe links.',
@@ -3061,8 +2886,11 @@ app.post('/api/admin/newsletter/send', async (req, res) => {
   }
 
   const campaignId = parsed.mode === 'test' ? 'test' : `cmp_${crypto.randomUUID().slice(0, 12)}`;
-  const result = await dispatchResendBatch({
-    resendApiKey,
+  const result = await dispatchWithProviderOverflow({
+    env: providerConfig,
+    quotaStatus: getResendUsage24h(),
+    preferredRoute: parsed.providerRoute,
+    unsubSecret,
     campaignId,
     recipients,
     fromName: parsed.fromName,
@@ -3079,7 +2907,14 @@ app.post('/api/admin/newsletter/send', async (req, res) => {
     delayMs: parsed.delayMs,
   });
 
-  const campaignStatus =
+  const usedLabels =
+    result.providersUsed.map((id) => EMAIL_PROVIDER_META[id].label).join(' + ') || 'Email Provider';
+  const recordedProvider =
+    result.providersUsed.length > 1
+      ? 'multi'
+      : result.providersUsed[0] ?? (parsed.providerRoute === 'auto' ? 'resend' : parsed.providerRoute);
+
+  const campaignStatus: NewsletterCampaignRecord['status'] =
     result.failedCount === 0 ? 'sent' : result.sentCount > 0 ? 'partial' : 'failed';
 
   let campaign = null;
@@ -3097,6 +2932,7 @@ app.post('/api/admin/newsletter/send', async (req, res) => {
       recipientCount: recipients.length,
       sentCount: result.sentCount,
       failedCount: result.failedCount,
+      provider: recordedProvider,
       status: campaignStatus,
       errorSummary: result.errors.join('; ').slice(0, 300),
     });
@@ -3114,7 +2950,8 @@ app.post('/api/admin/newsletter/send', async (req, res) => {
   if (result.sentCount === 0) {
     res.status(result.dailyQuotaExceeded ? 429 : 502).json({
       error:
-        result.errors[0] || 'Resend rejected the campaign request. Verify your sending domain in Resend.',
+        result.errors[0] ||
+        'Email provider rejected the campaign request. Verify your sending domain and API keys.',
       dailyQuotaExceeded: Boolean(result.dailyQuotaExceeded),
       ...(resendQuota ? { resendQuota } : {}),
       campaign,
@@ -3126,13 +2963,14 @@ app.post('/api/admin/newsletter/send', async (req, res) => {
     sentCount: result.sentCount,
     failedCount: result.failedCount,
     dailyQuotaExceeded: Boolean(result.dailyQuotaExceeded),
+    providersUsed: result.providersUsed,
     ...(resendQuota ? { resendQuota } : {}),
     testedAddresses: parsed.mode === 'test' ? parsedSeeds.valid : undefined,
     campaign,
     message:
       parsed.mode === 'test'
-        ? `Sent inbox placement test to ${parsedSeeds.valid.join(', ')} via Resend.`
-        : `Campaign sent via Resend: ${result.sentCount} delivered, ${result.failedCount} failed.`,
+        ? `Sent inbox placement test to ${parsedSeeds.valid.join(', ')} via ${usedLabels}.`
+        : `Campaign sent via ${usedLabels}: ${result.sentCount} delivered, ${result.failedCount} failed.`,
   });
 });
 
@@ -3156,8 +2994,8 @@ async function processDripWave(dripId: string, allowPaused = false) {
     };
   }
 
-  const resendApiKey = (process.env.RESEND_API_KEY || '').trim();
-  if (!resendApiKey) {
+  const providerConfig = getProcessEmailProviderConfig();
+  if (!hasAnyEmailProviderConfigured(providerConfig)) {
     return {
       ok: false,
       busy: false,
@@ -3165,10 +3003,13 @@ async function processDripWave(dripId: string, allowPaused = false) {
       sentCount: 0,
       failedCount: 0,
       skippedCount: 0,
-      errors: ['RESEND_API_KEY is not configured in server Secrets.'],
+      errors: [
+        'No email provider API key is configured in server Secrets (set RESEND_API_KEY, BREVO_API_KEY, or MAILJET_API_KEY + MAILJET_SECRET_KEY).',
+      ],
     };
   }
-  if (!getUnsubscribeSecret()) {
+  const unsubSecret = getUnsubscribeSecret();
+  if (!unsubSecret) {
     return {
       ok: false,
       busy: false,
@@ -3268,8 +3109,11 @@ async function processDripWave(dripId: string, allowPaused = false) {
           errors: [dripFromCheck.error || 'Drip campaign From email must use the mail. subdomain.'],
         };
       }
-      const dispatchRes = await dispatchResendBatch({
-        resendApiKey,
+      const dispatchRes = await dispatchWithProviderOverflow({
+        env: providerConfig,
+        quotaStatus: getResendUsage24h(),
+        preferredRoute: 'auto',
+        unsubSecret,
         campaignId: drip.campaignId || drip.id,
         recipients: toSend.map((r) => ({
           id: r.id,
@@ -3313,7 +3157,7 @@ async function processDripWave(dripId: string, allowPaused = false) {
           toSendOutcomes.push({
             itemId: rec.itemId,
             status: 'queued',
-            errorMessage: 'Paused at Resend 100/24h free quota',
+            errorMessage: 'Paused cleanly at combined daily email quota',
           });
         } else {
           toSendOutcomes.push({
@@ -3414,9 +3258,11 @@ app.post('/api/admin/newsletter/drip/tick', async (_req, res) => {
 });
 
 app.post('/api/admin/newsletter/drip', (req, res) => {
-  const resendApiKey = (process.env.RESEND_API_KEY || '').trim();
-  if (!resendApiKey) {
-    res.status(500).json({ error: 'RESEND_API_KEY is not configured in server Secrets.' });
+  if (!hasAnyEmailProviderConfigured(getProcessEmailProviderConfig())) {
+    res.status(500).json({
+      error:
+        'No email provider API key is configured in server Secrets (set RESEND_API_KEY, BREVO_API_KEY, or MAILJET_API_KEY + MAILJET_SECRET_KEY).',
+    });
     return;
   }
   if (!getUnsubscribeSecret()) {
@@ -3944,7 +3790,7 @@ async function startServer() {
 
   const dripSchedulerTimer = setInterval(async () => {
     if (isDripTickRunning) return;
-    if (!(process.env.RESEND_API_KEY || '').trim()) return;
+    if (!hasAnyEmailProviderConfigured(getProcessEmailProviderConfig())) return;
     isDripTickRunning = true;
     try {
       const dueIds = listDueDripCampaignIds(new Date().toISOString());

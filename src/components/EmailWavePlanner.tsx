@@ -15,6 +15,7 @@ import {
   Wand2,
   X,
 } from 'lucide-react';
+import { AnimatedCounter } from './AnimatedCounter';
 import type {
   EmailWaveRecord,
   NewsletterSubscriberRecord,
@@ -794,39 +795,43 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
               </div>
 
               {/* Animated Progress Bar while saving 10,000 emails across waves */}
-              {csvSplitProgress && (
-                <div className="p-2.5 rounded-md bg-blue-50 dark:bg-sky-950/40 border border-blue-200 dark:border-sky-900/70 space-y-1.5 text-xs">
-                  <div className="flex items-center justify-between font-semibold text-[#0F2A44] dark:text-teal-400">
-                    <span className="inline-flex items-center gap-1.5">
-                      <span className="w-2 h-2 rounded-full bg-[#0066CC] animate-ping" />
-                      Saving #{csvSplitProgress.currentWaveKey} (Wave {csvSplitProgress.currentWaveIndex} of{' '}
-                      {csvSplitProgress.totalWaves}) permanently to DB...
-                    </span>
-                    <span className="tabular-nums">
-                      {csvSplitProgress.loggedCount.toLocaleString()} / {csvSplitProgress.totalCount.toLocaleString()} (
-                      {Math.min(
-                        100,
-                        Math.round((csvSplitProgress.loggedCount / Math.max(1, csvSplitProgress.totalCount)) * 100)
-                      )}
-                      %)
-                    </span>
+              {csvSplitProgress && (() => {
+                const savePct = Math.min(
+                  100,
+                  Math.round((csvSplitProgress.loggedCount / Math.max(1, csvSplitProgress.totalCount)) * 100)
+                );
+                return (
+                  <div className="p-3 rounded-md bg-blue-50/90 dark:bg-sky-950/45 border border-blue-200 dark:border-sky-800/70 space-y-2 text-xs wave-card-active-sky">
+                    <div className="flex flex-wrap items-center justify-between gap-2 font-semibold text-[#0F2A44] dark:text-teal-300">
+                      <span className="inline-flex items-center gap-2">
+                        <span className="relative flex h-2.5 w-2.5 shrink-0 items-center justify-center" aria-hidden="true">
+                          <span className="wave-beacon-ring absolute inset-0 rounded-full bg-[#0066CC] dark:bg-teal-400" />
+                          <span className="wave-beacon-ring-delayed absolute inset-0 rounded-full bg-[#0066CC] dark:bg-teal-400" />
+                          <span className="wave-beacon-core relative inline-flex h-1.5 w-1.5 rounded-full bg-[#0066CC] dark:bg-teal-400" />
+                        </span>
+                        <span>
+                          Saving #{csvSplitProgress.currentWaveKey} (Wave{' '}
+                          <AnimatedCounter value={csvSplitProgress.currentWaveIndex} /> of{' '}
+                          {csvSplitProgress.totalWaves}) permanently to DB...
+                        </span>
+                      </span>
+                      <span className="tabular-nums">
+                        <AnimatedCounter value={csvSplitProgress.loggedCount} /> /{' '}
+                        <AnimatedCounter value={csvSplitProgress.totalCount} highlightOnChange={false} /> (
+                        <AnimatedCounter value={savePct} suffix="%" />)
+                      </span>
+                    </div>
+                    <div className="w-full h-2.5 bg-blue-100 dark:bg-slate-800/90 border border-blue-200/70 dark:border-slate-700/80 rounded-full overflow-hidden">
+                      <div
+                        className="h-full bg-gradient-to-r from-[#0F2A44] via-[#0066CC] to-[#2B6CB0] wave-progress-fill wave-progress-stripes wave-progress-shimmer rounded-full"
+                        style={{
+                          width: `${Math.max(3, savePct)}%`,
+                        }}
+                      />
+                    </div>
                   </div>
-                  <div className="w-full h-2.5 bg-blue-100 rounded-full overflow-hidden">
-                    <div
-                      className="h-full bg-gradient-to-r from-[#0F2A44] via-[#0066CC] to-[#2B6CB0] wave-progress-fill wave-progress-stripes wave-progress-shimmer rounded-full"
-                      style={{
-                        width: `${Math.max(
-                          3,
-                          Math.min(
-                            100,
-                            Math.round((csvSplitProgress.loggedCount / Math.max(1, csvSplitProgress.totalCount)) * 100)
-                          )
-                        )}%`,
-                      }}
-                    />
-                  </div>
-                </div>
-              )}
+                );
+              })()}
 
               <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                 <span className="text-[11px] text-slate-500 dark:text-slate-400">
@@ -1169,11 +1174,26 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
                   wave.activeCount > 0
                     ? Math.min(100, Math.round((wave.sentCount / wave.activeCount) * 100))
                     : 0;
+                const isWaveSending = wave.status === 'sending';
                 return (
-                  <div key={wave.id} className="bg-white dark:bg-[#0F1623]">
+                  <div
+                    key={wave.id}
+                    className={`transition-colors duration-300 ${
+                      isWaveSending
+                        ? 'bg-emerald-50/35 dark:bg-emerald-950/20 wave-card-active-emerald'
+                        : 'bg-white dark:bg-[#0F1623]'
+                    }`}
+                  >
                     <div className="p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
                       <div className="space-y-1 min-w-0">
                         <div className="flex flex-wrap items-center gap-2">
+                          {isWaveSending && (
+                            <span className="relative flex h-2.5 w-2.5 shrink-0 items-center justify-center" aria-hidden="true">
+                              <span className="wave-beacon-ring absolute inset-0 rounded-full bg-emerald-500" />
+                              <span className="wave-beacon-ring-delayed absolute inset-0 rounded-full bg-emerald-500" />
+                              <span className="wave-beacon-core relative inline-flex h-1.5 w-1.5 rounded-full bg-emerald-600 dark:bg-emerald-400" />
+                            </span>
+                          )}
                           <span className="font-mono text-[11px] font-bold px-2 py-0.5 rounded bg-[#0F2A44] text-white">
                             #{wave.waveKey}
                           </span>
@@ -1182,6 +1202,8 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
                             className={`text-[10px] font-bold uppercase px-1.5 py-0.5 rounded border ${
                               wave.status === 'completed'
                                 ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 border-emerald-200 dark:border-emerald-900/70'
+                                : wave.status === 'sending'
+                                ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800/80'
                                 : wave.status === 'ready'
                                 ? 'bg-blue-50 dark:bg-sky-950/40 text-[#0F2A44] dark:text-teal-400 border-blue-200 dark:border-sky-900/70'
                                 : 'bg-slate-100 dark:bg-slate-800/80 text-slate-600 dark:text-slate-400 border-slate-200 dark:border-slate-800'
@@ -1192,16 +1214,27 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
                         </div>
                         <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-slate-600 dark:text-slate-400">
                           <span>
-                            <strong className="text-slate-900 dark:text-slate-100">{wave.totalCount}</strong> logged
+                            <strong className="text-slate-900 dark:text-slate-100">
+                              <AnimatedCounter value={wave.totalCount} />
+                            </strong>{' '}
+                            logged
                           </span>
                           <span>
-                            <strong className="text-emerald-700 dark:text-emerald-400">{wave.activeCount}</strong> active
+                            <strong className="text-emerald-700 dark:text-emerald-400">
+                              <AnimatedCounter value={wave.activeCount} />
+                            </strong>{' '}
+                            active
                           </span>
                           <span>
-                            <strong className="text-[#0066CC] dark:text-sky-400">{wave.sentCount}</strong> sent ({pctSent}%)
+                            <strong className="text-[#0066CC] dark:text-sky-400">
+                              <AnimatedCounter value={wave.sentCount} />
+                            </strong>{' '}
+                            sent (<AnimatedCounter value={pctSent} suffix="%" />)
                           </span>
                           {wave.suppressedCount > 0 && (
-                            <span className="text-amber-700 dark:text-amber-300">{wave.suppressedCount} suppressed</span>
+                            <span className="text-amber-700 dark:text-amber-300">
+                              <AnimatedCounter value={wave.suppressedCount} /> suppressed
+                            </span>
                           )}
                           <span className="inline-flex items-center gap-1 text-slate-500 dark:text-slate-400">
                             <Clock className="w-3 h-3" />

@@ -157,11 +157,28 @@ export interface SubscriberTagCount {
   subscribed: number;
 }
 
+export type EmailProviderId = 'resend' | 'brevo' | 'mailjet';
+
+export type EmailDispatchRoute = 'auto' | EmailProviderId;
+
+export interface EmailProviderQuotaDetail {
+  id: EmailProviderId;
+  label: string;
+  configured: boolean;
+  dailyLimit: number;
+  sentLast24h: number;
+  alertEmailsLast24h: number;
+  usedLast24h: number;
+  remainingLast24h: number;
+}
+
 export interface ResendQuotaStatus {
   sentLast24h: number;
   alertEmailsLast24h: number;
   totalLast24h: number;
   dailyLimit: number;
+  configuredProviders?: EmailProviderId[];
+  providers?: Record<EmailProviderId, EmailProviderQuotaDetail>;
 }
 
 export interface NewsletterCampaignRecord {
@@ -189,6 +206,7 @@ export interface NewsletterSendLogRecord {
   subscriberId: string;
   recipientEmail: string;
   resendMessageId: string;
+  provider?: string;
   waveTag?: string;
   status: 'sent' | 'delivered' | 'bounced' | 'complained' | 'failed';
   sentAt: string;

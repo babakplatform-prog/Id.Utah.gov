@@ -558,13 +558,101 @@ body {
   animation: dispatchSuccessPulseRing 1.1s cubic-bezier(0.16, 1, 0.3, 1) 120ms 2 forwards;
 }
 
+/* Smooth Organic Beacon Pulse & Live Wave Execution Card Motion */
+@keyframes waveBeaconHalo {
+  0% {
+    opacity: 0.62;
+    transform: scale(0.85);
+  }
+  70% {
+    opacity: 0.18;
+  }
+  100% {
+    opacity: 0;
+    transform: scale(2.55);
+  }
+}
+
+@keyframes waveBeaconCore {
+  0%, 100% {
+    transform: scale(0.92);
+    opacity: 0.92;
+  }
+  50% {
+    transform: scale(1.1);
+    opacity: 1;
+  }
+}
+
+@keyframes waveCardGlowEmerald {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0), inset 0 1px 0 0 rgba(16, 185, 129, 0.12);
+  }
+  50% {
+    box-shadow: 0 4px 18px -4px rgba(16, 185, 129, 0.2), inset 0 1px 0 0 rgba(16, 185, 129, 0.24);
+  }
+}
+
+@keyframes waveCardGlowSky {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(0, 102, 204, 0), inset 0 1px 0 0 rgba(0, 102, 204, 0.08);
+  }
+  50% {
+    box-shadow: 0 4px 18px -4px rgba(0, 102, 204, 0.18), inset 0 1px 0 0 rgba(0, 102, 204, 0.2);
+  }
+}
+
+@keyframes waveCounterTick {
+  0% {
+    transform: translateY(-1.5px) scale(1.06);
+    filter: brightness(1.12);
+  }
+  100% {
+    transform: translateY(0) scale(1);
+    filter: brightness(1);
+  }
+}
+
+.wave-beacon-ring {
+  animation: waveBeaconHalo 2.2s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+  will-change: transform, opacity;
+}
+
+.wave-beacon-ring-delayed {
+  animation: waveBeaconHalo 2.2s cubic-bezier(0.22, 1, 0.36, 1) 1.1s infinite;
+  will-change: transform, opacity;
+}
+
+.wave-beacon-core {
+  animation: waveBeaconCore 2.2s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.wave-card-active-emerald {
+  animation: waveCardGlowEmerald 2.8s ease-in-out infinite;
+}
+
+.wave-card-active-sky {
+  animation: waveCardGlowSky 3.2s ease-in-out infinite;
+}
+
+.wave-counter-tick {
+  animation: waveCounterTick 380ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .wave-progress-stripes,
   .wave-progress-shimmer::after,
   .dispatch-banner-enter,
   .dispatch-success-banner,
   .dispatch-check-badge,
-  .dispatch-pulse-ring {
+  .dispatch-pulse-ring,
+  .wave-beacon-ring,
+  .wave-beacon-ring-delayed,
+  .wave-beacon-core,
+  .wave-card-active-emerald,
+  .wave-card-active-sky,
+  .wave-counter-tick {
     animation: none;
   }
   .dispatch-check-path {

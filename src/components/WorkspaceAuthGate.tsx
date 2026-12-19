@@ -289,7 +289,7 @@ export const WorkspaceAuthGate: React.FC<WorkspaceAuthGateProps> = ({
             <div className="rounded-xl border border-amber-300/80 dark:border-amber-700/70 bg-amber-50/90 dark:bg-amber-950/35 px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-200 leading-relaxed space-y-1">
               <div className="font-semibold">D1-Lite Test Mode Available</div>
               <p>
-                Cloudflare D1 reached its daily free-tier read limit (resets at midnight UTC). Sign in on the{' '}
+                Cloudflare D1 reached its daily read limit (resets at midnight UTC). Sign in on the{' '}
                 <strong>Access Code</strong> tab with your{' '}
                 <code className="font-mono text-[11px] bg-amber-100/80 dark:bg-amber-900/50 px-1 py-0.5 rounded">
                   ADMIN_ACCESS_CODE

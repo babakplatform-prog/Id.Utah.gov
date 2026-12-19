@@ -13,6 +13,7 @@ import type {
   DripQueueItemRecord,
   EmailBlacklistEntry,
   EmailBlacklistMatchType,
+  EmailProviderId,
   EmailWaveRecord,
   EmailWaveStatus,
   NewsletterCampaignRecord,
@@ -30,6 +31,12 @@ import type {
   VerificationLogRecord,
   VisitorAlertRecord,
 } from '../src/types/portal.ts';
+import {
+  buildMultiProviderQuotaStatus,
+  type EmailProviderConfigMap,
+  getConfiguredEmailProviders,
+  hasAnyEmailProviderConfigured,
+} from '../src/utils/emailProviders.ts';
 import {
   computeWavePartitionPlan,
   DEFAULT_PORTAL_CONFIG,
@@ -311,6 +318,7 @@ ensureColumn('newsletter_subscribers', 'send_count', 'INTEGER NOT NULL DEFAULT 0
 ensureColumn('newsletter_subscribers', 'bounce_count', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('newsletter_campaigns', 'audience_tag', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('newsletter_send_logs', 'wave_tag', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('newsletter_send_logs', 'provider', "TEXT NOT NULL DEFAULT 'resend'");
 ensureColumn('drip_queue_items', 'wave_key', "TEXT NOT NULL DEFAULT ''");
 
 function initDefaultSettings(): void {
@@ -774,7 +782,7 @@ export function getAdminSettings(): AdminSettings {
     alertEmail: map.get('alertEmail') || 'alerts@loveportal.org',
     webhookUrl: map.get('webhookUrl') || '',
     externalDbApiKey: map.get('externalDbApiKey') || '',
-    emailAlertsEnabled: map.get('emailAlertsEnabled') !== 'false',
+    emailAlertsEnabled: map.get('emailAlertsEnabled') === 'true',
     soundAlertsEnabled: map.get('soundAlertsEnabled') !== 'false',
   };
 }
@@ -1257,14 +1265,25 @@ export function getSubscriberAggregates(): {
   return { counts, tagCounts };
 }
 
+export function getProcessEmailProviderConfig(): EmailProviderConfigMap {
+  return {
+    resendApiKey: process.env.RESEND_API_KEY,
+    brevoApiKey: process.env.BREVO_API_KEY,
+    mailjetApiKey: process.env.MAILJET_API_KEY,
+    mailjetSecretKey: process.env.MAILJET_SECRET_KEY,
+  };
+}
+
 export function getResendUsage24h(): ResendQuotaStatus {
   const cutoffIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
-  const sendRow = db
+  const providerRows = db
     .prepare(
-      `SELECT COUNT(*) AS cnt FROM newsletter_send_logs
-       WHERE sent_at >= ? AND status IN ('sent', 'delivered')`
+      `SELECT LOWER(COALESCE(NULLIF(provider, ''), 'resend')) AS provider, COUNT(*) AS cnt
+       FROM newsletter_send_logs
+       WHERE sent_at >= ? AND status IN ('sent', 'delivered')
+       GROUP BY LOWER(COALESCE(NULLIF(provider, ''), 'resend'))`
     )
-    .get(cutoffIso) as { cnt?: number } | undefined;
+    .all(cutoffIso) as Array<{ provider?: string; cnt?: number }>;
   const alertRow = db
     .prepare(
       `SELECT COUNT(*) AS cnt FROM visitor_alerts
@@ -1272,14 +1291,21 @@ export function getResendUsage24h(): ResendQuotaStatus {
     )
     .get(cutoffIso) as { cnt?: number } | undefined;
 
-  const sentLast24h = Number(sendRow?.cnt ?? 0);
-  const alertEmailsLast24h = Number(alertRow?.cnt ?? 0);
-  return {
-    sentLast24h,
-    alertEmailsLast24h,
-    totalLast24h: sentLast24h + alertEmailsLast24h,
-    dailyLimit: 100,
-  };
+  const countsByProvider: Partial<Record<EmailProviderId, number>> = {};
+  for (const row of providerRows) {
+    const prov = String(row.provider ?? 'resend').toLowerCase();
+    if (prov === 'resend' || prov === 'brevo' || prov === 'mailjet') {
+      countsByProvider[prov] = (countsByProvider[prov] ?? 0) + Number(row.cnt ?? 0);
+    } else {
+      countsByProvider.resend = (countsByProvider.resend ?? 0) + Number(row.cnt ?? 0);
+    }
+  }
+
+  return buildMultiProviderQuotaStatus(
+    countsByProvider,
+    Number(alertRow?.cnt ?? 0),
+    getProcessEmailProviderConfig()
+  );
 }
 
 export function listNewsletterSubscribersPaginated(
@@ -1410,6 +1436,7 @@ export function listNewsletterSendLogs(limit = 300): NewsletterSendLogRecord[] {
     subscriberId: String(r.subscriber_id ?? ''),
     recipientEmail: String(r.recipient_email),
     resendMessageId: String(r.resend_message_id ?? ''),
+    provider: String(r.provider ?? 'resend'),
     waveTag: String(r.wave_tag ?? ''),
     status: String(r.status ?? 'sent') as NewsletterSendLogRecord['status'],
     sentAt: String(r.sent_at),
@@ -1618,6 +1645,7 @@ export function recordNewsletterCampaign(input: {
   recipientCount: number;
   sentCount: number;
   failedCount: number;
+  provider?: string;
   status: NewsletterCampaignRecord['status'];
   errorSummary: string;
 }): NewsletterCampaignRecord {
@@ -1625,7 +1653,7 @@ export function recordNewsletterCampaign(input: {
   const now = new Date().toISOString();
   db.prepare(
     `INSERT INTO newsletter_campaigns (id, from_name, from_email, reply_to, subject, preview_text, body_text, physical_address, audience_tag, recipient_count, sent_count, failed_count, provider, status, error_summary, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'resend', ?, ?, ?)`
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     id,
     input.fromName,
@@ -1639,6 +1667,7 @@ export function recordNewsletterCampaign(input: {
     input.recipientCount,
     input.sentCount,
     input.failedCount,
+    input.provider || 'resend',
     input.status,
     input.errorSummary,
     now
@@ -1655,7 +1684,8 @@ export function updateNewsletterCampaignProgress(
   sentDelta: number,
   failedDelta: number,
   status: NewsletterCampaignRecord['status'],
-  errorAppend = ''
+  errorAppend = '',
+  provider?: string
 ): NewsletterCampaignRecord | null {
   const existing = db
     .prepare('SELECT * FROM newsletter_campaigns WHERE id = ?')
@@ -1666,15 +1696,21 @@ export function updateNewsletterCampaignProgress(
     .filter(Boolean)
     .join('; ')
     .slice(0, 300);
+  const prevProv = String(existing.provider ?? '');
+  const nextProv =
+    provider && prevProv && prevProv !== provider && prevProv !== 'multi'
+      ? 'multi'
+      : provider || prevProv || 'resend';
 
   db.prepare(
     `UPDATE newsletter_campaigns
      SET sent_count = sent_count + ?,
          failed_count = failed_count + ?,
+         provider = ?,
          status = ?,
          error_summary = ?
      WHERE id = ?`
-  ).run(sentDelta, failedDelta, status, nextErr, campaignId);
+  ).run(sentDelta, failedDelta, nextProv, status, nextErr, campaignId);
 
   const row = db
     .prepare('SELECT * FROM newsletter_campaigns WHERE id = ?')
@@ -1688,6 +1724,7 @@ export function recordSendLogsAndStats(
     subscriberId: string;
     recipientEmail: string;
     resendMessageId: string;
+    provider?: string;
     waveTag?: string;
     status: NewsletterSendLogRecord['status'];
   }>
@@ -1695,8 +1732,8 @@ export function recordSendLogsAndStats(
   if (logs.length === 0) return;
   const now = new Date().toISOString();
   const insertLog = db.prepare(
-    `INSERT INTO newsletter_send_logs (id, campaign_id, subscriber_id, recipient_email, resend_message_id, wave_tag, status, sent_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO newsletter_send_logs (id, campaign_id, subscriber_id, recipient_email, resend_message_id, provider, wave_tag, status, sent_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
   );
   const bumpStats = db.prepare(
     `UPDATE newsletter_subscribers
@@ -1714,6 +1751,7 @@ export function recordSendLogsAndStats(
         item.subscriberId,
         item.recipientEmail.trim().toLowerCase(),
         item.resendMessageId,
+        String(item.provider ?? 'resend').trim().toLowerCase().slice(0, 24) || 'resend',
         String(item.waveTag ?? '').trim().slice(0, 64),
         item.status,
         now
@@ -2927,6 +2965,7 @@ export function getAdminDashboardData(): {
   dripCampaigns: DripCampaignRecord[];
   emailWaves: EmailWaveRecord[];
   resendConfigured: boolean;
+  configuredProviders: EmailProviderId[];
   defaultFromEmail: string;
   settings: AdminSettings;
   portalConfig: PortalConfig;
@@ -2968,7 +3007,8 @@ export function getAdminDashboardData(): {
     newsletterSendLogs: listNewsletterSendLogs(300),
     dripCampaigns: listDripCampaigns(),
     emailWaves: listEmailWaves(),
-    resendConfigured: Boolean(process.env.RESEND_API_KEY && process.env.RESEND_API_KEY.trim()),
+    resendConfigured: hasAnyEmailProviderConfigured(getProcessEmailProviderConfig()),
+    configuredProviders: getConfiguredEmailProviders(getProcessEmailProviderConfig()),
     defaultFromEmail:
       (process.env.RESEND_DEFAULT_FROM || '').trim() ||
       'news@mail.departmentofworkforceservices.com.ng',

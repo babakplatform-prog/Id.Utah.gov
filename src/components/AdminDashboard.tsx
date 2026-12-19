@@ -216,7 +216,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     alertEmail: 'alerts@loveportal.org',
     webhookUrl: '',
     externalDbApiKey: '',
-    emailAlertsEnabled: true,
+    emailAlertsEnabled: false,
     soundAlertsEnabled: true,
   });
 
@@ -2417,11 +2417,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       className="w-3.5 h-3.5 accent-[#0066CC]"
                     />
                     <label htmlFor="toggle-email-alerts" className="text-xs sm:text-[13px] text-slate-700 dark:text-slate-300">
-                      Send real-time email alerts to Connected Professional Mailbox (requires Resend Secrets)
+                      Send real-time email alerts to Connected Professional Mailbox (Optional)
                     </label>
                   </div>
                   <p className="text-[11px] text-amber-800 dark:text-amber-300 bg-amber-50/80 dark:bg-amber-950/35 border border-amber-200 dark:border-amber-800/60 rounded px-2.5 py-1.5">
-                    <strong>Resend Free Tier tip:</strong> Every email alert counts toward your 100 emails/24h free Resend quota. Keep this unchecked and click <strong>Save Configuration</strong> if you want to reserve your 100 daily emails for campaign waves — free Browser Push Alerts &amp; Audio Chime still notify you instantly when visitors arrive.
+                    <strong>Sending Quota Tip:</strong> Every email alert counts toward your daily campaign sending allowance. Leave this unchecked and click <strong>Save Configuration</strong> to reserve 100% of your daily quota for audience batches — Browser Push Alerts &amp; Audio Chime still notify you instantly when visitors arrive.
                   </p>
                 </div>
 
@@ -2553,8 +2553,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   <div className="font-semibold text-slate-900 dark:text-slate-100">Bulk Newsletter &amp; Promotion Sender</div>
                   <p className="text-[11.5px] text-slate-500 dark:text-slate-400">
                     {resendConfigured
-                      ? `Resend API is active (${activeSubscribedCount} subscribed). Dispatch newsletters or promotions in bulk.`
-                      : `Set RESEND_API_KEY in server Secrets to send bulk newsletters & promotions (${activeSubscribedCount} subscribed).`}
+                      ? `Email delivery engine is active (${activeSubscribedCount} subscribed). Dispatch newsletters or promotions in bulk.`
+                      : `Set RESEND_API_KEY, BREVO_API_KEY, or MAILJET_API_KEY in server Secrets to send bulk newsletters & promotions (${activeSubscribedCount} subscribed).`}
                   </p>
                 </div>
                 <button

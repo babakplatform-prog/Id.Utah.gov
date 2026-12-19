@@ -36,6 +36,7 @@ import {
 import type {
   ClaimantSessionRecord,
   DripCampaignRecord,
+  EmailProviderId,
   EmailWaveRecord,
   NewsletterCampaignRecord,
   NewsletterSendLogRecord,
@@ -156,6 +157,7 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
   const [sessions, setSessions] = useState<ClaimantSessionRecord[]>([]);
   const [accounts, setAccounts] = useState<RegisteredAccountRecord[]>([]);
   const [resendConfigured, setResendConfigured] = useState(false);
+  const [configuredProviders, setConfiguredProviders] = useState<EmailProviderId[]>([]);
   const [webhookConfigured, setWebhookConfigured] = useState(false);
   const [d1QuotaExceeded, setD1QuotaExceeded] = useState(false);
   const [alertEmail, setAlertEmail] = useState('');
@@ -252,6 +254,7 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
           dripCampaigns?: DripCampaignRecord[];
           emailWaves?: EmailWaveRecord[];
           resendConfigured?: boolean;
+          configuredProviders?: EmailProviderId[];
           webhookConfigured?: boolean;
           d1QuotaExceeded?: boolean;
         }>(newsRes);
@@ -265,6 +268,11 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
           setDripCampaigns(parsed.data.dripCampaigns ?? []);
           setEmailWaves(parsed.data.emailWaves ?? []);
           setResendConfigured(Boolean(parsed.data.resendConfigured));
+          if (Array.isArray(parsed.data.configuredProviders)) {
+            setConfiguredProviders(parsed.data.configuredProviders);
+          } else if (parsed.data.resendQuota?.configuredProviders) {
+            setConfiguredProviders(parsed.data.resendQuota.configuredProviders);
+          }
           setWebhookConfigured(Boolean(parsed.data.webhookConfigured));
           setD1QuotaExceeded(Boolean(parsed.data.d1QuotaExceeded));
         }
@@ -772,7 +780,7 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
               </span>
             </div>
             <div className="flex items-center justify-between">
-              <span className="text-slate-500 dark:text-slate-400">Resend Engine</span>
+              <span className="text-slate-500 dark:text-slate-400">Email Engine</span>
               <span
                 className={`font-medium ${
                   resendConfigured
@@ -780,7 +788,11 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
                     : 'text-amber-600 dark:text-amber-400'
                 }`}
               >
-                {resendConfigured ? 'Connected' : 'Setup Needed'}
+                {resendConfigured
+                  ? configuredProviders.length > 1
+                    ? `${configuredProviders.length} Active`
+                    : 'Connected'
+                  : 'Setup Needed'}
               </span>
             </div>
           </div>
@@ -983,7 +995,7 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
               <div className="space-y-0.5 leading-relaxed">
                 <div className="font-semibold">D1-Lite Test Mode Active</div>
                 <p>
-                  Cloudflare D1 reached its daily free-tier read limit (automatically resets at midnight UTC).
+                  Cloudflare D1 reached its daily read limit (automatically resets at midnight UTC).
                   You can still edit email copy, run spam &amp; deliverability checks, and send live{' '}
                   <strong>Resend inbox tests</strong> right now — database-backed audience lists and campaign history will resume automatically once D1 resets.
                 </p>
@@ -1246,6 +1258,7 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
             sessions={sessions}
             accounts={accounts}
             resendConfigured={resendConfigured}
+            configuredProviders={configuredProviders}
             webhookConfigured={webhookConfigured}
             adminAlertEmail={alertEmail}
             showStatusMessage={showStatusMessage}

@@ -4,6 +4,8 @@ import type {
   DripQueueItemRecord,
   EmailBlacklistEntry,
   EmailBlacklistMatchType,
+  EmailDispatchRoute,
+  EmailProviderId,
   EmailWaveRecord,
   EmailWaveStatus,
   NewsletterCampaignRecord,
@@ -15,6 +17,14 @@ import type {
   SubscriberStatus,
   SubscriberTagCount,
 } from '../src/types/portal';
+import {
+  buildMultiProviderQuotaStatus,
+  dispatchWithProviderOverflow,
+  type EmailProviderConfigMap,
+  getConfiguredEmailProviders,
+  hasAnyEmailProviderConfigured,
+  parsePreferredEmailRoute,
+} from '../src/utils/emailProviders';
 import {
   buildBlacklistIndex,
   evaluateSingleRecipientPreDispatch,
@@ -71,6 +81,9 @@ export interface PagesEnv {
   RESEND_API_KEY?: string;
   RESEND_DEFAULT_FROM?: string;
   RESEND_WEBHOOK_SECRET?: string;
+  BREVO_API_KEY?: string;
+  MAILJET_API_KEY?: string;
+  MAILJET_SECRET_KEY?: string;
   UNSUBSCRIBE_SECRET?: string;
   ADMIN_ALERT_EMAIL?: string;
   ADMIN_ALERT_WEBHOOK_URL?: string;
@@ -79,6 +92,23 @@ export interface PagesEnv {
   CLOUDFLARE_PAGES_ORIGIN?: string;
   ADMIN_ACCESS_CODE?: string;
   ADMIN_SESSION_SECRET?: string;
+}
+
+export function getEmailProviderConfigD1(env: PagesEnv): EmailProviderConfigMap {
+  return {
+    resendApiKey: env.RESEND_API_KEY,
+    brevoApiKey: env.BREVO_API_KEY,
+    mailjetApiKey: env.MAILJET_API_KEY,
+    mailjetSecretKey: env.MAILJET_SECRET_KEY,
+  };
+}
+
+export function getConfiguredEmailProvidersD1(env: PagesEnv): EmailProviderId[] {
+  return getConfiguredEmailProviders(getEmailProviderConfigD1(env));
+}
+
+export function hasAnyEmailProviderD1(env: PagesEnv): boolean {
+  return hasAnyEmailProviderConfigured(getEmailProviderConfigD1(env));
 }
 
 export function getUnsubscribeSecretD1(env: PagesEnv): string {
@@ -313,6 +343,7 @@ export async function ensureComplianceTablesD1(db: D1Database): Promise<void> {
   await ensureColumnD1(db, 'newsletter_subscribers', 'bounce_count', 'INTEGER NOT NULL DEFAULT 0');
   await ensureColumnD1(db, 'newsletter_campaigns', 'audience_tag', "TEXT NOT NULL DEFAULT ''");
   await ensureColumnD1(db, 'newsletter_send_logs', 'wave_tag', "TEXT NOT NULL DEFAULT ''");
+  await ensureColumnD1(db, 'newsletter_send_logs', 'provider', "TEXT NOT NULL DEFAULT 'resend'");
   await ensureColumnD1(db, 'drip_queue_items', 'wave_key', "TEXT NOT NULL DEFAULT ''");
 }
 
@@ -441,16 +472,21 @@ export async function getSubscriberAggregatesD1(db: D1Database): Promise<{
   return { counts, tagCounts };
 }
 
-export async function getResendUsage24hD1(db: D1Database): Promise<ResendQuotaStatus> {
+export async function getResendUsage24hD1(
+  db: D1Database,
+  env: PagesEnv = {}
+): Promise<ResendQuotaStatus> {
   const cutoffIso = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
-  const [sendRow, alertRow] = await Promise.all([
+  const [providerRows, alertRow] = await Promise.all([
     db
       .prepare(
-        `SELECT COUNT(*) AS cnt FROM newsletter_send_logs
-         WHERE sent_at >= ? AND status IN ('sent', 'delivered')`
+        `SELECT LOWER(COALESCE(NULLIF(provider, ''), 'resend')) AS provider, COUNT(*) AS cnt
+         FROM newsletter_send_logs
+         WHERE sent_at >= ? AND status IN ('sent', 'delivered')
+         GROUP BY LOWER(COALESCE(NULLIF(provider, ''), 'resend'))`
       )
       .bind(cutoffIso)
-      .first<{ cnt: number }>(),
+      .all<{ provider: string; cnt: number }>(),
     db
       .prepare(
         `SELECT COUNT(*) AS cnt FROM visitor_alerts
@@ -460,14 +496,21 @@ export async function getResendUsage24hD1(db: D1Database): Promise<ResendQuotaSt
       .first<{ cnt: number }>(),
   ]);
 
-  const sentLast24h = Number(sendRow?.cnt ?? 0);
-  const alertEmailsLast24h = Number(alertRow?.cnt ?? 0);
-  return {
-    sentLast24h,
-    alertEmailsLast24h,
-    totalLast24h: sentLast24h + alertEmailsLast24h,
-    dailyLimit: 100,
-  };
+  const countsByProvider: Partial<Record<EmailProviderId, number>> = {};
+  for (const row of providerRows.results) {
+    const prov = String(row.provider ?? 'resend').toLowerCase();
+    if (prov === 'resend' || prov === 'brevo' || prov === 'mailjet') {
+      countsByProvider[prov] = (countsByProvider[prov] ?? 0) + Number(row.cnt ?? 0);
+    } else {
+      countsByProvider.resend = (countsByProvider.resend ?? 0) + Number(row.cnt ?? 0);
+    }
+  }
+
+  return buildMultiProviderQuotaStatus(
+    countsByProvider,
+    Number(alertRow?.cnt ?? 0),
+    getEmailProviderConfigD1(env)
+  );
 }
 
 export async function countSubscribersD1(
@@ -641,6 +684,7 @@ export async function listSendLogsD1(
     subscriberId: String(r.subscriber_id ?? ''),
     recipientEmail: String(r.recipient_email),
     resendMessageId: String(r.resend_message_id ?? ''),
+    provider: String(r.provider ?? 'resend'),
     status: String(r.status ?? 'sent') as NewsletterSendLogRecord['status'],
     waveTag: String(r.wave_tag ?? ''),
     sentAt: String(r.sent_at),
@@ -953,7 +997,7 @@ export async function dispatchResendBatchD1(options: {
         if (resp.status === 429 && parsed.isDailyQuota) {
           dailyQuotaExceeded = true;
           errors.push(
-            'Resend Free Tier daily quota (100 emails/24h) reached. Sending paused — wait 24 hours before resuming.'
+            'Resend daily quota (100 emails/24h) reached. Sending paused — wait 24 hours before resuming.'
           );
         } else {
           errors.push(`Resend HTTP ${resp.status}: ${parsed.message}`);
@@ -991,7 +1035,7 @@ export async function dispatchResendBatchD1(options: {
           if (preReadErr.isDailyQuota) {
             dailyQuotaExceeded = true;
             errors.push(
-              'Resend Free Tier daily quota (100 emails/24h) reached. Sending paused cleanly — wait 24 hours before resuming.'
+              'Resend daily quota (100 emails/24h) reached. Sending paused cleanly — wait 24 hours before resuming.'
             );
             const remaining = options.recipients.slice(i);
             failedCount += remaining.length;
@@ -1033,7 +1077,7 @@ export async function dispatchResendBatchD1(options: {
           }
           errors.push(
             dailyQuotaExceeded
-              ? 'Resend Free Tier daily quota (100 emails/24h) reached. Sending paused cleanly — wait 24 hours before resuming.'
+              ? 'Resend daily quota (100 emails/24h) reached. Sending paused cleanly — wait 24 hours before resuming.'
               : `Resend batch HTTP ${resp.status}: ${parsed.message}`
           );
           chunkRecipients.forEach((rec) => {
@@ -1072,6 +1116,56 @@ export async function dispatchResendBatchD1(options: {
   return { sentCount, failedCount, dailyQuotaExceeded, errors, logs };
 }
 
+export async function dispatchMultiProviderBatchD1(
+  db: D1Database,
+  env: PagesEnv,
+  options: {
+    preferredRoute?: EmailDispatchRoute;
+    unsubSecret: string;
+    campaignId: string;
+    recipients: Array<{ id: string; email: string; name: string; waveTag?: string }>;
+    fromName: string;
+    fromEmail: string;
+    replyTo: string;
+    subject: string;
+    previewText: string;
+    bodyText: string;
+    physicalAddress: string;
+    campaignType: 'newsletter' | 'promotion';
+    ctaLabel: string;
+    ctaUrl: string;
+    waveTag?: string;
+    isTest: boolean;
+    delayMs: number;
+  }
+) {
+  const quotaStatus = options.isTest
+    ? buildMultiProviderQuotaStatus({}, 0, getEmailProviderConfigD1(env))
+    : await getResendUsage24hD1(db, env);
+
+  return dispatchWithProviderOverflow({
+    env: getEmailProviderConfigD1(env),
+    quotaStatus,
+    preferredRoute: parsePreferredEmailRoute(options.preferredRoute),
+    unsubSecret: options.unsubSecret,
+    campaignId: options.campaignId,
+    recipients: options.recipients,
+    fromName: options.fromName,
+    fromEmail: options.fromEmail,
+    replyTo: options.replyTo,
+    subject: options.subject,
+    previewText: options.previewText,
+    bodyText: options.bodyText,
+    physicalAddress: options.physicalAddress,
+    campaignType: options.campaignType,
+    ctaLabel: options.ctaLabel,
+    ctaUrl: options.ctaUrl,
+    waveTag: options.waveTag,
+    isTest: options.isTest,
+    delayMs: options.delayMs,
+  });
+}
+
 export async function recordSendLogsAndStatsD1(
   db: D1Database,
   logs: Array<{
@@ -1079,6 +1173,7 @@ export async function recordSendLogsAndStatsD1(
     subscriberId: string;
     recipientEmail: string;
     resendMessageId: string;
+    provider?: string;
     status: NewsletterSendLogRecord['status'];
     waveTag?: string;
   }>
@@ -1090,8 +1185,8 @@ export async function recordSendLogsAndStatsD1(
     statements.push(
       db
         .prepare(
-          `INSERT INTO newsletter_send_logs (id, campaign_id, subscriber_id, recipient_email, resend_message_id, status, wave_tag, sent_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+          `INSERT INTO newsletter_send_logs (id, campaign_id, subscriber_id, recipient_email, resend_message_id, provider, status, wave_tag, sent_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .bind(
           generateIdD1('slog'),
@@ -1099,6 +1194,7 @@ export async function recordSendLogsAndStatsD1(
           item.subscriberId,
           item.recipientEmail.trim().toLowerCase(),
           item.resendMessageId,
+          String(item.provider ?? 'resend').trim().toLowerCase().slice(0, 24) || 'resend',
           item.status,
           String(item.waveTag ?? '').trim().toLowerCase().slice(0, 64),
           now
@@ -1116,7 +1212,9 @@ export async function recordSendLogsAndStatsD1(
       );
     }
   }
-  await db.batch(statements);
+  for (let i = 0; i < statements.length; i += 50) {
+    await db.batch(statements.slice(i, i + 50));
+  }
 }
 
 export async function handleUnsubscribeRequestD1(
@@ -1666,21 +1764,21 @@ export async function runDripWaveD1(
   dailyQuotaExceeded?: boolean;
   errors: string[];
 }> {
-  const resendApiKey = (env.RESEND_API_KEY || '').trim();
+  const configuredProviders = getConfiguredEmailProvidersD1(env);
   const unsubSecret = getUnsubscribeSecretD1(env);
   const existingRow = await db.prepare('SELECT * FROM drip_campaigns WHERE id = ?').bind(dripId).first();
   if (!existingRow) {
     return { ok: false, drip: null, sentCount: 0, failedCount: 0, skippedCount: 0, errors: ['Drip campaign not found.'] };
   }
   const drip = mapDripCampaignRowD1(existingRow);
-  if (!resendApiKey) {
+  if (configuredProviders.length === 0) {
     return {
       ok: false,
       drip,
       sentCount: 0,
       failedCount: 0,
       skippedCount: 0,
-      errors: ['RESEND_API_KEY is not configured in Cloudflare Pages variables.'],
+      errors: ['No email provider API key (RESEND_API_KEY, BREVO_API_KEY, or MAILJET_API_KEY) is configured in Cloudflare Pages variables.'],
     };
   }
   if (!unsubSecret) {
@@ -1796,10 +1894,11 @@ export async function runDripWaveD1(
   let sentCount = 0;
   let failedCount = 0;
   let waveErrors: string[] = [];
+  let dispatchHitQuota = false;
 
   if (toSend.length > 0) {
-    const dispatchRes = await dispatchResendBatchD1({
-      resendApiKey,
+    const dispatchRes = await dispatchMultiProviderBatchD1(db, env, {
+      preferredRoute: 'auto',
       unsubSecret,
       campaignId: drip.campaignId || drip.id,
       recipients: toSend.map((r) => ({ id: r.id, email: r.email, name: r.name, waveTag: r.waveTag })),
@@ -1828,7 +1927,7 @@ export async function runDripWaveD1(
     failedCount = dispatchRes.failedCount;
     waveErrors = dispatchRes.errors;
     const errMsg = dispatchRes.errors[0] || '';
-    const quotaHit = Boolean(dispatchRes.dailyQuotaExceeded);
+    dispatchHitQuota = Boolean(dispatchRes.dailyQuotaExceeded);
     const requeueIds: string[] = [];
 
     for (const rec of toSend) {
@@ -1839,7 +1938,7 @@ export async function runDripWaveD1(
           status: 'sent',
           errorMessage: '',
         });
-      } else if (quotaHit) {
+      } else if (dispatchHitQuota) {
         requeueIds.push(rec.itemId);
       } else {
         outcomes.push({
@@ -1858,7 +1957,7 @@ export async function runDripWaveD1(
       for (let i = 0; i < requeueIds.length; i += 50) {
         await db.batch(
           requeueIds.slice(i, i + 50).map((itemId) =>
-            requeueStmt.bind('Paused at Resend 100/24h free quota', nowQuota, itemId)
+            requeueStmt.bind('Paused at combined daily email quota — resume after 24h rollover', nowQuota, itemId)
           )
         );
       }
@@ -1892,7 +1991,7 @@ export async function runDripWaveD1(
 
   const latestDripRow = await db.prepare('SELECT status FROM drip_campaigns WHERE id = ?').bind(dripId).first();
   const curStatus = String(latestDripRow?.status ?? drip.status);
-  const hitDailyQuota = waveErrors.some((e) => e.toLowerCase().includes('daily quota'));
+  const hitDailyQuota = dispatchHitQuota || waveErrors.some((e) => e.toLowerCase().includes('daily quota'));
   const nextStatus: DripCampaignStatus =
     curStatus === 'cancelled'
       ? 'cancelled'
