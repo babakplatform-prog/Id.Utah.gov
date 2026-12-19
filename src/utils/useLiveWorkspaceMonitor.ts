@@ -148,7 +148,12 @@ export function useLiveWorkspaceMonitor({
           headers: { Authorization: `Bearer ${adminToken}` },
           credentials: 'include',
         });
-        if (!active || !res.ok) return;
+        if (!active) return;
+        if (res.status === 503) {
+          quotaPausedRef.current = true;
+          return;
+        }
+        if (!res.ok) return;
         const parsed = await readApiJson<{
           alerts?: VisitorAlertRecord[];
           verificationLogs?: VerificationLogRecord[];
@@ -318,12 +323,12 @@ export function useLiveWorkspaceMonitor({
       if (active) void connectSse();
     });
 
-    // Ultra-lightweight ?scope=pulse check (24 rows max) every 15s while tab is visible
+    // Ultra-lightweight ?scope=pulse check (12 rows max) every 45s while tab is visible
     const pollInterval = window.setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
       if (quotaPausedRef.current) return;
       void pollDashboardEvents(isCloudflareRuntime ? 'pulse' : 'pulse');
-    }, 15000);
+    }, 45000);
 
     return () => {
       active = false;

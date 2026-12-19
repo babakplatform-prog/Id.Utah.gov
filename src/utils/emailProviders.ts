@@ -10,7 +10,7 @@ import {
   CANONICAL_SITE_URL,
   REQUIRED_FROM_NAME,
 } from './portalLogic';
-import { signUnsubscribeToken } from './unsubscribeToken';
+import { importUnsubscribeSigningKey, signUnsubscribeToken } from './unsubscribeToken';
 
 export interface EmailProviderConfigMap {
   resendApiKey?: string;
@@ -169,12 +169,15 @@ async function prepareRecipientMessages(options: {
   const safeFromName =
     options.fromName.replace(/[\r\n"<>]/g, '').trim() || REQUIRED_FROM_NAME;
   const safeFromEmail = options.fromEmail.trim().toLowerCase();
+  const signingKey = options.isTest
+    ? undefined
+    : await importUnsubscribeSigningKey(options.unsubSecret);
 
   return Promise.all(
     options.recipients.map(async (r) => {
       const signedToken = options.isTest
         ? 'test-preview'
-        : await signUnsubscribeToken(r.id, r.email, options.unsubSecret);
+        : await signUnsubscribeToken(r.id, r.email, options.unsubSecret, signingKey);
       const unsubUrl = `${CANONICAL_SITE_URL}/unsubscribe?token=${encodeURIComponent(signedToken)}`;
       const resendPayload = buildResendEmailPayload({
         fromName: safeFromName,

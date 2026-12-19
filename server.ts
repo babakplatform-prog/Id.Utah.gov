@@ -8,6 +8,7 @@ import type { Request, Response } from 'express';
 import {
   addEmailBlacklistEntries,
   addNewsletterSubscribers,
+  appendDripQueueItems,
   applyResendWebhookEvent,
   autoStructureEmailWaves,
   bulkSuppressSubscribers,
@@ -3254,6 +3255,143 @@ app.post('/api/admin/newsletter/drip/tick', async (_req, res) => {
     checked: dueIds.length,
     executed,
     dripCampaigns: listDripCampaigns(),
+  });
+});
+
+app.post('/api/admin/newsletter/drip/prepare', (req, res) => {
+  if (!hasAnyEmailProviderConfigured(getProcessEmailProviderConfig())) {
+    res.status(500).json({
+      error:
+        'No email provider API key is configured in server Secrets (set RESEND_API_KEY, BREVO_API_KEY, or MAILJET_API_KEY + MAILJET_SECRET_KEY).',
+    });
+    return;
+  }
+  if (!getUnsubscribeSecret()) {
+    res.status(500).json({ error: 'UNSUBSCRIBE_SECRET is not configured in server Secrets.' });
+    return;
+  }
+
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const parsed = parseCampaignPayload(body);
+  const domainCheck = validateSendingSubdomainEmail(parsed.fromEmail);
+  if (!domainCheck.ok || !domainCheck.email) {
+    res.status(400).json({ error: domainCheck.error });
+    return;
+  }
+  if (parsed.replyTo && !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(parsed.replyTo)) {
+    res.status(400).json({ error: 'Please provide a valid Reply-To email address.' });
+    return;
+  }
+  if (!parsed.subject || !parsed.bodyText) {
+    res.status(400).json({ error: 'Subject line and message body are required.' });
+    return;
+  }
+
+  const waveSize = Math.min(1000, Math.max(1, Math.floor(Number(body.waveSize ?? 50) || 50)));
+  const intervalMinutes = Math.min(
+    10080,
+    Math.max(1, Math.floor(Number(body.intervalMinutes ?? 45) || 45))
+  );
+  const startDelayMinutes = Math.min(
+    10080,
+    Math.max(0, Math.floor(Number(body.startDelayMinutes ?? 0) || 0))
+  );
+  const orderByWaves = Boolean(body.orderByWaves);
+
+  let recipients = listActiveSendableSubscribers(parsed.audienceTag);
+  if (recipients.length === 0) {
+    res.status(400).json({ error: 'No active subscribed contacts matched your audience filter.' });
+    return;
+  }
+
+  if (orderByWaves && !parsed.audienceTag) {
+    const waveOrderMap = new Map(listEmailWaves().map((w) => [w.waveKey, w.waveOrder]));
+    const getRecipientWave = (tags: string[]) =>
+      tags.find((t) => waveOrderMap.has(t) || /^wave[-_]\d+$/i.test(t)) || '';
+    recipients = [...recipients].sort((a, b) => {
+      const wa = getRecipientWave(a.tags ?? []);
+      const wb = getRecipientWave(b.tags ?? []);
+      const oa = wa ? (waveOrderMap.get(wa) ?? 999) : 10000;
+      const ob = wb ? (waveOrderMap.get(wb) ?? 999) : 10000;
+      return oa - ob;
+    });
+  }
+
+  const nextRunAt = new Date(Date.now() + startDelayMinutes * 60_000).toISOString();
+  const drip = createDripCampaign(
+    {
+      fromName: parsed.fromName,
+      fromEmail: domainCheck.email,
+      replyTo: parsed.replyTo || REQUIRED_REPLY_TO_EMAIL,
+      subject: parsed.subject,
+      previewText: parsed.previewText,
+      bodyText: parsed.bodyText,
+      ctaLabel: parsed.ctaLabel,
+      ctaUrl: parsed.ctaUrl,
+      physicalAddress: parsed.physicalAddress,
+      campaignType: parsed.campaignType,
+      audienceTag: parsed.audienceTag,
+      waveSize,
+      intervalMinutes,
+      nextRunAt,
+    },
+    []
+  );
+
+  res.status(201).json({
+    dripId: drip.id,
+    drip,
+    recipientIds: recipients.map((r) => r.id),
+    totalRecipients: recipients.length,
+  });
+});
+
+app.post('/api/admin/newsletter/drip/:id/enqueue', (req, res) => {
+  const existing = getDripCampaignById(req.params.id);
+  if (!existing) {
+    res.status(404).json({ error: 'Drip campaign not found.' });
+    return;
+  }
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const subscriberIds = Array.isArray(body.subscriberIds)
+    ? body.subscriberIds.map(String).filter(Boolean).slice(0, 200)
+    : [];
+  const excludeFlagged = body.excludeFlagged !== false;
+  if (subscriberIds.length === 0) {
+    res.status(400).json({ error: 'subscriberIds chunk is required.' });
+    return;
+  }
+
+  const activeSubs = listActiveSendableSubscribers(existing.audienceTag);
+  const subById = new Map(activeSubs.map((s) => [s.id, s]));
+  const chunkSubs = subscriberIds.map((id) => subById.get(id)).filter((s): s is NonNullable<typeof s> => Boolean(s));
+
+  let validSubs = chunkSubs;
+  let excludedCount = 0;
+  if (excludeFlagged && chunkSubs.length > 0) {
+    const preCheck = evaluateRecipientsPreDispatch({
+      recipients: chunkSubs,
+      blacklist: listEmailBlacklist(),
+      audienceTag: existing.audienceTag,
+    });
+    const blocked = new Set(preCheck.blockedRecipientIds);
+    validSubs = chunkSubs.filter((s) => !blocked.has(s.id));
+    excludedCount = chunkSubs.length - validSubs.length;
+  }
+
+  const result = appendDripQueueItems(
+    existing.id,
+    validSubs.map((s) => ({
+      id: s.id,
+      email: s.email,
+      name: s.name,
+      waveKey: existing.audienceTag || (s.tags ?? []).find((t) => t.startsWith('wave-')) || '',
+    }))
+  );
+  res.json({
+    queuedAdded: result.queuedAdded,
+    excludedCount,
+    drip: result.drip,
   });
 });
 

@@ -390,6 +390,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
     tone: 'success' | 'error' | 'info';
   } | null>(null);
   const [sendProgress, setSendProgress] = useState<{
+    mode?: 'broadcast' | 'queuing';
     total: number;
     processed: number;
     sent: number;
@@ -1536,8 +1537,16 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
 
     setIsSending(true);
     setSendingMode('drip');
+    setSendProgress({
+      mode: 'queuing',
+      total: effectiveDispatchCount,
+      processed: 0,
+      sent: 0,
+      failed: 0,
+      suppressedSkipped: 0,
+    });
     try {
-      const res = await authedFetch('/api/admin/newsletter/drip', {
+      const prepRes = await authedFetch('/api/admin/newsletter/drip/prepare', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1557,26 +1566,138 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
           intervalMinutes: dripIntervalMinutes,
           startDelayMinutes: dripStartDelayMinutes,
           orderByWaves: dripOrderByWaves,
-          excludeFlagged: excludeFlaggedBeforeDispatch,
         }),
       });
-      const { ok, data } = await readApiJson<{
+      const { ok: prepOk, data: prepData } = await readApiJson<{
         error?: string;
-        message?: string;
-        dripCampaigns?: DripCampaignRecord[];
-      }>(res);
-      if (!ok) {
-        reportComposerFeedback(data.error || 'Could not schedule drip campaign.', 'error');
+        dripId?: string;
+        recipientIds?: string[];
+      }>(prepRes);
+      if (!prepOk || !prepData.dripId) {
+        reportComposerFeedback(prepData.error || 'Could not initialize batch automation.', 'error');
+        setSendProgress(null);
         return;
       }
-      if (Array.isArray(data.dripCampaigns)) {
-        setDripCampaigns(data.dripCampaigns);
+
+      const dripId = String(prepData.dripId);
+      const recipientIds = Array.isArray(prepData.recipientIds) ? prepData.recipientIds.map(String) : [];
+      const total = recipientIds.length;
+      let processed = 0;
+      let queuedTotal = 0;
+      let excludedTotal = 0;
+      let chunkError = '';
+
+      setSendProgress({
+        mode: 'queuing',
+        total,
+        processed: 0,
+        sent: 0,
+        failed: 0,
+        suppressedSkipped: 0,
+      });
+
+      const ENQUEUE_CHUNK_SIZE = 200;
+      for (let i = 0; i < recipientIds.length; i += ENQUEUE_CHUNK_SIZE) {
+        const slice = recipientIds.slice(i, i + ENQUEUE_CHUNK_SIZE);
+        const enqRes = await authedFetch(
+          `/api/admin/newsletter/drip/${encodeURIComponent(dripId)}/enqueue`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              subscriberIds: slice,
+              excludeFlagged: excludeFlaggedBeforeDispatch,
+            }),
+          }
+        );
+        const { ok: enqOk, data: enqData } = await readApiJson<{
+          error?: string;
+          queuedAdded?: number;
+          excludedCount?: number;
+        }>(enqRes);
+        processed += slice.length;
+        if (!enqOk) {
+          chunkError = enqData.error || 'Failed while queuing a recipient chunk.';
+          setSendProgress({
+            mode: 'queuing',
+            total,
+            processed,
+            sent: queuedTotal,
+            failed: slice.length,
+            suppressedSkipped: excludedTotal,
+          });
+          break;
+        }
+        queuedTotal += Number(enqData.queuedAdded ?? 0);
+        excludedTotal += Number(enqData.excludedCount ?? 0);
+        setSendProgress({
+          mode: 'queuing',
+          total,
+          processed,
+          sent: queuedTotal,
+          failed: 0,
+          suppressedSkipped: excludedTotal,
+        });
       }
+
+      if (chunkError && queuedTotal === 0) {
+        reportComposerFeedback(chunkError, 'error');
+        return;
+      }
+
+      if (queuedTotal === 0) {
+        reportComposerFeedback(
+          `All ${total} active recipients were excluded by the pre-dispatch check or already unsubscribed.`,
+          'error'
+        );
+        return;
+      }
+
+      let batch1Note = '';
+      let batch1Failed = false;
+      if (dripStartDelayMinutes === 0) {
+        reportComposerFeedback(
+          `Queued ${queuedTotal} recipients — launching Batch 1 now...`,
+          'info'
+        );
+        const runRes = await authedFetch(
+          `/api/admin/newsletter/drip/${encodeURIComponent(dripId)}/run-now`,
+          { method: 'POST' }
+        );
+        const { ok: runOk, data: runData } = await readApiJson<{
+          error?: string;
+          sentCount?: number;
+          failedCount?: number;
+          dailyQuotaExceeded?: boolean;
+          dripCampaigns?: DripCampaignRecord[];
+          resendQuota?: ResendQuotaStatus;
+        }>(runRes);
+        if (runData.resendQuota) {
+          setResendQuota?.(runData.resendQuota);
+        }
+        if (Array.isArray(runData.dripCampaigns)) {
+          setDripCampaigns(runData.dripCampaigns);
+        }
+        if (!runOk) {
+          batch1Failed = true;
+          batch1Note = ` Queue saved, but Batch 1 returned: ${runData.error || 'Click Run Next Batch to retry.'}`;
+        } else {
+          batch1Note = ` Batch 1 dispatched (${Number(runData.sentCount ?? 0)} sent${
+            Number(runData.failedCount ?? 0) > 0 ? `, ${Number(runData.failedCount ?? 0)} failed` : ''
+          }).`;
+        }
+      }
+
       setLargeSendConfirmText('');
       await onRefreshDashboard();
+      const excludedNote =
+        excludedTotal > 0
+          ? ` (${excludedTotal} flagged email${excludedTotal === 1 ? '' : 's'} auto-excluded)`
+          : '';
+      const partialWarn = chunkError ? ` Partial queue warning: ${chunkError}` : '';
       reportComposerFeedback(
-        data.message || 'Batch automation scheduled.',
-        'success'
+        `Scheduled batch automation for ${queuedTotal} recipients (${dripWaveSize}/batch every ${dripIntervalMinutes}m)${excludedNote}.${batch1Note}${partialWarn}`,
+        batch1Failed || Boolean(chunkError) ? 'error' : 'success'
       );
     } catch (err) {
       reportComposerFeedback(
@@ -1586,6 +1707,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
     } finally {
       setIsSending(false);
       setSendingMode(null);
+      setSendProgress(null);
     }
   };
 
@@ -3455,7 +3577,9 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                         <span className="wave-beacon-core relative inline-flex h-2 w-2 rounded-full bg-[#0066CC] dark:bg-teal-400" />
                       </span>
                       <span>
-                        Dispatching Batch Campaign:{' '}
+                        {sendProgress.mode === 'queuing'
+                          ? 'Queuing Wave Automation:'
+                          : 'Dispatching Batch Campaign:'}{' '}
                         <AnimatedCounter value={sendProgress.processed} className="font-bold" /> /{' '}
                         <AnimatedCounter value={sendProgress.total} highlightOnChange={false} /> (
                         <AnimatedCounter value={totalPct} suffix="%" className="font-bold" />)
@@ -3463,7 +3587,8 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                     </span>
                     <span className="tabular-nums text-[11px] flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
                       <strong className="text-emerald-700 dark:text-emerald-400">
-                        <AnimatedCounter value={sendProgress.sent} /> sent
+                        <AnimatedCounter value={sendProgress.sent} />{' '}
+                        {sendProgress.mode === 'queuing' ? 'queued' : 'sent'}
                       </strong>
                       {sendProgress.failed > 0 ? (
                         <span className="text-red-700 dark:text-red-400 font-semibold">

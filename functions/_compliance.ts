@@ -423,9 +423,17 @@ export function mapCampaignRowD1(row: Record<string, unknown>): NewsletterCampai
   };
 }
 
+export interface WaveAggregateStats {
+  total: number;
+  active: number;
+  sent: number;
+  suppressed: number;
+}
+
 export async function getSubscriberAggregatesD1(db: D1Database): Promise<{
   counts: SubscriberCountsSummary;
   tagCounts: SubscriberTagCount[];
+  waveStatsMap: Map<string, WaveAggregateStats>;
 }> {
   const [statusRes, tagRes] = await Promise.all([
     db
@@ -435,14 +443,22 @@ export async function getSubscriberAggregatesD1(db: D1Database): Promise<{
       .prepare(
         `SELECT j.value AS tag,
                 COUNT(*) AS total,
-                SUM(CASE WHEN ns.status = 'subscribed' THEN 1 ELSE 0 END) AS subscribed
+                SUM(CASE WHEN ns.status = 'subscribed' THEN 1 ELSE 0 END) AS subscribed,
+                SUM(CASE WHEN ns.send_count > 0 THEN 1 ELSE 0 END) AS sent,
+                SUM(CASE WHEN ns.status IN ('unsubscribed', 'bounced', 'complained') THEN 1 ELSE 0 END) AS suppressed
          FROM newsletter_subscribers ns, json_each(ns.tags) j
          WHERE json_valid(ns.tags) = 1
          GROUP BY j.value
          ORDER BY total DESC
-         LIMIT 200`
+         LIMIT 250`
       )
-      .all<{ tag: string; total: number; subscribed: number }>(),
+      .all<{
+        tag: string;
+        total: number;
+        subscribed: number;
+        sent: number;
+        suppressed: number;
+      }>(),
   ]);
 
   const counts: SubscriberCountsSummary = {
@@ -461,15 +477,22 @@ export async function getSubscriberAggregatesD1(db: D1Database): Promise<{
     counts[st] += cnt;
   }
 
-  const tagCounts: SubscriberTagCount[] = tagRes.results
-    .map((r) => ({
-      tag: String(r.tag ?? '').trim(),
-      total: Number(r.total ?? 0),
-      subscribed: Number(r.subscribed ?? 0),
-    }))
-    .filter((t) => Boolean(t.tag));
+  const waveStatsMap = new Map<string, WaveAggregateStats>();
+  const tagCounts: SubscriberTagCount[] = [];
+  for (const r of tagRes.results) {
+    const tag = String(r.tag ?? '').trim();
+    if (!tag) continue;
+    const total = Number(r.total ?? 0);
+    const subscribed = Number(r.subscribed ?? 0);
+    const sent = Number(r.sent ?? 0);
+    const suppressed = Number(r.suppressed ?? 0);
+    waveStatsMap.set(tag, { total, active: subscribed, sent, suppressed });
+    if (tagCounts.length < 200) {
+      tagCounts.push({ tag, total, subscribed });
+    }
+  }
 
-  return { counts, tagCounts };
+  return { counts, tagCounts, waveStatsMap };
 }
 
 export async function getResendUsage24hD1(
@@ -532,7 +555,8 @@ export async function listSubscribersPaginatedD1(
   db: D1Database,
   limit = 500,
   offset = 0,
-  filters?: { search?: string; status?: string; tag?: string }
+  filters?: { search?: string; status?: string; tag?: string },
+  precomputedCounts?: { total: number; subscribed: number }
 ): Promise<{
   subscribers: NewsletterSubscriberRecord[];
   total: number;
@@ -582,7 +606,7 @@ export async function listSubscribersPaginatedD1(
       .prepare(`SELECT * FROM newsletter_subscribers ${whereSql} ORDER BY created_at DESC LIMIT ? OFFSET ?`)
       .bind(...binds, safeLimit, safeOffset)
       .all(),
-    countSubscribersD1(db),
+    precomputedCounts ? Promise.resolve(precomputedCounts) : countSubscribersD1(db),
     hasFilters
       ? db
           .prepare(`SELECT COUNT(*) AS cnt FROM newsletter_subscribers ${whereSql}`)
@@ -1750,6 +1774,249 @@ export async function createDripCampaignD1(
   return mapDripCampaignRowD1(row!);
 }
 
+export async function listActiveSendableSubscriberIdsD1(
+  db: D1Database,
+  audienceTag = '',
+  orderByWaves = false,
+  maxRows = 10000
+): Promise<string[]> {
+  const cleanTag = audienceTag.trim().toLowerCase();
+  const safeMax = Math.min(10000, Math.max(1, Math.floor(maxRows || 10000)));
+  const tagClause = cleanTag
+    ? ' AND json_valid(tags) = 1 AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)'
+    : '';
+  const selectCols = orderByWaves && !cleanTag ? 'id, tags' : 'id';
+  const binds: unknown[] = [];
+  if (cleanTag) binds.push(cleanTag);
+  binds.push(safeMax);
+
+  const res = await db
+    .prepare(
+      `SELECT ${selectCols} FROM newsletter_subscribers
+       WHERE status = 'subscribed'${tagClause}
+       ORDER BY created_at ASC
+       LIMIT ?`
+    )
+    .bind(...binds)
+    .all<{ id: string; tags?: string }>();
+
+  if (!(orderByWaves && !cleanTag) || res.results.length <= 1) {
+    return res.results.map((r) => String(r.id));
+  }
+
+  const wavesRes = await db
+    .prepare('SELECT wave_key, wave_order FROM email_waves ORDER BY wave_order ASC')
+    .all<{ wave_key: string; wave_order: number }>();
+  if (wavesRes.results.length === 0) {
+    return res.results.map((r) => String(r.id));
+  }
+  const orderByKey = new Map(wavesRes.results.map((w) => [String(w.wave_key), Number(w.wave_order)]));
+  const scored = res.results.map((r, idx) => {
+    let minOrder = 9999;
+    const rawTags = String(r.tags ?? '');
+    if (rawTags.includes('wave-')) {
+      const parsed = parseTagsJsonD1(rawTags);
+      for (const t of parsed) {
+        if (orderByKey.has(t)) {
+          const ord = orderByKey.get(t)!;
+          if (ord < minOrder) minOrder = ord;
+        }
+      }
+    }
+    return { id: String(r.id), order: minOrder, idx };
+  });
+  scored.sort((a, b) => (a.order !== b.order ? a.order - b.order : a.idx - b.idx));
+  return scored.map((s) => s.id);
+}
+
+export async function createEmptyDripCampaignD1(
+  db: D1Database,
+  input: {
+    fromName: string;
+    fromEmail: string;
+    replyTo: string;
+    subject: string;
+    previewText: string;
+    bodyText: string;
+    ctaLabel: string;
+    ctaUrl: string;
+    physicalAddress: string;
+    campaignType: 'newsletter' | 'promotion';
+    audienceTag: string;
+    waveSize: number;
+    intervalMinutes: number;
+    nextRunAt: string;
+  }
+): Promise<DripCampaignRecord> {
+  const now = new Date().toISOString();
+  const dripId = generateIdD1('drip');
+  const campaignId = generateIdD1('cmp');
+
+  await db.batch([
+    db
+      .prepare(
+        `INSERT INTO newsletter_campaigns (id, from_name, from_email, reply_to, subject, preview_text, body_text, physical_address, audience_tag, recipient_count, sent_count, failed_count, provider, status, error_summary, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 'resend', 'sending', '', ?)`
+      )
+      .bind(
+        campaignId,
+        input.fromName,
+        input.fromEmail,
+        input.replyTo,
+        input.subject,
+        input.previewText,
+        input.bodyText,
+        input.physicalAddress,
+        input.audienceTag,
+        now
+      ),
+    db
+      .prepare(
+        `INSERT INTO drip_campaigns (
+           id, campaign_id, from_name, from_email, reply_to, subject, preview_text, body_text,
+           cta_label, cta_url, physical_address, campaign_type, audience_tag,
+           wave_size, interval_minutes, total_recipients, queued_count, sent_count, failed_count, skipped_count,
+           waves_completed, status, next_run_at, last_run_at, last_error, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, 0, 'scheduled', ?, '', '', ?, ?)`
+      )
+      .bind(
+        dripId,
+        campaignId,
+        input.fromName,
+        input.fromEmail,
+        input.replyTo,
+        input.subject,
+        input.previewText,
+        input.bodyText,
+        input.ctaLabel,
+        input.ctaUrl,
+        input.physicalAddress,
+        input.campaignType,
+        input.audienceTag,
+        input.waveSize,
+        input.intervalMinutes,
+        input.nextRunAt,
+        now,
+        now
+      ),
+  ]);
+
+  const row = await db.prepare('SELECT * FROM drip_campaigns WHERE id = ?').bind(dripId).first();
+  return mapDripCampaignRowD1(row!);
+}
+
+export async function appendDripQueueChunkD1(
+  db: D1Database,
+  dripId: string,
+  subscriberIds: string[],
+  excludeFlagged = true
+): Promise<{
+  queuedAdded: number;
+  excludedCount: number;
+  drip: DripCampaignRecord | null;
+}> {
+  const existingRow = await db.prepare('SELECT * FROM drip_campaigns WHERE id = ?').bind(dripId).first();
+  if (!existingRow) {
+    return { queuedAdded: 0, excludedCount: 0, drip: null };
+  }
+  const drip = mapDripCampaignRowD1(existingRow);
+  const cleanIds = Array.from(new Set(subscriberIds.map(String).filter(Boolean))).slice(0, 250);
+  if (cleanIds.length === 0) {
+    return { queuedAdded: 0, excludedCount: 0, drip };
+  }
+
+  const [subscribers, blacklistEntries] = await Promise.all([
+    listActiveSendableSubscribersD1(db, drip.audienceTag, cleanIds),
+    excludeFlagged ? listEmailBlacklistD1(db) : Promise.resolve([]),
+  ]);
+
+  const alreadyQueued = new Set<string>();
+  for (let i = 0; i < cleanIds.length; i += 80) {
+    const slice = cleanIds.slice(i, i + 80);
+    const placeholders = slice.map(() => '?').join(', ');
+    const qRes = await db
+      .prepare(
+        `SELECT subscriber_id FROM drip_queue_items WHERE drip_id = ? AND subscriber_id IN (${placeholders})`
+      )
+      .bind(dripId, ...slice)
+      .all<{ subscriber_id: string }>();
+    for (const r of qRes.results) {
+      alreadyQueued.add(String(r.subscriber_id));
+    }
+  }
+
+  const blacklistIndex = excludeFlagged ? buildBlacklistIndex(blacklistEntries) : null;
+  const subById = new Map(subscribers.map((s) => [s.id, s]));
+  const toInsert: Array<{ id: string; email: string; name: string; waveKey: string }> = [];
+  let excludedCount = 0;
+
+  for (const id of cleanIds) {
+    if (alreadyQueued.has(id)) continue;
+    const sub = subById.get(id);
+    if (!sub) continue;
+    if (excludeFlagged && blacklistIndex) {
+      const flagged = evaluateSingleRecipientPreDispatch(sub, blacklistIndex);
+      if (flagged && flagged.severity === 'block') {
+        excludedCount += 1;
+        continue;
+      }
+    }
+    toInsert.push({
+      id: sub.id,
+      email: sub.email,
+      name: sub.name,
+      waveKey: drip.audienceTag || sub.tags.find((t) => t.startsWith('wave-')) || '',
+    });
+  }
+
+  const now = new Date().toISOString();
+  if (toInsert.length > 0) {
+    const itemStmt = db.prepare(
+      `INSERT INTO drip_queue_items (id, drip_id, subscriber_id, email, name, wave_key, status, error_message, sent_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'queued', '', '', ?)`
+    );
+    for (let i = 0; i < toInsert.length; i += 50) {
+      const chunk = toInsert.slice(i, i + 50).map((r) =>
+        itemStmt.bind(
+          generateIdD1('dqi'),
+          dripId,
+          r.id,
+          r.email.trim().toLowerCase(),
+          r.name.trim(),
+          String(r.waveKey).trim().toLowerCase().slice(0, 64),
+          now
+        )
+      );
+      await db.batch(chunk);
+    }
+
+    const updateStmts: D1PreparedStatement[] = [
+      db
+        .prepare(
+          `UPDATE drip_campaigns
+           SET total_recipients = total_recipients + ?, queued_count = queued_count + ?, updated_at = ?
+           WHERE id = ?`
+        )
+        .bind(toInsert.length, toInsert.length, now, dripId),
+    ];
+    if (drip.campaignId) {
+      updateStmts.push(
+        db
+          .prepare(`UPDATE newsletter_campaigns SET recipient_count = recipient_count + ? WHERE id = ?`)
+          .bind(toInsert.length, drip.campaignId)
+      );
+    }
+    await db.batch(updateStmts);
+  }
+
+  const updatedRow = await db.prepare('SELECT * FROM drip_campaigns WHERE id = ?').bind(dripId).first();
+  return {
+    queuedAdded: toInsert.length,
+    excludedCount,
+    drip: updatedRow ? mapDripCampaignRowD1(updatedRow) : drip,
+  };
+}
+
 export async function runDripWaveD1(
   db: D1Database,
   env: PagesEnv,
@@ -1914,7 +2181,7 @@ export async function runDripWaveD1(
       ctaUrl: drip.ctaUrl,
       waveTag: drip.audienceTag,
       isTest: false,
-      delayMs: 500,
+      delayMs: 120,
     });
 
     const goodLogs = dispatchRes.logs.filter((l) => l.status === 'sent');
@@ -2212,11 +2479,15 @@ export async function listDueDripCampaignIdsD1(db: D1Database): Promise<string[]
 
 export async function listEmailWavesD1(
   db: D1Database,
-  _ignoredPreloadedSubscribers?: NewsletterSubscriberRecord[]
+  precomputedStatsMap?: Map<string, WaveAggregateStats>
 ): Promise<EmailWaveRecord[]> {
-  const [waveRes, statsRes] = await Promise.all([
-    db.prepare('SELECT * FROM email_waves ORDER BY wave_order ASC, created_at ASC').all(),
-    db
+  const waveRes = await db
+    .prepare('SELECT * FROM email_waves ORDER BY wave_order ASC, created_at ASC')
+    .all();
+
+  let statsMap = precomputedStatsMap;
+  if (!statsMap) {
+    const statsRes = await db
       .prepare(
         `SELECT j.value AS wave_key,
                 COUNT(*) AS total,
@@ -2233,20 +2504,17 @@ export async function listEmailWavesD1(
         active: number;
         sent: number;
         suppressed: number;
-      }>(),
-  ]);
+      }>();
 
-  const statsMap = new Map<
-    string,
-    { total: number; active: number; sent: number; suppressed: number }
-  >();
-  for (const r of statsRes.results) {
-    statsMap.set(String(r.wave_key), {
-      total: Number(r.total ?? 0),
-      active: Number(r.active ?? 0),
-      sent: Number(r.sent ?? 0),
-      suppressed: Number(r.suppressed ?? 0),
-    });
+    statsMap = new Map<string, WaveAggregateStats>();
+    for (const r of statsRes.results) {
+      statsMap.set(String(r.wave_key), {
+        total: Number(r.total ?? 0),
+        active: Number(r.active ?? 0),
+        sent: Number(r.sent ?? 0),
+        suppressed: Number(r.suppressed ?? 0),
+      });
+    }
   }
 
   return waveRes.results.map((row) => {

@@ -52,11 +52,30 @@ function constantTimeEqualStrings(a: string, b: string): boolean {
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
+const cachedHmacSignKeys = new Map<string, CryptoKey>();
+
+export async function importUnsubscribeSigningKey(secret: string): Promise<CryptoKey> {
+  const existing = cachedHmacSignKeys.get(secret);
+  if (existing) return existing;
+  const key = await globalThis.crypto.subtle.importKey(
+    'raw',
+    textEncoder.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  if (cachedHmacSignKeys.size >= 16) {
+    cachedHmacSignKeys.clear();
+  }
+  cachedHmacSignKeys.set(secret, key);
+  return key;
+}
 
 export async function signUnsubscribeToken(
   subscriberId: string,
   email: string,
-  secret: string
+  secret: string,
+  preImportedKey?: CryptoKey
 ): Promise<string> {
   const cleanId = subscriberId.trim();
   const cleanEmail = email.trim().toLowerCase();
@@ -71,13 +90,7 @@ export async function signUnsubscribeToken(
   });
   const payloadB64 = toBase64Url(textEncoder.encode(payloadJson));
 
-  const cryptoKey = await globalThis.crypto.subtle.importKey(
-    'raw',
-    textEncoder.encode(secret),
-    { name: 'HMAC', hash: 'SHA-256' },
-    false,
-    ['sign']
-  );
+  const cryptoKey = preImportedKey ?? (await importUnsubscribeSigningKey(secret));
 
   const signature = await globalThis.crypto.subtle.sign(
     'HMAC',

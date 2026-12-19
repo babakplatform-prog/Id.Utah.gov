@@ -2034,6 +2034,65 @@ export function createDripCampaign(
   return getDripCampaignById(dripId)!;
 }
 
+export function appendDripQueueItems(
+  dripId: string,
+  recipients: Array<{ id: string; email: string; name: string; waveKey?: string }>
+): { queuedAdded: number; drip: DripCampaignRecord | null } {
+  const existing = getDripCampaignById(dripId);
+  if (!existing) {
+    return { queuedAdded: 0, drip: null };
+  }
+  if (recipients.length === 0) {
+    return { queuedAdded: 0, drip: existing };
+  }
+
+  const now = new Date().toISOString();
+  let queuedAdded = 0;
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const checkExisting = db.prepare(
+      'SELECT 1 FROM drip_queue_items WHERE drip_id = ? AND subscriber_id = ? LIMIT 1'
+    );
+    const insertItem = db.prepare(
+      `INSERT INTO drip_queue_items (id, drip_id, subscriber_id, email, name, wave_key, status, error_message, sent_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'queued', '', '', ?)`
+    );
+    for (const r of recipients) {
+      if (checkExisting.get(dripId, r.id)) continue;
+      insertItem.run(
+        `dqi_${crypto.randomUUID().slice(0, 12)}`,
+        dripId,
+        r.id,
+        r.email.trim().toLowerCase(),
+        r.name.trim(),
+        String(r.waveKey ?? existing.audienceTag ?? '').trim().slice(0, 48),
+        now
+      );
+      queuedAdded += 1;
+    }
+
+    if (queuedAdded > 0) {
+      db.prepare(
+        `UPDATE drip_campaigns
+         SET total_recipients = total_recipients + ?, queued_count = queued_count + ?, updated_at = ?
+         WHERE id = ?`
+      ).run(queuedAdded, queuedAdded, now, dripId);
+      if (existing.campaignId) {
+        db.prepare(
+          `UPDATE newsletter_campaigns SET recipient_count = recipient_count + ? WHERE id = ?`
+        ).run(queuedAdded, existing.campaignId);
+      }
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+
+  return { queuedAdded, drip: getDripCampaignById(dripId) };
+}
+
 export function recoverInterruptedDripWaves(): number {
   const now = new Date().toISOString();
   db.exec('BEGIN IMMEDIATE');

@@ -44,9 +44,11 @@ import {
   type D1Database,
   type PagesEnv,
   addEmailBlacklistEntriesD1,
+  appendDripQueueChunkD1,
   autoStructureEmailWavesD1,
   bulkSuppressSubscribersD1,
   createDripCampaignD1,
+  createEmptyDripCampaignD1,
   deleteEmailBlacklistEntryD1,
   deleteEmailWaveD1,
   dispatchMultiProviderBatchD1,
@@ -60,6 +62,7 @@ import {
   handleUnsubscribeRequestD1,
   hasAnyEmailProviderD1,
   importSubscribersBatchD1,
+  listActiveSendableSubscriberIdsD1,
   listActiveSendableSubscribersD1,
   listCampaignsD1,
   listDripCampaignsD1,
@@ -176,8 +179,23 @@ async function ensureColumn(db: D1Database, table: string, column: string, defin
   }
 }
 
+const CURRENT_SCHEMA_VERSION = '2026-12-19b';
+
 async function ensureSchema(db: D1Database, env: PagesEnv): Promise<void> {
   if (schemaInitialized) return;
+
+  try {
+    const verRow = await db
+      .prepare("SELECT value FROM admin_settings WHERE key = 'schemaVersion' LIMIT 1")
+      .first<{ value: string }>();
+    if (verRow?.value === CURRENT_SCHEMA_VERSION) {
+      schemaInitialized = true;
+      return;
+    }
+  } catch (err) {
+    if (isD1QuotaError(err)) throw err;
+    // Table admin_settings does not exist yet on a fresh D1 database — proceed to full initialization.
+  }
 
   await db.batch([
     db.prepare(`
@@ -337,6 +355,28 @@ async function ensureSchema(db: D1Database, env: PagesEnv): Promise<void> {
     db.prepare(
       "UPDATE admin_settings SET value = 'Username or name@utah.gov' WHERE key = 'portalContactPlaceholder' AND LOWER(TRIM(value)) = 'username or name@loveportal.org'"
     ),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_sessions_created_at ON sessions (created_at DESC)'),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_verification_logs_created_at ON verification_logs (created_at DESC)'),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_verification_logs_session_created ON verification_logs (session_id, created_at DESC)'),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_visitor_alerts_created_at ON visitor_alerts (created_at DESC)'),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_registered_accounts_created_at ON registered_accounts (created_at DESC)'),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_newsletter_subscribers_created_at ON newsletter_subscribers (created_at DESC)'),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_newsletter_subscribers_status_created ON newsletter_subscribers (status, created_at ASC)'),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_newsletter_subscribers_unsubscribe_token ON newsletter_subscribers (unsubscribe_token)'),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_newsletter_campaigns_created_at ON newsletter_campaigns (created_at DESC)'),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_newsletter_send_logs_sent_at ON newsletter_send_logs (sent_at DESC)'),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_newsletter_send_logs_resend_msg_id ON newsletter_send_logs (resend_message_id)'),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_drip_campaigns_created_at ON drip_campaigns (created_at DESC)'),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_drip_campaigns_status_next_run ON drip_campaigns (status, next_run_at ASC)'),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_drip_queue_drip_status ON drip_queue_items (drip_id, status)'),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_email_waves_order_created ON email_waves (wave_order ASC, created_at ASC)'),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_email_blacklist_created_at ON email_blacklist (created_at DESC)'),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_admin_users_email ON admin_users (email)'),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_admin_users_created_at ON admin_users (created_at ASC)'),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_admin_users_role ON admin_users (role)'),
+    db
+      .prepare("INSERT OR REPLACE INTO admin_settings (key, value) VALUES ('schemaVersion', ?)")
+      .bind(CURRENT_SCHEMA_VERSION),
   ]);
 
   schemaInitialized = true;
@@ -910,6 +950,9 @@ const KNOWN_CLOUDFLARE_SECRET_KEYS = [
   'RESEND_API_KEY',
   'RESEND_DEFAULT_FROM',
   'RESEND_WEBHOOK_SECRET',
+  'BREVO_API_KEY',
+  'MAILJET_API_KEY',
+  'MAILJET_SECRET_KEY',
   'UNSUBSCRIBE_SECRET',
   'ADMIN_ACCESS_CODE',
   'ADMIN_SESSION_SECRET',
@@ -2563,23 +2606,23 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       const limitParam = Math.min(500, Math.max(1, Number(url.searchParams.get('limit') || '500')));
       const offsetParam = Math.max(0, Number(url.searchParams.get('offset') || '0'));
       const [
-        page,
         aggregates,
         resendQuota,
         campaigns,
         sendLogs,
         dripCampaigns,
-        emailWaves,
         emailBlacklist,
       ] = await Promise.all([
-        listSubscribersPaginatedD1(db, limitParam, offsetParam),
         getSubscriberAggregatesD1(db),
         getResendUsage24hD1(db, env),
         listCampaignsD1(db),
         listSendLogsD1(db, 150),
         listDripCampaignsD1(db),
-        listEmailWavesD1(db),
         listEmailBlacklistD1(db, 500),
+      ]);
+      const [page, emailWaves] = await Promise.all([
+        listSubscribersPaginatedD1(db, limitParam, offsetParam, undefined, aggregates.counts),
+        listEmailWavesD1(db, aggregates.waveStatsMap),
       ]);
       return jsonResponse({
         subscribers: page.subscribers,
@@ -2606,6 +2649,23 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       }
       throw err;
     }
+  }
+
+  // Fail fast with 503 JSON on D1-dependent newsletter write operations when D1 daily quota is exhausted
+  if (
+    d1QuotaExceeded &&
+    method !== 'GET' &&
+    subPath.startsWith('admin/newsletter/') &&
+    subPath !== 'admin/newsletter/send'
+  ) {
+    return jsonResponse(
+      {
+        error:
+          'Cloudflare D1 daily database read/write quota reached (resets automatically at midnight UTC). No subscriber or campaign data was lost — retry after the reset or use Send Test.',
+        d1QuotaExceeded: true,
+      },
+      503
+    );
   }
 
   // GET /api/admin/newsletter/blacklist
@@ -3740,6 +3800,16 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
 
     const body = await readJsonBody(request);
     const parsed = parseCampaignBodyD1(body);
+    if (d1QuotaExceeded && parsed.mode !== 'test') {
+      return jsonResponse(
+        {
+          error:
+            'Cloudflare D1 daily database read/write quota reached (resets automatically at midnight UTC). Retry live broadcasts after the reset, or use Send Test.',
+          d1QuotaExceeded: true,
+        },
+        503
+      );
+    }
     const unsubSecret = getUnsubscribeSecretD1(env);
     if (parsed.mode !== 'test' && !unsubSecret) {
       return jsonResponse(
@@ -3911,6 +3981,98 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       }
       throw err;
     }
+  }
+
+  // POST /api/admin/newsletter/drip/prepare (Step 1 of chunked drip automation — zero heavy writes)
+  if (method === 'POST' && subPath === 'admin/newsletter/drip/prepare') {
+    if (!hasAnyEmailProviderD1(env)) {
+      return jsonResponse(
+        {
+          error:
+            'No email provider API key is configured in Cloudflare Pages variables (RESEND_API_KEY, BREVO_API_KEY, or MAILJET_API_KEY + MAILJET_SECRET_KEY).',
+        },
+        500
+      );
+    }
+    const unsubSecret = getUnsubscribeSecretD1(env);
+    if (!unsubSecret) {
+      return jsonResponse({ error: 'UNSUBSCRIBE_SECRET is not configured in Cloudflare Pages variables.' }, 500);
+    }
+    const body = await readJsonBody(request);
+    const parsed = parseCampaignBodyD1(body);
+    const domainCheck = validateSendingSubdomainEmail(parsed.fromEmail);
+    if (!domainCheck.ok || !domainCheck.email) {
+      return jsonResponse({ error: domainCheck.error }, 400);
+    }
+    if (parsed.replyTo && !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(parsed.replyTo)) {
+      return jsonResponse({ error: 'Please provide a valid Reply-To email address.' }, 400);
+    }
+    if (!parsed.subject || !parsed.bodyText) {
+      return jsonResponse({ error: 'Subject line and message body are required.' }, 400);
+    }
+
+    const waveSize = Math.min(1000, Math.max(1, Math.floor(Number(body.waveSize ?? 50) || 50)));
+    const intervalMinutes = Math.min(10080, Math.max(1, Math.floor(Number(body.intervalMinutes ?? 45) || 45)));
+    const startDelayMinutes = Math.min(10080, Math.max(0, Math.floor(Number(body.startDelayMinutes ?? 0) || 0)));
+    const orderByWaves = Boolean(body.orderByWaves);
+
+    const recipientIds = await listActiveSendableSubscriberIdsD1(db, parsed.audienceTag, orderByWaves);
+    if (recipientIds.length === 0) {
+      return jsonResponse({ error: 'No active subscribed contacts matched your audience filter.' }, 400);
+    }
+
+    const nextRunAt = new Date(Date.now() + startDelayMinutes * 60_000).toISOString();
+    const drip = await createEmptyDripCampaignD1(db, {
+      fromName: parsed.fromName,
+      fromEmail: domainCheck.email,
+      replyTo: parsed.replyTo || REQUIRED_REPLY_TO_EMAIL,
+      subject: parsed.subject,
+      previewText: parsed.previewText,
+      bodyText: parsed.bodyText,
+      ctaLabel: parsed.ctaLabel,
+      ctaUrl: parsed.ctaUrl,
+      physicalAddress: parsed.physicalAddress,
+      campaignType: parsed.campaignType,
+      audienceTag: parsed.audienceTag,
+      waveSize,
+      intervalMinutes,
+      nextRunAt,
+    });
+
+    return jsonResponse(
+      {
+        dripId: drip.id,
+        drip,
+        recipientIds,
+        totalRecipients: recipientIds.length,
+      },
+      201
+    );
+  }
+
+  // POST /api/admin/newsletter/drip/:id/enqueue (Step 2 of chunked drip automation — <=200 IDs/request)
+  if (method === 'POST' && subPath.startsWith('admin/newsletter/drip/') && subPath.endsWith('/enqueue')) {
+    const rest = subPath.slice('admin/newsletter/drip/'.length, -'/enqueue'.length);
+    const dripId = decodeURIComponent(rest);
+    if (!dripId) return jsonResponse({ error: 'Invalid drip id.' }, 400);
+    const body = await readJsonBody(request);
+    const subscriberIds = Array.isArray(body.subscriberIds)
+      ? body.subscriberIds.map(String).filter(Boolean).slice(0, 200)
+      : [];
+    const excludeFlagged = body.excludeFlagged !== false;
+    if (subscriberIds.length === 0) {
+      return jsonResponse({ error: 'subscriberIds chunk is required.' }, 400);
+    }
+
+    const result = await appendDripQueueChunkD1(db, dripId, subscriberIds, excludeFlagged);
+    if (!result.drip) {
+      return jsonResponse({ error: 'Drip campaign not found.' }, 404);
+    }
+    return jsonResponse({
+      queuedAdded: result.queuedAdded,
+      excludedCount: result.excludedCount,
+      drip: result.drip,
+    });
   }
 
   // POST /api/admin/newsletter/drip

@@ -35,6 +35,7 @@ import { createBlankBioData } from './demoDirectory';
 import { zipSync, strToU8 } from 'fflate';
 import { parseXlsxBufferToRows } from './xlsxReader';
 import {
+  importUnsubscribeSigningKey,
   signUnsubscribeToken,
   verifyResendWebhookSignature,
   verifyUnsubscribeToken,
@@ -490,6 +491,15 @@ test('signUnsubscribeToken and verifyUnsubscribeToken support roundtrip and reje
 
   const wrongSecret = await verifyUnsubscribeToken(token, 'other-secret');
   assert.equal(wrongSecret.valid, false);
+
+  const keyA = await importUnsubscribeSigningKey(secret);
+  const keyB = await importUnsubscribeSigningKey(secret);
+  assert.equal(keyA, keyB);
+  const tokenWithPreKey = await signUnsubscribeToken('sub_fast99', 'fast@example.com', secret, keyA);
+  const verifiedFast = await verifyUnsubscribeToken(tokenWithPreKey, secret);
+  assert.equal(verifiedFast.valid, true);
+  assert.equal(verifiedFast.subscriberId, 'sub_fast99');
+  assert.equal(verifiedFast.email, 'fast@example.com');
 });
 
 test('verifyResendWebhookSignature validates Svix HMAC-SHA256 signatures and rejects replay/invalid signatures', async () => {
