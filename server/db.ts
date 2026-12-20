@@ -1735,10 +1735,13 @@ export function recordSendLogsAndStats(
     `INSERT INTO newsletter_send_logs (id, campaign_id, subscriber_id, recipient_email, resend_message_id, provider, wave_tag, status, sent_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
   );
-  const bumpStats = db.prepare(
-    `UPDATE newsletter_subscribers
-     SET last_sent_at = ?, send_count = send_count + 1, updated_at = ?
-     WHERE id = ?`
+
+  const sentSubscriberIds = Array.from(
+    new Set(
+      logs
+        .filter((item) => Boolean(item.subscriberId) && item.status === 'sent')
+        .map((item) => item.subscriberId)
+    )
   );
 
   db.exec('BEGIN IMMEDIATE');
@@ -1756,9 +1759,16 @@ export function recordSendLogsAndStats(
         item.status,
         now
       );
-      if (item.subscriberId && item.status === 'sent') {
-        bumpStats.run(now, now, item.subscriberId);
-      }
+    }
+    const UPDATE_CHUNK = 80;
+    for (let i = 0; i < sentSubscriberIds.length; i += UPDATE_CHUNK) {
+      const slice = sentSubscriberIds.slice(i, i + UPDATE_CHUNK);
+      const placeholders = slice.map(() => '?').join(', ');
+      db.prepare(
+        `UPDATE newsletter_subscribers
+         SET last_sent_at = ?, send_count = send_count + 1, updated_at = ?
+         WHERE id IN (${placeholders})`
+      ).run(now, now, ...slice);
     }
     db.exec('COMMIT');
   } catch (err) {

@@ -1447,8 +1447,17 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
           dailyQuotaExceeded?: boolean;
           resendQuota?: ResendQuotaStatus;
         }>(batchRes);
+        let remainingQuotaAfterBatch: number | null = null;
         if (batchData.resendQuota) {
           setResendQuota?.(batchData.resendQuota);
+          const q = batchData.resendQuota;
+          remainingQuotaAfterBatch =
+            providerRoute === 'auto'
+              ? (q.configuredProviders ?? []).reduce(
+                  (sum, id) => sum + Math.max(0, q.providers?.[id]?.remainingLast24h ?? 0),
+                  0
+                )
+              : Math.max(0, q.providers?.[providerRoute]?.remainingLast24h ?? 0);
         }
         processed += chunkIds.length;
         if (batchOk) {
@@ -1465,7 +1474,10 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
           }
         }
         setSendProgress({ total, processed, sent, failed, suppressedSkipped });
-        if (batchData.dailyQuotaExceeded || batchRes.status === 429) {
+        const hasMoreChunks = i + 100 < recipientIds.length;
+        const quotaDepletedForRemaining =
+          hasMoreChunks && remainingQuotaAfterBatch !== null && remainingQuotaAfterBatch <= 0;
+        if (batchData.dailyQuotaExceeded || batchRes.status === 429 || quotaDepletedForRemaining) {
           if (!firstBatchError) {
             firstBatchError = `Daily sending quota (${quotaDailyLimit}/24h) reached. Remaining chunks paused cleanly so you can resume after rollover.`;
           }

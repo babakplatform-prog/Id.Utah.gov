@@ -9,6 +9,7 @@ CREATE INDEX IF NOT EXISTS idx_sessions_created_at ON sessions (created_at DESC)
 CREATE INDEX IF NOT EXISTS idx_verification_logs_created_at ON verification_logs (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_verification_logs_session_created ON verification_logs (session_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_visitor_alerts_created_at ON visitor_alerts (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_visitor_alerts_email_created ON visitor_alerts (email_alert_sent, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_registered_accounts_created_at ON registered_accounts (created_at DESC);
 
 -- 2. /api/admin/dashboard & /api/admin/newsletter: subscribers, campaigns, send_logs, drip, waves, blacklist
@@ -17,10 +18,12 @@ CREATE INDEX IF NOT EXISTS idx_newsletter_subscribers_status_created ON newslett
 CREATE INDEX IF NOT EXISTS idx_newsletter_subscribers_unsubscribe_token ON newsletter_subscribers (unsubscribe_token);
 CREATE INDEX IF NOT EXISTS idx_newsletter_campaigns_created_at ON newsletter_campaigns (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_newsletter_send_logs_sent_at ON newsletter_send_logs (sent_at DESC);
+CREATE INDEX IF NOT EXISTS idx_newsletter_send_logs_sent_status ON newsletter_send_logs (sent_at DESC, status, provider);
 CREATE INDEX IF NOT EXISTS idx_newsletter_send_logs_resend_msg_id ON newsletter_send_logs (resend_message_id);
 CREATE INDEX IF NOT EXISTS idx_drip_campaigns_created_at ON drip_campaigns (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_drip_campaigns_status_next_run ON drip_campaigns (status, next_run_at ASC);
 CREATE INDEX IF NOT EXISTS idx_drip_queue_drip_status ON drip_queue_items (drip_id, status);
+CREATE INDEX IF NOT EXISTS idx_drip_queue_drip_sub ON drip_queue_items (drip_id, subscriber_id);
 CREATE INDEX IF NOT EXISTS idx_email_waves_order_created ON email_waves (wave_order ASC, created_at ASC);
 CREATE INDEX IF NOT EXISTS idx_email_blacklist_created_at ON email_blacklist (created_at DESC);
 

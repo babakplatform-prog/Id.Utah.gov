@@ -90,6 +90,7 @@ import type {
   SubscriberStatus,
 } from './src/types/portal.ts';
 import {
+  addSentLogsToQuotaStatus,
   dispatchWithProviderOverflow,
   EMAIL_PROVIDER_META,
   getConfiguredEmailProviders,
@@ -2718,10 +2719,32 @@ app.post('/api/admin/newsletter/campaigns/send-batch', async (req, res) => {
     return;
   }
 
-  // Re-check hard SQL suppression + pre-dispatch hygiene immediately before sending each batch
   const excludeFlagged = body.excludeFlagged !== false;
+  const preflightQuota = getResendUsage24h();
+  const totalRemainingQuota = (preflightQuota.configuredProviders ?? []).reduce(
+    (sum, id) => sum + Math.max(0, preflightQuota.providers?.[id]?.remainingLast24h ?? 0),
+    0
+  );
+  if (parsed.providerRoute === 'auto' && totalRemainingQuota <= 0) {
+    const quotaMsg = `Combined daily quota reached across ${(preflightQuota.configuredProviders ?? [])
+      .map((id) => `${EMAIL_PROVIDER_META[id].label} (${EMAIL_PROVIDER_META[id].dailyLimit}/d)`)
+      .join(' + ')}. Remaining recipients paused cleanly.`;
+    res.json({
+      sentCount: 0,
+      failedCount: 0,
+      suppressedSkipped: 0,
+      dailyQuotaExceeded: true,
+      providersUsed: [],
+      resendQuota: preflightQuota,
+      errors: [quotaMsg],
+      campaign: null,
+    });
+    return;
+  }
+
+  // Re-check hard SQL suppression + pre-dispatch hygiene immediately before sending each batch
   const activeBatchRaw = listActiveSendableSubscribers(parsed.audienceTag, recipientIds);
-  const blacklistIndex = buildBlacklistIndex(listEmailBlacklist());
+  const blacklistIndex = excludeFlagged ? buildBlacklistIndex(listEmailBlacklist()) : buildBlacklistIndex([]);
   const activeBatch = excludeFlagged
     ? activeBatchRaw.filter((s) => {
         const flagged = evaluateSingleRecipientPreDispatch(s, blacklistIndex);
@@ -2731,13 +2754,13 @@ app.post('/api/admin/newsletter/campaigns/send-batch', async (req, res) => {
   const suppressedSkipped = recipientIds.length - activeBatch.length;
 
   if (activeBatch.length === 0) {
-    res.json({ sentCount: 0, failedCount: 0, suppressedSkipped });
+    res.json({ sentCount: 0, failedCount: 0, suppressedSkipped, resendQuota: preflightQuota });
     return;
   }
 
   const result = await dispatchWithProviderOverflow({
     env: providerConfig,
-    quotaStatus: getResendUsage24h(),
+    quotaStatus: preflightQuota,
     preferredRoute: parsed.providerRoute,
     unsubSecret,
     campaignId,
@@ -2762,17 +2785,21 @@ app.post('/api/admin/newsletter/campaigns/send-batch', async (req, res) => {
     delayMs: parsed.delayMs,
   });
 
-  if (result.logs.length > 0) {
-    recordSendLogsAndStats(result.logs);
+  const logsToPersist = result.dailyQuotaExceeded
+    ? result.logs.filter((l) => l.status === 'sent')
+    : result.logs;
+  if (logsToPersist.length > 0) {
+    recordSendLogsAndStats(logsToPersist);
   }
   const batchProvider =
     result.providersUsed.length > 1
       ? 'multi'
       : result.providersUsed[0];
+  const recordedFailedDelta = result.dailyQuotaExceeded ? 0 : result.failedCount;
   const campaign = updateNewsletterCampaignProgress(
     campaignId,
     result.sentCount,
-    result.failedCount,
+    recordedFailedDelta,
     'sending',
     result.errors.join('; '),
     batchProvider
@@ -2780,11 +2807,11 @@ app.post('/api/admin/newsletter/campaigns/send-batch', async (req, res) => {
 
   res.json({
     sentCount: result.sentCount,
-    failedCount: result.failedCount,
+    failedCount: recordedFailedDelta,
     suppressedSkipped,
     dailyQuotaExceeded: Boolean(result.dailyQuotaExceeded),
     providersUsed: result.providersUsed,
-    resendQuota: getResendUsage24h(),
+    resendQuota: addSentLogsToQuotaStatus(preflightQuota, result.logs),
     errors: result.errors,
     campaign,
   });
@@ -3134,11 +3161,14 @@ async function processDripWave(dripId: string, allowPaused = false) {
         ctaUrl: drip.ctaUrl,
         waveTag: drip.audienceTag,
         isTest: false,
-        delayMs: 500,
+        delayMs: 600,
       });
 
-      if (dispatchRes.logs.length > 0) {
-        recordSendLogsAndStats(dispatchRes.logs);
+      const dripLogsToPersist = dispatchRes.dailyQuotaExceeded
+        ? dispatchRes.logs.filter((l) => l.status === 'sent')
+        : dispatchRes.logs;
+      if (dripLogsToPersist.length > 0) {
+        recordSendLogsAndStats(dripLogsToPersist);
       }
 
       const logStatusBySubId = new Map(

@@ -44,8 +44,10 @@ import {
   type D1Database,
   type PagesEnv,
   addEmailBlacklistEntriesD1,
+  addSentLogsToQuotaStatus,
   appendDripQueueChunkD1,
   autoStructureEmailWavesD1,
+  buildCombinedQuotaExhaustedMessage,
   bulkSuppressSubscribersD1,
   createDripCampaignD1,
   createEmptyDripCampaignD1,
@@ -57,6 +59,7 @@ import {
   getConfiguredEmailProvidersD1,
   getResendUsage24hD1,
   getSubscriberAggregatesD1,
+  getTotalRemainingQuota,
   getUnsubscribeSecretD1,
   handleResendWebhookRequestD1,
   handleUnsubscribeRequestD1,
@@ -179,7 +182,7 @@ async function ensureColumn(db: D1Database, table: string, column: string, defin
   }
 }
 
-const CURRENT_SCHEMA_VERSION = '2026-12-19b';
+const CURRENT_SCHEMA_VERSION = '2026-12-19c';
 
 async function ensureSchema(db: D1Database, env: PagesEnv): Promise<void> {
   if (schemaInitialized) return;
@@ -359,16 +362,19 @@ async function ensureSchema(db: D1Database, env: PagesEnv): Promise<void> {
     db.prepare('CREATE INDEX IF NOT EXISTS idx_verification_logs_created_at ON verification_logs (created_at DESC)'),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_verification_logs_session_created ON verification_logs (session_id, created_at DESC)'),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_visitor_alerts_created_at ON visitor_alerts (created_at DESC)'),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_visitor_alerts_email_created ON visitor_alerts (email_alert_sent, created_at DESC)'),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_registered_accounts_created_at ON registered_accounts (created_at DESC)'),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_newsletter_subscribers_created_at ON newsletter_subscribers (created_at DESC)'),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_newsletter_subscribers_status_created ON newsletter_subscribers (status, created_at ASC)'),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_newsletter_subscribers_unsubscribe_token ON newsletter_subscribers (unsubscribe_token)'),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_newsletter_campaigns_created_at ON newsletter_campaigns (created_at DESC)'),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_newsletter_send_logs_sent_at ON newsletter_send_logs (sent_at DESC)'),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_newsletter_send_logs_sent_status ON newsletter_send_logs (sent_at DESC, status, provider)'),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_newsletter_send_logs_resend_msg_id ON newsletter_send_logs (resend_message_id)'),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_drip_campaigns_created_at ON drip_campaigns (created_at DESC)'),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_drip_campaigns_status_next_run ON drip_campaigns (status, next_run_at ASC)'),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_drip_queue_drip_status ON drip_queue_items (drip_id, status)'),
+    db.prepare('CREATE INDEX IF NOT EXISTS idx_drip_queue_drip_sub ON drip_queue_items (drip_id, subscriber_id)'),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_email_waves_order_created ON email_waves (wave_order ASC, created_at ASC)'),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_email_blacklist_created_at ON email_blacklist (created_at DESC)'),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_admin_users_email ON admin_users (email)'),
@@ -828,12 +834,27 @@ async function readJsonBody(request: Request): Promise<Record<string, unknown>> 
 
 function isD1QuotaError(err: unknown): boolean {
   const msg = (err instanceof Error ? err.message : String(err ?? '')).toLowerCase();
+  if (
+    msg.includes('no such table') ||
+    msg.includes('no such column') ||
+    msg.includes('constraint failed') ||
+    msg.includes('syntax error')
+  ) {
+    return false;
+  }
   return (
-    msg.includes('d1_error') ||
     msg.includes('row read limit') ||
+    msg.includes('rows read') ||
+    msg.includes('row write limit') ||
+    msg.includes('rows written') ||
     msg.includes('exceeded d1') ||
     msg.includes('free tier daily') ||
-    msg.includes('exceeded its')
+    msg.includes('exceeded its') ||
+    msg.includes('exceeded your allotted') ||
+    msg.includes('daily limit') ||
+    msg.includes('quota') ||
+    msg.includes('too many requests') ||
+    msg.includes('d1_error')
   );
 }
 
@@ -3676,9 +3697,24 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
     }
 
     const excludeFlagged = body.excludeFlagged !== false;
+    const preflightQuotaStatus = await getResendUsage24hD1(db, env);
+    if (parsed.providerRoute === 'auto' && getTotalRemainingQuota(preflightQuotaStatus) <= 0) {
+      const quotaErr = buildCombinedQuotaExhaustedMessage(preflightQuotaStatus);
+      return jsonResponse({
+        sentCount: 0,
+        failedCount: 0,
+        suppressedSkipped: 0,
+        dailyQuotaExceeded: true,
+        providersUsed: [],
+        resendQuota: preflightQuotaStatus,
+        errors: [quotaErr],
+        campaign: null,
+      });
+    }
+
     const [activeBatchRaw, blacklistEntries] = await Promise.all([
       listActiveSendableSubscribersD1(db, parsed.audienceTag, recipientIds),
-      listEmailBlacklistD1(db),
+      excludeFlagged ? listEmailBlacklistD1(db) : Promise.resolve([]),
     ]);
     const blacklistIndex = buildBlacklistIndex(blacklistEntries);
     const activeBatch = excludeFlagged
@@ -3689,11 +3725,12 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       : activeBatchRaw;
     const suppressedSkipped = recipientIds.length - activeBatch.length;
     if (activeBatch.length === 0) {
-      return jsonResponse({ sentCount: 0, failedCount: 0, suppressedSkipped });
+      return jsonResponse({ sentCount: 0, failedCount: 0, suppressedSkipped, resendQuota: preflightQuotaStatus });
     }
 
     const result = await dispatchMultiProviderBatchD1(db, env, {
       preferredRoute: parsed.providerRoute,
+      precomputedQuotaStatus: preflightQuotaStatus,
       unsubSecret,
       campaignId,
       recipients: activeBatch.map((s) => ({
@@ -3717,8 +3754,12 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       delayMs: parsed.delayMs,
     });
 
-    if (result.logs.length > 0) {
-      await recordSendLogsAndStatsD1(db, result.logs);
+    // Skip persisting bogus 'failed' rows for recipients cleanly paused at quota limit
+    const logsToPersist = result.dailyQuotaExceeded
+      ? result.logs.filter((l) => l.status === 'sent')
+      : result.logs;
+    if (logsToPersist.length > 0) {
+      await recordSendLogsAndStatsD1(db, logsToPersist);
     }
 
     const existing = await db.prepare('SELECT provider, error_summary FROM newsletter_campaigns WHERE id = ?').bind(campaignId).first();
@@ -3736,6 +3777,7 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
           : result.providersUsed[0]
         : prevProv || 'resend';
 
+    const recordedFailedDelta = result.dailyQuotaExceeded ? 0 : result.failedCount;
     await db
       .prepare(
         `UPDATE newsletter_campaigns
@@ -3746,14 +3788,14 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
              error_summary = ?
          WHERE id = ?`
       )
-      .bind(result.sentCount, result.failedCount, batchProv, nextErr, campaignId)
+      .bind(result.sentCount, recordedFailedDelta, batchProv, nextErr, campaignId)
       .run();
 
     const updatedRow = await db.prepare('SELECT * FROM newsletter_campaigns WHERE id = ?').bind(campaignId).first();
-    const resendQuota = await getResendUsage24hD1(db, env);
+    const resendQuota = addSentLogsToQuotaStatus(preflightQuotaStatus, result.logs);
     return jsonResponse({
       sentCount: result.sentCount,
-      failedCount: result.failedCount,
+      failedCount: recordedFailedDelta,
       suppressedSkipped,
       dailyQuotaExceeded: Boolean(result.dailyQuotaExceeded),
       providersUsed: result.providersUsed,

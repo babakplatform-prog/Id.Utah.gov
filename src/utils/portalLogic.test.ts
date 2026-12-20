@@ -78,6 +78,15 @@ import {
   isDisposableDomain,
   parseBlacklistInput,
 } from './preDispatchCheck';
+import {
+  addSentLogsToQuotaStatus,
+  buildMultiProviderQuotaStatus,
+  dispatchWithProviderOverflow,
+  fetchWithRateLimitRetry,
+  isQuotaErrorText,
+  isTransientRateLimitOrUpstreamStatus,
+  parseRetryAfterMs,
+} from './emailProviders';
 import type {
   ClaimantSessionRecord,
   EmailBlacklistEntry,
@@ -1149,6 +1158,128 @@ test('HttpOnly admin session cookie parsing, clearing, and same-origin mutation 
     true
   );
 });
+
+test('parseRetryAfterMs parses numeric seconds, x-ratelimit-reset, and HTTP dates within safe bounds', () => {
+  assert.equal(parseRetryAfterMs(new Headers({ 'retry-after': '1' }), 600), 1000);
+  assert.equal(parseRetryAfterMs(new Headers({ 'retry-after': '0' }), 600, 250, 4000), 250);
+  assert.equal(parseRetryAfterMs(new Headers({ 'retry-after': '30' }), 600, 250, 4000), 4000);
+  assert.equal(parseRetryAfterMs(new Headers({ 'x-ratelimit-reset': '2' }), 600), 2000);
+  assert.equal(parseRetryAfterMs(new Headers(), 750), 750);
+});
+
+test('isQuotaErrorText and isTransientRateLimitOrUpstreamStatus separate per-second 429s from daily quotas', () => {
+  assert.equal(
+    isQuotaErrorText(429, '{"name":"rate_limit_exceeded","message":"Too many requests. You can only make 2 requests per second."}'),
+    false
+  );
+  assert.equal(
+    isTransientRateLimitOrUpstreamStatus(429, '{"name":"rate_limit_exceeded","message":"Too many requests."}'),
+    true
+  );
+  assert.equal(
+    isQuotaErrorText(429, '{"name":"daily_quota_exceeded","message":"You have reached your daily email sending quota."}'),
+    true
+  );
+  assert.equal(
+    isTransientRateLimitOrUpstreamStatus(429, '{"name":"daily_quota_exceeded","message":"Daily quota"}'),
+    false
+  );
+  assert.equal(isTransientRateLimitOrUpstreamStatus(503, 'Service temporarily unavailable'), true);
+});
+
+test('fetchWithRateLimitRetry retries transient 429 responses and fails fast on daily quota 429', async () => {
+  let transientAttempts = 0;
+  const okResult = await fetchWithRateLimitRetry(
+    async () => {
+      transientAttempts += 1;
+      if (transientAttempts === 1) {
+        return new Response(JSON.stringify({ name: 'rate_limit_exceeded', message: 'Slow down' }), {
+          status: 429,
+          headers: { 'retry-after': '0.3' },
+        });
+      }
+      return new Response(JSON.stringify({ id: 'msg_123' }), { status: 200 });
+    },
+    { providerLabel: 'Resend', maxRetries: 2, baseDelayMs: 250 }
+  );
+  assert.equal(okResult.resp?.ok, true);
+  assert.equal(okResult.attempts, 2);
+  assert.equal(okResult.isDailyQuota, false);
+
+  let quotaAttempts = 0;
+  const quotaResult = await fetchWithRateLimitRetry(
+    async () => {
+      quotaAttempts += 1;
+      return new Response(
+        JSON.stringify({ name: 'daily_quota_exceeded', message: 'Daily limit reached' }),
+        { status: 429 }
+      );
+    },
+    { providerLabel: 'Resend', maxRetries: 2, baseDelayMs: 250 }
+  );
+  assert.equal(quotaAttempts, 1);
+  assert.equal(quotaResult.isDailyQuota, true);
+});
+
+test('dispatchWithProviderOverflow exits immediately before CPU work when combined quota is zero', async () => {
+  const env = {
+    resendApiKey: 're_test_1',
+    brevoApiKey: 'xkeysib_test_1',
+    mailjetApiKey: 'mj_pub_1',
+    mailjetSecretKey: 'mj_sec_1',
+  };
+  const exhaustedQuota = buildMultiProviderQuotaStatus(
+    { resend: 100, brevo: 300, mailjet: 200 },
+    0,
+    env
+  );
+  const res = await dispatchWithProviderOverflow({
+    env,
+    quotaStatus: exhaustedQuota,
+    preferredRoute: 'auto',
+    unsubSecret: 'unit_test_secret_value_123',
+    campaignId: 'cmp_test',
+    recipients: [
+      { id: 'sub_1', email: 'a@example.com', name: 'A' },
+      { id: 'sub_2', email: 'b@example.com', name: 'B' },
+    ],
+    fromName: 'Utah Department of Workforce Services',
+    fromEmail: 'news@mail.departmentofworkforceservices.com.ng',
+    replyTo: 'support@departmentofworkforceservices.com.ng',
+    subject: 'Update',
+    previewText: 'Preview',
+    bodyText: 'Notice body',
+    physicalAddress: '140 E 300 S, Salt Lake City, UT',
+    campaignType: 'newsletter',
+    ctaLabel: 'Open',
+    ctaUrl: 'https://departmentofworkforceservices.com.ng',
+    isTest: false,
+    delayMs: 600,
+  });
+  assert.equal(res.sentCount, 0);
+  assert.equal(res.failedCount, 2);
+  assert.equal(res.dailyQuotaExceeded, true);
+  assert.equal(res.logs.length, 0);
+  assert.equal(res.providersUsed.length, 0);
+});
+
+test('addSentLogsToQuotaStatus updates remaining capacity across providers accurately', () => {
+  const env = { resendApiKey: 're_1', brevoApiKey: 'br_1' };
+  const initial = buildMultiProviderQuotaStatus({ resend: 95, brevo: 10 }, 2, env);
+  assert.equal(initial.providers?.resend.remainingLast24h, 3);
+  assert.equal(initial.providers?.brevo.remainingLast24h, 290);
+
+  const updated = addSentLogsToQuotaStatus(initial, [
+    { provider: 'resend', status: 'sent' },
+    { provider: 'resend', status: 'sent' },
+    { provider: 'resend', status: 'sent' },
+    { provider: 'brevo', status: 'sent' },
+    { provider: 'brevo', status: 'failed' },
+  ]);
+  assert.equal(updated.providers?.resend.remainingLast24h, 0);
+  assert.equal(updated.providers?.brevo.remainingLast24h, 289);
+});
+
 
 
 

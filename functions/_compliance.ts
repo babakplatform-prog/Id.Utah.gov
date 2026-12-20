@@ -18,8 +18,10 @@ import type {
   SubscriberTagCount,
 } from '../src/types/portal';
 import {
+  addSentLogsToQuotaStatus,
   buildMultiProviderQuotaStatus,
   dispatchWithProviderOverflow,
+  EMAIL_PROVIDER_META,
   type EmailProviderConfigMap,
   getConfiguredEmailProviders,
   hasAnyEmailProviderConfigured,
@@ -31,8 +33,6 @@ import {
   formatPreDispatchBlockReason,
 } from '../src/utils/preDispatchCheck';
 import {
-  buildResendEmailPayload,
-  CANONICAL_SITE_URL,
   computeWavePartitionPlan,
   maskContact,
   normalizeWaveKey,
@@ -50,7 +50,6 @@ import {
 } from '../src/utils/subscriberImport';
 import {
   renderUnsubscribeHtmlPage,
-  signUnsubscribeToken,
   verifyResendWebhookSignature,
   verifyUnsubscribeToken,
 } from '../src/utils/unsubscribeToken';
@@ -896,248 +895,22 @@ export async function updateSubscriberStatusD1(
   return row ? mapSubscriberRowD1(row) : null;
 }
 
-export async function dispatchResendBatchD1(options: {
-  resendApiKey: string;
-  unsubSecret: string;
-  campaignId: string;
-  recipients: Array<{ id: string; email: string; name: string; waveTag?: string }>;
-  fromName: string;
-  fromEmail: string;
-  replyTo: string;
-  subject: string;
-  previewText: string;
-  bodyText: string;
-  physicalAddress: string;
-  campaignType: 'newsletter' | 'promotion';
-  ctaLabel: string;
-  ctaUrl: string;
-  waveTag?: string;
-  isTest: boolean;
-  delayMs: number;
-}): Promise<{
-  sentCount: number;
-  failedCount: number;
-  dailyQuotaExceeded?: boolean;
-  errors: string[];
-  logs: Array<{
-    campaignId: string;
-    subscriberId: string;
-    recipientEmail: string;
-    resendMessageId: string;
-    status: NewsletterSendLogRecord['status'];
-    waveTag?: string;
-  }>;
-}> {
-  const payloads = await Promise.all(
-    options.recipients.map(async (r) => {
-      const signedToken = options.isTest
-        ? 'test-preview'
-        : await signUnsubscribeToken(r.id, r.email, options.unsubSecret);
-      const unsubUrl = `${CANONICAL_SITE_URL}/unsubscribe?token=${encodeURIComponent(signedToken)}`;
-      return buildResendEmailPayload({
-        fromName: options.fromName,
-        fromEmail: options.fromEmail,
-        replyTo: options.replyTo,
-        toEmail: r.email,
-        recipientName: r.name,
-        subject: options.isTest ? `[TEST] ${options.subject}` : options.subject,
-        previewText: options.previewText,
-        bodyText: options.bodyText,
-        physicalAddress: options.physicalAddress,
-        unsubscribeUrl: unsubUrl,
-        preferencesUrl: unsubUrl,
-        campaignType: options.campaignType,
-        ctaLabel: options.ctaLabel,
-        ctaUrl: options.ctaUrl,
-        waveTag: r.waveTag || options.waveTag || '',
-      });
-    })
-  );
-
-  let sentCount = 0;
-  let failedCount = 0;
-  let dailyQuotaExceeded = false;
-  const errors: string[] = [];
-  const logs: Array<{
-    campaignId: string;
-    subscriberId: string;
-    recipientEmail: string;
-    resendMessageId: string;
-    status: NewsletterSendLogRecord['status'];
-    waveTag?: string;
-  }> = [];
-
-  try {
-    const parseResendErrorText = (errBody: string): { message: string; isDailyQuota: boolean } => {
-      let msg = errBody.slice(0, 220);
-      let name = '';
-      try {
-        const parsed = JSON.parse(errBody) as { message?: string; name?: string };
-        if (parsed?.message) msg = parsed.message;
-        if (parsed?.name) name = parsed.name;
-      } catch {
-        // Use raw body slice
-      }
-      const combined = `${name} ${msg} ${errBody}`.toLowerCase();
-      const isDailyQuota =
-        combined.includes('daily_quota') ||
-        combined.includes('daily quota') ||
-        combined.includes('quota limit') ||
-        combined.includes('daily email sending quota');
-      return { message: msg, isDailyQuota };
-    };
-
-    const parseResendError = async (
-      resp: Response
-    ): Promise<{ message: string; isDailyQuota: boolean }> => {
-      const errBody = await resp.text().catch(() => '');
-      return parseResendErrorText(errBody);
-    };
-
-    if (payloads.length === 1) {
-      const resp = await fetch('https://api.resend.com/emails', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${options.resendApiKey}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(payloads[0]),
-        signal: AbortSignal.timeout(15000),
-      });
-      if (resp.ok) {
-        const json = (await resp.json().catch(() => ({}))) as { id?: string };
-        sentCount = 1;
-        logs.push({
-          campaignId: options.campaignId,
-          subscriberId: options.recipients[0].id,
-          recipientEmail: options.recipients[0].email,
-          resendMessageId: String(json.id ?? ''),
-          status: 'sent',
-          waveTag: options.recipients[0].waveTag || options.waveTag || '',
-        });
-      } else {
-        failedCount = 1;
-        const parsed = await parseResendError(resp);
-        if (resp.status === 429 && parsed.isDailyQuota) {
-          dailyQuotaExceeded = true;
-          errors.push(
-            'Resend daily quota (100 emails/24h) reached. Sending paused — wait 24 hours before resuming.'
-          );
-        } else {
-          errors.push(`Resend HTTP ${resp.status}: ${parsed.message}`);
-        }
-        logs.push({
-          campaignId: options.campaignId,
-          subscriberId: options.recipients[0].id,
-          recipientEmail: options.recipients[0].email,
-          resendMessageId: '',
-          status: 'failed',
-          waveTag: options.recipients[0].waveTag || options.waveTag || '',
-        });
-      }
-    } else {
-      for (let i = 0; i < payloads.length; i += 100) {
-        if (i > 0 && options.delayMs > 0) {
-          await new Promise((resolve) => setTimeout(resolve, options.delayMs));
-        }
-        const chunk = payloads.slice(i, i + 100);
-        const chunkRecipients = options.recipients.slice(i, i + 100);
-        const sendBatch = () =>
-          fetch('https://api.resend.com/emails/batch', {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${options.resendApiKey}`,
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify(chunk),
-            signal: AbortSignal.timeout(15000),
-          });
-        let resp = await sendBatch();
-        let preReadErr: { message: string; isDailyQuota: boolean } | null = null;
-        if (resp.status === 429) {
-          preReadErr = await parseResendError(resp);
-          if (preReadErr.isDailyQuota) {
-            dailyQuotaExceeded = true;
-            errors.push(
-              'Resend daily quota (100 emails/24h) reached. Sending paused cleanly — wait 24 hours before resuming.'
-            );
-            const remaining = options.recipients.slice(i);
-            failedCount += remaining.length;
-            remaining.forEach((rec) => {
-              logs.push({
-                campaignId: options.campaignId,
-                subscriberId: rec.id,
-                recipientEmail: rec.email,
-                resendMessageId: '',
-                status: 'failed',
-                waveTag: rec.waveTag || options.waveTag || '',
-              });
-            });
-            break;
-          }
-          await new Promise((resolve) => setTimeout(resolve, 1400));
-          resp = await sendBatch();
-          preReadErr = null;
-        }
-        if (resp.ok) {
-          const json = (await resp.json().catch(() => ({}))) as { data?: Array<{ id?: string }> };
-          const ids = Array.isArray(json.data) ? json.data : [];
-          sentCount += chunk.length;
-          chunkRecipients.forEach((rec, idx) => {
-            logs.push({
-              campaignId: options.campaignId,
-              subscriberId: rec.id,
-              recipientEmail: rec.email,
-              resendMessageId: String(ids[idx]?.id ?? ''),
-              status: 'sent',
-              waveTag: rec.waveTag || options.waveTag || '',
-            });
-          });
-        } else {
-          failedCount += chunk.length;
-          const parsed = preReadErr ?? (await parseResendError(resp));
-          if (resp.status === 429 && parsed.isDailyQuota) {
-            dailyQuotaExceeded = true;
-          }
-          errors.push(
-            dailyQuotaExceeded
-              ? 'Resend daily quota (100 emails/24h) reached. Sending paused cleanly — wait 24 hours before resuming.'
-              : `Resend batch HTTP ${resp.status}: ${parsed.message}`
-          );
-          chunkRecipients.forEach((rec) => {
-            logs.push({
-              campaignId: options.campaignId,
-              subscriberId: rec.id,
-              recipientEmail: rec.email,
-              resendMessageId: '',
-              status: 'failed',
-              waveTag: rec.waveTag || options.waveTag || '',
-            });
-          });
-          if (dailyQuotaExceeded) {
-            const afterRemaining = options.recipients.slice(i + 100);
-            failedCount += afterRemaining.length;
-            afterRemaining.forEach((rec) => {
-              logs.push({
-                campaignId: options.campaignId,
-                subscriberId: rec.id,
-                recipientEmail: rec.email,
-                resendMessageId: '',
-                status: 'failed',
-                waveTag: rec.waveTag || options.waveTag || '',
-              });
-            });
-            break;
-          }
-        }
-      }
-    }
-  } catch (err) {
-    failedCount = options.recipients.length - sentCount;
-    errors.push(err instanceof Error ? err.message : 'Network error contacting Resend.');
+export function getTotalRemainingQuota(quotaStatus: ResendQuotaStatus): number {
+  let total = 0;
+  for (const id of quotaStatus.configuredProviders ?? []) {
+    total += Math.max(0, Number(quotaStatus.providers?.[id]?.remainingLast24h ?? 0));
   }
+  return total;
+}
 
-  return { sentCount, failedCount, dailyQuotaExceeded, errors, logs };
+export function buildCombinedQuotaExhaustedMessage(quotaStatus: ResendQuotaStatus): string {
+  const configured = quotaStatus.configuredProviders ?? [];
+  if (configured.length === 0) {
+    return 'Combined daily quota reached. Remaining recipients paused cleanly.';
+  }
+  return `Combined daily quota reached across ${configured
+    .map((id) => `${EMAIL_PROVIDER_META[id].label} (${EMAIL_PROVIDER_META[id].dailyLimit}/d)`)
+    .join(' + ')}. Remaining recipients paused cleanly.`;
 }
 
 export async function dispatchMultiProviderBatchD1(
@@ -1145,6 +918,7 @@ export async function dispatchMultiProviderBatchD1(
   env: PagesEnv,
   options: {
     preferredRoute?: EmailDispatchRoute;
+    precomputedQuotaStatus?: ResendQuotaStatus;
     unsubSecret: string;
     campaignId: string;
     recipients: Array<{ id: string; email: string; name: string; waveTag?: string }>;
@@ -1165,7 +939,7 @@ export async function dispatchMultiProviderBatchD1(
 ) {
   const quotaStatus = options.isTest
     ? buildMultiProviderQuotaStatus({}, 0, getEmailProviderConfigD1(env))
-    : await getResendUsage24hD1(db, env);
+    : options.precomputedQuotaStatus ?? (await getResendUsage24hD1(db, env));
 
   return dispatchWithProviderOverflow({
     env: getEmailProviderConfigD1(env),
@@ -1205,41 +979,65 @@ export async function recordSendLogsAndStatsD1(
   if (logs.length === 0) return;
   const now = new Date().toISOString();
   const statements: D1PreparedStatement[] = [];
-  for (const item of logs) {
+
+  // Multi-row INSERTs (10 rows * 9 params = 90 bound params <= D1 100-param limit) cut log insert queries by 10x
+  const INSERT_CHUNK = 10;
+  for (let i = 0; i < logs.length; i += INSERT_CHUNK) {
+    const slice = logs.slice(i, i + INSERT_CHUNK);
+    const valuesSql = slice.map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?)').join(', ');
+    const binds: unknown[] = [];
+    for (const item of slice) {
+      binds.push(
+        generateIdD1('slog'),
+        item.campaignId,
+        item.subscriberId,
+        item.recipientEmail.trim().toLowerCase(),
+        item.resendMessageId,
+        String(item.provider ?? 'resend').trim().toLowerCase().slice(0, 24) || 'resend',
+        item.status,
+        String(item.waveTag ?? '').trim().toLowerCase().slice(0, 64),
+        now
+      );
+    }
     statements.push(
       db
         .prepare(
           `INSERT INTO newsletter_send_logs (id, campaign_id, subscriber_id, recipient_email, resend_message_id, provider, status, wave_tag, sent_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+           VALUES ${valuesSql}`
         )
-        .bind(
-          generateIdD1('slog'),
-          item.campaignId,
-          item.subscriberId,
-          item.recipientEmail.trim().toLowerCase(),
-          item.resendMessageId,
-          String(item.provider ?? 'resend').trim().toLowerCase().slice(0, 24) || 'resend',
-          item.status,
-          String(item.waveTag ?? '').trim().toLowerCase().slice(0, 64),
-          now
-        )
+        .bind(...binds)
     );
-    if (item.subscriberId && item.status === 'sent') {
-      statements.push(
-        db
-          .prepare(
-            `UPDATE newsletter_subscribers
-             SET last_sent_at = ?, send_count = send_count + 1, updated_at = ?
-             WHERE id = ?`
-          )
-          .bind(now, now, item.subscriberId)
-      );
-    }
   }
+
+  // Batched IN (...) UPDATEs cut subscriber stat update statements by up to 80x per campaign batch
+  const sentSubscriberIds = Array.from(
+    new Set(
+      logs
+        .filter((item) => Boolean(item.subscriberId) && item.status === 'sent')
+        .map((item) => item.subscriberId)
+    )
+  );
+  const UPDATE_CHUNK = 80;
+  for (let i = 0; i < sentSubscriberIds.length; i += UPDATE_CHUNK) {
+    const slice = sentSubscriberIds.slice(i, i + UPDATE_CHUNK);
+    const placeholders = slice.map(() => '?').join(', ');
+    statements.push(
+      db
+        .prepare(
+          `UPDATE newsletter_subscribers
+           SET last_sent_at = ?, send_count = send_count + 1, updated_at = ?
+           WHERE id IN (${placeholders})`
+        )
+        .bind(now, now, ...slice)
+    );
+  }
+
   for (let i = 0; i < statements.length; i += 50) {
     await db.batch(statements.slice(i, i + 50));
   }
 }
+
+export { addSentLogsToQuotaStatus };
 
 export async function handleUnsubscribeRequestD1(
   request: Request,
@@ -2107,6 +1905,29 @@ export async function runDripWaveD1(
     };
   }
 
+  const preflightQuotaStatus = await getResendUsage24hD1(db, env);
+  if (getTotalRemainingQuota(preflightQuotaStatus) <= 0) {
+    const quotaMsg = buildCombinedQuotaExhaustedMessage(preflightQuotaStatus);
+    await db
+      .prepare(
+        `UPDATE drip_campaigns
+         SET status = 'paused', next_run_at = '', last_error = ?, updated_at = ?
+         WHERE id = ?`
+      )
+      .bind(quotaMsg.slice(0, 280), now, dripId)
+      .run();
+    const pausedRow = await db.prepare('SELECT * FROM drip_campaigns WHERE id = ?').bind(dripId).first();
+    return {
+      ok: false,
+      drip: pausedRow ? mapDripCampaignRowD1(pausedRow) : drip,
+      sentCount: 0,
+      failedCount: 0,
+      skippedCount: 0,
+      dailyQuotaExceeded: true,
+      errors: [quotaMsg],
+    };
+  }
+
   await db
     .prepare(`UPDATE drip_campaigns SET status = 'sending', updated_at = ? WHERE id = ?`)
     .bind(now, dripId)
@@ -2166,6 +1987,7 @@ export async function runDripWaveD1(
   if (toSend.length > 0) {
     const dispatchRes = await dispatchMultiProviderBatchD1(db, env, {
       preferredRoute: 'auto',
+      precomputedQuotaStatus: preflightQuotaStatus,
       unsubSecret,
       campaignId: drip.campaignId || drip.id,
       recipients: toSend.map((r) => ({ id: r.id, email: r.email, name: r.name, waveTag: r.waveTag })),
@@ -2181,7 +2003,7 @@ export async function runDripWaveD1(
       ctaUrl: drip.ctaUrl,
       waveTag: drip.audienceTag,
       isTest: false,
-      delayMs: 120,
+      delayMs: 600,
     });
 
     const goodLogs = dispatchRes.logs.filter((l) => l.status === 'sent');
