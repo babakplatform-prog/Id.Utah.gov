@@ -13,6 +13,7 @@ import type {
   DripQueueItemRecord,
   EmailBlacklistEntry,
   EmailBlacklistMatchType,
+  EmailDispatchRoute,
   EmailProviderId,
   EmailWaveRecord,
   EmailWaveStatus,
@@ -36,6 +37,7 @@ import {
   type EmailProviderConfigMap,
   getConfiguredEmailProviders,
   hasAnyEmailProviderConfigured,
+  parsePreferredEmailRoute,
 } from '../src/utils/emailProviders.ts';
 import {
   computeWavePartitionPlan,
@@ -238,6 +240,7 @@ db.exec(`
     physical_address TEXT NOT NULL DEFAULT '',
     campaign_type TEXT NOT NULL DEFAULT 'newsletter',
     audience_tag TEXT NOT NULL DEFAULT '',
+    provider_route TEXT NOT NULL DEFAULT 'auto',
     wave_size INTEGER NOT NULL DEFAULT 50,
     interval_minutes INTEGER NOT NULL DEFAULT 60,
     total_recipients INTEGER NOT NULL DEFAULT 0,
@@ -320,6 +323,7 @@ ensureColumn('newsletter_campaigns', 'audience_tag', "TEXT NOT NULL DEFAULT ''")
 ensureColumn('newsletter_send_logs', 'wave_tag', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('newsletter_send_logs', 'provider', "TEXT NOT NULL DEFAULT 'resend'");
 ensureColumn('drip_queue_items', 'wave_key', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('drip_campaigns', 'provider_route', "TEXT NOT NULL DEFAULT 'auto'");
 
 function initDefaultSettings(): void {
   const defaults: Record<string, string> = {
@@ -1917,6 +1921,7 @@ function mapDripCampaignRow(row: Record<string, unknown>): DripCampaignRecord {
     physicalAddress: String(row.physical_address ?? ''),
     campaignType: row.campaign_type === 'promotion' ? 'promotion' : 'newsletter',
     audienceTag: String(row.audience_tag ?? ''),
+    providerRoute: parsePreferredEmailRoute(row.provider_route),
     waveSize: Number(row.wave_size ?? 50),
     intervalMinutes: Number(row.interval_minutes ?? 60),
     totalRecipients: Number(row.total_recipients ?? 0),
@@ -1961,6 +1966,7 @@ export function createDripCampaign(
     physicalAddress: string;
     campaignType: 'newsletter' | 'promotion';
     audienceTag: string;
+    providerRoute?: EmailDispatchRoute;
     waveSize: number;
     intervalMinutes: number;
     nextRunAt: string;
@@ -1970,12 +1976,14 @@ export function createDripCampaign(
   const now = new Date().toISOString();
   const dripId = `drip_${crypto.randomUUID().slice(0, 12)}`;
   const campaignId = `cmp_${crypto.randomUUID().slice(0, 12)}`;
+  const resolvedRoute = parsePreferredEmailRoute(input.providerRoute);
+  const initialProvider = resolvedRoute === 'auto' ? 'resend' : resolvedRoute;
 
   db.exec('BEGIN IMMEDIATE');
   try {
     db.prepare(
       `INSERT INTO newsletter_campaigns (id, from_name, from_email, reply_to, subject, preview_text, body_text, physical_address, audience_tag, recipient_count, sent_count, failed_count, provider, status, error_summary, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 'resend', 'sending', '', ?)`
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, 'sending', '', ?)`
     ).run(
       campaignId,
       input.fromName,
@@ -1987,16 +1995,17 @@ export function createDripCampaign(
       input.physicalAddress,
       input.audienceTag,
       recipients.length,
+      initialProvider,
       now
     );
 
     db.prepare(
       `INSERT INTO drip_campaigns (
          id, campaign_id, from_name, from_email, reply_to, subject, preview_text, body_text,
-         cta_label, cta_url, physical_address, campaign_type, audience_tag,
+         cta_label, cta_url, physical_address, campaign_type, audience_tag, provider_route,
          wave_size, interval_minutes, total_recipients, queued_count, sent_count, failed_count, skipped_count,
          waves_completed, status, next_run_at, last_run_at, last_error, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 'scheduled', ?, '', '', ?, ?)`
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 'scheduled', ?, '', '', ?, ?)`
     ).run(
       dripId,
       campaignId,
@@ -2011,6 +2020,7 @@ export function createDripCampaign(
       input.physicalAddress,
       input.campaignType,
       input.audienceTag,
+      resolvedRoute,
       input.waveSize,
       input.intervalMinutes,
       recipients.length,
@@ -2429,7 +2439,7 @@ export function listDripQueueItems(dripId: string, limit = 500): DripQueueItemRe
 
 export function updateDripCampaignConfig(
   dripId: string,
-  config: { waveSize?: number; intervalMinutes?: number }
+  config: { waveSize?: number; intervalMinutes?: number; providerRoute?: EmailDispatchRoute }
 ): DripCampaignRecord | null {
   const existing = getDripCampaignById(dripId);
   if (!existing) return null;
@@ -2441,15 +2451,19 @@ export function updateDripCampaignConfig(
       : existing.waveSize;
   const nextInterval =
     config.intervalMinutes !== undefined
-      ? Math.min(10080, Math.max(5, Math.floor(Number(config.intervalMinutes) || existing.intervalMinutes)))
+      ? Math.min(10080, Math.max(1, Math.floor(Number(config.intervalMinutes) || existing.intervalMinutes)))
       : existing.intervalMinutes;
+  const nextRoute =
+    config.providerRoute !== undefined
+      ? parsePreferredEmailRoute(config.providerRoute)
+      : parsePreferredEmailRoute(existing.providerRoute);
   const now = new Date().toISOString();
 
   db.prepare(
     `UPDATE drip_campaigns
-     SET wave_size = ?, interval_minutes = ?, updated_at = ?
+     SET wave_size = ?, interval_minutes = ?, provider_route = ?, updated_at = ?
      WHERE id = ?`
-  ).run(nextWaveSize, nextInterval, now, dripId);
+  ).run(nextWaveSize, nextInterval, nextRoute, now, dripId);
 
   return getDripCampaignById(dripId);
 }

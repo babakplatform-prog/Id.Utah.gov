@@ -3147,7 +3147,7 @@ async function processDripWave(dripId: string, allowPaused = false) {
       const dispatchRes = await dispatchWithProviderOverflow({
         env: providerConfig,
         quotaStatus: getResendUsage24h(),
-        preferredRoute: 'auto',
+        preferredRoute: drip.providerRoute ?? 'auto',
         unsubSecret,
         campaignId: drip.campaignId || drip.id,
         recipients: toSend.map((r) => ({
@@ -3264,6 +3264,10 @@ app.patch('/api/admin/newsletter/drip/:id/config', (req, res) => {
   const updated = updateDripCampaignConfig(req.params.id, {
     waveSize: body.waveSize !== undefined ? Number(body.waveSize) : undefined,
     intervalMinutes: body.intervalMinutes !== undefined ? Number(body.intervalMinutes) : undefined,
+    providerRoute:
+      body.providerRoute !== undefined
+        ? parsePreferredEmailRoute(body.providerRoute)
+        : undefined,
   });
   if (!updated) {
     res.status(404).json({ error: 'Drip campaign not found.' });
@@ -3274,7 +3278,7 @@ app.patch('/api/admin/newsletter/drip/:id/config', (req, res) => {
   res.json({
     drip: updated,
     dripCampaigns,
-    message: `Updated automation cadence to ${updated.waveSize} emails every ${updated.intervalMinutes} minutes.`,
+    message: `Updated automation cadence to ${updated.waveSize} emails every ${updated.intervalMinutes} minutes (${updated.providerRoute || 'auto'}).`,
   });
 });
 
@@ -3290,8 +3294,12 @@ app.post('/api/admin/newsletter/drip/tick', async (_req, res) => {
   res.json({
     ok: true,
     checked: dueIds.length,
+    dueCount: dueIds.length,
     executed,
     dripCampaigns: listDripCampaigns(),
+    campaigns: listNewsletterCampaigns(),
+    sendLogs: listNewsletterSendLogs(300),
+    resendQuota: getResendUsage24h(),
   });
 });
 
@@ -3368,6 +3376,7 @@ app.post('/api/admin/newsletter/drip/prepare', (req, res) => {
       physicalAddress: parsed.physicalAddress,
       campaignType: parsed.campaignType,
       audienceTag: parsed.audienceTag,
+      providerRoute: parsed.providerRoute,
       waveSize,
       intervalMinutes,
       nextRunAt,
@@ -3526,6 +3535,7 @@ app.post('/api/admin/newsletter/drip', (req, res) => {
       physicalAddress: parsed.physicalAddress,
       campaignType: parsed.campaignType,
       audienceTag: parsed.audienceTag,
+      providerRoute: parsed.providerRoute,
       waveSize,
       intervalMinutes,
       nextRunAt,

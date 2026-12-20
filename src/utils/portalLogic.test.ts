@@ -86,6 +86,7 @@ import {
   fetchWithRateLimitRetry,
   isQuotaErrorText,
   isTransientRateLimitOrUpstreamStatus,
+  parsePreferredEmailRoute,
   parseRetryAfterMs,
 } from './emailProviders';
 import type {
@@ -1344,6 +1345,16 @@ test('evaluateDailyQuotaThreshold classifies healthy, 75% warning, 90% critical,
   assert.equal(exhausted.remainingLast24h, 0);
   assert.equal(exhausted.exceedsPlannedDispatch, true);
 });
+
+test('parsePreferredEmailRoute normalizes auto overflow and explicit mailer routes safely', () => {
+  assert.equal(parsePreferredEmailRoute('auto'), 'auto');
+  assert.equal(parsePreferredEmailRoute('BREVO'), 'brevo');
+  assert.equal(parsePreferredEmailRoute(' mailjet '), 'mailjet');
+  assert.equal(parsePreferredEmailRoute('resend'), 'resend');
+  assert.equal(parsePreferredEmailRoute('unknown'), 'auto');
+  assert.equal(parsePreferredEmailRoute(undefined), 'auto');
+});
+
 
 
 

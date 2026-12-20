@@ -265,6 +265,7 @@ export interface DripCampaignRecord {
   ctaUrl: string;
   physicalAddress: string;
   audienceTag: string;
+  providerRoute?: EmailDispatchRoute;
   waveSize: number;
   intervalMinutes: number;
   batchDelayMs?: number;

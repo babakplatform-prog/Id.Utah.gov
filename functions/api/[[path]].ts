@@ -4085,6 +4085,7 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       physicalAddress: parsed.physicalAddress,
       campaignType: parsed.campaignType,
       audienceTag: parsed.audienceTag,
+      providerRoute: parsed.providerRoute,
       waveSize,
       intervalMinutes,
       nextRunAt,
@@ -4219,6 +4220,7 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
         physicalAddress: parsed.physicalAddress,
         campaignType: parsed.campaignType,
         audienceTag: parsed.audienceTag,
+        providerRoute: parsed.providerRoute,
         waveSize,
         intervalMinutes,
         nextRunAt,
@@ -4263,7 +4265,9 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       dueCount: dueIds.length,
       executed,
       dripCampaigns: await listDripCampaignsD1(db),
+      campaigns: await listCampaignsD1(db),
       sendLogs: await listSendLogsD1(db, 300),
+      resendQuota: await getResendUsage24hD1(db, env),
       message:
         executed > 0
           ? `Processed ${executed} due batch${executed === 1 ? '' : 'es'}.`
@@ -4290,12 +4294,16 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       waveSize: body.waveSize !== undefined ? Number(body.waveSize) : undefined,
       intervalMinutes: body.intervalMinutes !== undefined ? Number(body.intervalMinutes) : undefined,
       nextRunAt: typeof body.nextRunAt === 'string' ? body.nextRunAt : undefined,
+      providerRoute:
+        body.providerRoute !== undefined
+          ? parsePreferredEmailRoute(body.providerRoute)
+          : undefined,
     });
     if (!updated) return jsonResponse({ error: 'Drip campaign not found.' }, 404);
     return jsonResponse({
       drip: updated,
       dripCampaigns: await listDripCampaignsD1(db),
-      message: `Updated automation cadence to ${updated.waveSize}/batch every ${updated.intervalMinutes}m.`,
+      message: `Updated automation cadence to ${updated.waveSize}/batch every ${updated.intervalMinutes}m (${updated.providerRoute || 'auto'}).`,
     });
   }
 
@@ -4362,6 +4370,33 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
   // POST /api/webhooks/resend
   if (method === 'POST' && subPath === 'webhooks/resend') {
     return handleResendWebhookRequestD1(request, env);
+  }
+
+  // GET | POST /api/cron/drip (optional external Cron / Cloudflare Worker trigger for closed-tab automation)
+  if ((method === 'GET' || method === 'POST') && subPath === 'cron/drip') {
+    const expectedSecret = (env.CRON_SECRET || env.ADMIN_ACCESS_CODE || '').trim();
+    if (!expectedSecret) {
+      return jsonResponse({ error: 'Cron secret not configured.' }, 503);
+    }
+    const supplied =
+      extractBearerToken(request.headers.get('Authorization')) ||
+      (request.headers.get('x-cron-secret') || '').trim();
+    const okSecret = await verifyEnvAdminAccessCode(supplied, expectedSecret);
+    if (!okSecret) {
+      return jsonResponse({ error: 'Unauthorized cron trigger.' }, 401);
+    }
+    const dueIds = await listDueDripCampaignIdsD1(db);
+    let executed = 0;
+    for (const id of dueIds) {
+      const res = await runDripWaveD1(db, env, id, false);
+      if (res.ok) executed += 1;
+    }
+    return jsonResponse({
+      ok: true,
+      dueCount: dueIds.length,
+      executed,
+      checkedAt: new Date().toISOString(),
+    });
   }
 
   return jsonResponse({ error: `API route not found: ${method} /api/${subPath}` }, 404);

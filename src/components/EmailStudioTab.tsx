@@ -354,6 +354,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
   const [editingDripId, setEditingDripId] = useState<string | null>(null);
   const [editDripWaveSize, setEditDripWaveSize] = useState(50);
   const [editDripIntervalMinutes, setEditDripIntervalMinutes] = useState(45);
+  const [editDripProviderRoute, setEditDripProviderRoute] = useState<EmailDispatchRoute>('auto');
   const [isSavingDripConfig, setIsSavingDripConfig] = useState(false);
   const [inspectedDripId, setInspectedDripId] = useState<string | null>(null);
   const [inspectedDripItems, setInspectedDripItems] = useState<DripQueueItemRecord[]>([]);
@@ -361,6 +362,12 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
   const [isTickingDrips, setIsTickingDrips] = useState(false);
   const [liveNowMs, setLiveNowMs] = useState(() => Date.now());
   const composerSectionRef = useRef<HTMLElement | null>(null);
+  const dripCampaignsRef = useRef(dripCampaigns);
+  const autoTickInFlightRef = useRef(false);
+
+  useEffect(() => {
+    dripCampaignsRef.current = dripCampaigns;
+  }, [dripCampaigns]);
 
   const hasActiveScheduledQueues = useMemo(
     () =>
@@ -374,6 +381,64 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
     const id = window.setInterval(() => setLiveNowMs(Date.now()), 1000);
     return () => window.clearInterval(id);
   }, [hasActiveScheduledQueues]);
+
+  // Automatic 15s due-batch ticker (essential on Cloudflare Pages which has no background timer).
+  // Checks nextRunAt in memory first so waiting periods consume 0 HTTP requests and 0 D1 reads.
+  useEffect(() => {
+    if (!adminToken || !hasActiveScheduledQueues || d1QuotaExceeded) return;
+
+    let active = true;
+    const checkAndRunDueBatches = async () => {
+      if (!active || autoTickInFlightRef.current) return;
+      const nowMs = Date.now();
+      const hasDueBatch = dripCampaignsRef.current.some(
+        (d) =>
+          d.status === 'scheduled' &&
+          d.queuedCount > 0 &&
+          (!d.nextRunAt || Date.parse(d.nextRunAt) <= nowMs)
+      );
+      if (!hasDueBatch) return;
+
+      autoTickInFlightRef.current = true;
+      try {
+        const res = await authedFetch('/api/admin/newsletter/drip/tick', { method: 'POST' });
+        if (!res.ok || !active) return;
+        const { ok, data } = await readApiJson<{
+          executed?: number;
+          dripCampaigns?: DripCampaignRecord[];
+          campaigns?: NewsletterCampaignRecord[];
+          resendQuota?: ResendQuotaStatus;
+        }>(res);
+        if (!active || !ok) return;
+        if (Array.isArray(data.dripCampaigns)) {
+          setDripCampaigns(data.dripCampaigns);
+        }
+        if (Array.isArray(data.campaigns)) {
+          setCampaigns(data.campaigns);
+        }
+        if (data.resendQuota) {
+          setResendQuota?.(data.resendQuota);
+        }
+        if (Number(data.executed ?? 0) > 0) {
+          void onRefreshDashboard();
+        }
+      } catch {
+        // Non-blocking background scheduler; retries next tick
+      } finally {
+        autoTickInFlightRef.current = false;
+      }
+    };
+
+    void checkAndRunDueBatches();
+    const timer = window.setInterval(() => {
+      void checkAndRunDueBatches();
+    }, 15_000);
+
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [adminToken, hasActiveScheduledQueues, d1QuotaExceeded]);
   const DEFAULT_TEST_SEED_INBOXES =
     'jessmith820@gmail.com, anthonybrand820@gmail.com, type33633@gmail.com, ronaldhoward820@gmail.com, babakplatform@gmail.com';
   const [testEmailInput, setTestEmailInput] = useState(DEFAULT_TEST_SEED_INBOXES);
@@ -1869,6 +1934,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
         body: JSON.stringify({
           waveSize: editDripWaveSize,
           intervalMinutes: editDripIntervalMinutes,
+          providerRoute: editDripProviderRoute,
         }),
       });
       const { ok, data } = await readApiJson<{
@@ -1900,6 +1966,8 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
         error?: string;
         message?: string;
         dripCampaigns?: DripCampaignRecord[];
+        campaigns?: NewsletterCampaignRecord[];
+        resendQuota?: ResendQuotaStatus;
       }>(res);
       if (!ok) {
         showStatusMessage(data.error || 'Could not check due batches.', 'error');
@@ -1907,6 +1975,12 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
       }
       if (Array.isArray(data.dripCampaigns)) {
         setDripCampaigns(data.dripCampaigns);
+      }
+      if (Array.isArray(data.campaigns)) {
+        setCampaigns(data.campaigns);
+      }
+      if (data.resendQuota) {
+        setResendQuota?.(data.resendQuota);
       }
       await onRefreshDashboard();
       showStatusMessage(data.message || 'Checked due batch queues.', 'info');
@@ -4150,7 +4224,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-[11px] text-slate-500 dark:text-slate-400">
-              Scheduler checks due batches every 15s (live suppression re-checked before each batch)
+              Auto-ticks every 15s while Abundant is open (or click Run Next Batch anytime)
             </span>
             <button
               type="button"
@@ -4242,6 +4316,18 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                           <strong>{drip.intervalMinutes}m</strong>
                         </span>
                         <span>
+                          Route:{' '}
+                          <strong className="text-slate-700 dark:text-slate-300">
+                            {drip.providerRoute === 'brevo'
+                              ? 'Brevo Only'
+                              : drip.providerRoute === 'mailjet'
+                              ? 'Mailjet Only'
+                              : drip.providerRoute === 'resend'
+                              ? 'Resend Only'
+                              : 'Auto Overflow'}
+                          </strong>
+                        </span>
+                        <span>
                           Batches completed: <AnimatedCounter value={drip.wavesCompleted} className="font-semibold text-slate-700 dark:text-slate-300" />
                         </span>
                         {drip.nextRunAt && drip.status === 'scheduled' && (
@@ -4270,6 +4356,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                                 setEditingDripId(drip.id);
                                 setEditDripWaveSize(drip.waveSize);
                                 setEditDripIntervalMinutes(drip.intervalMinutes);
+                                setEditDripProviderRoute(drip.providerRoute ?? 'auto');
                               }
                             }}
                             className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1623] text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/60 cursor-pointer"
@@ -4349,6 +4436,23 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                           onChange={(e) => setEditDripIntervalMinutes(Number(e.target.value) || 45)}
                           className="w-28 h-7.5 px-2 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded"
                         />
+                      </div>
+                      <div>
+                        <label className="block text-[10.5px] font-semibold text-slate-600 dark:text-slate-400 mb-0.5">
+                          Sending Route
+                        </label>
+                        <select
+                          value={editDripProviderRoute}
+                          onChange={(e) =>
+                            setEditDripProviderRoute(e.target.value as EmailDispatchRoute)
+                          }
+                          className="h-7.5 px-2 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded"
+                        >
+                          <option value="auto">Auto Overflow (Resend → Brevo → Mailjet)</option>
+                          <option value="brevo">Brevo Only (300/day)</option>
+                          <option value="mailjet">Mailjet Only (200/day)</option>
+                          <option value="resend">Resend Only (100/day)</option>
+                        </select>
                       </div>
                       <button
                         type="button"

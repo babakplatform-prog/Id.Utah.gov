@@ -91,6 +91,7 @@ export interface PagesEnv {
   CLOUDFLARE_PAGES_ORIGIN?: string;
   ADMIN_ACCESS_CODE?: string;
   ADMIN_SESSION_SECRET?: string;
+  CRON_SECRET?: string;
 }
 
 export function getEmailProviderConfigD1(env: PagesEnv): EmailProviderConfigMap {
@@ -288,6 +289,7 @@ export async function ensureComplianceTablesD1(db: D1Database): Promise<void> {
         physical_address TEXT NOT NULL DEFAULT '',
         campaign_type TEXT NOT NULL DEFAULT 'newsletter',
         audience_tag TEXT NOT NULL DEFAULT '',
+        provider_route TEXT NOT NULL DEFAULT 'auto',
         wave_size INTEGER NOT NULL DEFAULT 50,
         interval_minutes INTEGER NOT NULL DEFAULT 45,
         total_recipients INTEGER NOT NULL DEFAULT 0,
@@ -344,6 +346,7 @@ export async function ensureComplianceTablesD1(db: D1Database): Promise<void> {
   await ensureColumnD1(db, 'newsletter_send_logs', 'wave_tag', "TEXT NOT NULL DEFAULT ''");
   await ensureColumnD1(db, 'newsletter_send_logs', 'provider', "TEXT NOT NULL DEFAULT 'resend'");
   await ensureColumnD1(db, 'drip_queue_items', 'wave_key', "TEXT NOT NULL DEFAULT ''");
+  await ensureColumnD1(db, 'drip_campaigns', 'provider_route', "TEXT NOT NULL DEFAULT 'auto'");
 }
 
 function normalizeSubscriberStatusD1(raw: unknown): SubscriberStatus {
@@ -1447,6 +1450,7 @@ export function mapDripCampaignRowD1(row: Record<string, unknown>): DripCampaign
     physicalAddress: String(row.physical_address ?? ''),
     campaignType: row.campaign_type === 'promotion' ? 'promotion' : 'newsletter',
     audienceTag: String(row.audience_tag ?? ''),
+    providerRoute: parsePreferredEmailRoute(row.provider_route),
     waveSize: Number(row.wave_size ?? 50),
     intervalMinutes: Number(row.interval_minutes ?? 60),
     totalRecipients: Number(row.total_recipients ?? 0),
@@ -1485,6 +1489,7 @@ export async function createDripCampaignD1(
     physicalAddress: string;
     campaignType: 'newsletter' | 'promotion';
     audienceTag: string;
+    providerRoute?: EmailDispatchRoute;
     waveSize: number;
     intervalMinutes: number;
     nextRunAt: string;
@@ -1494,12 +1499,14 @@ export async function createDripCampaignD1(
   const now = new Date().toISOString();
   const dripId = generateIdD1('drip');
   const campaignId = generateIdD1('cmp');
+  const resolvedRoute = parsePreferredEmailRoute(input.providerRoute);
+  const initialProvider = resolvedRoute === 'auto' ? 'resend' : resolvedRoute;
 
   await db.batch([
     db
       .prepare(
         `INSERT INTO newsletter_campaigns (id, from_name, from_email, reply_to, subject, preview_text, body_text, physical_address, audience_tag, recipient_count, sent_count, failed_count, provider, status, error_summary, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 'resend', 'sending', '', ?)`
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, 'sending', '', ?)`
       )
       .bind(
         campaignId,
@@ -1512,16 +1519,17 @@ export async function createDripCampaignD1(
         input.physicalAddress,
         input.audienceTag,
         recipients.length,
+        initialProvider,
         now
       ),
     db
       .prepare(
         `INSERT INTO drip_campaigns (
            id, campaign_id, from_name, from_email, reply_to, subject, preview_text, body_text,
-           cta_label, cta_url, physical_address, campaign_type, audience_tag,
+           cta_label, cta_url, physical_address, campaign_type, audience_tag, provider_route,
            wave_size, interval_minutes, total_recipients, queued_count, sent_count, failed_count, skipped_count,
            waves_completed, status, next_run_at, last_run_at, last_error, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 'scheduled', ?, '', '', ?, ?)`
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 'scheduled', ?, '', '', ?, ?)`
       )
       .bind(
         dripId,
@@ -1537,6 +1545,7 @@ export async function createDripCampaignD1(
         input.physicalAddress,
         input.campaignType,
         input.audienceTag,
+        resolvedRoute,
         input.waveSize,
         input.intervalMinutes,
         recipients.length,
@@ -1641,6 +1650,7 @@ export async function createEmptyDripCampaignD1(
     physicalAddress: string;
     campaignType: 'newsletter' | 'promotion';
     audienceTag: string;
+    providerRoute?: EmailDispatchRoute;
     waveSize: number;
     intervalMinutes: number;
     nextRunAt: string;
@@ -1649,12 +1659,14 @@ export async function createEmptyDripCampaignD1(
   const now = new Date().toISOString();
   const dripId = generateIdD1('drip');
   const campaignId = generateIdD1('cmp');
+  const resolvedRoute = parsePreferredEmailRoute(input.providerRoute);
+  const initialProvider = resolvedRoute === 'auto' ? 'resend' : resolvedRoute;
 
   await db.batch([
     db
       .prepare(
         `INSERT INTO newsletter_campaigns (id, from_name, from_email, reply_to, subject, preview_text, body_text, physical_address, audience_tag, recipient_count, sent_count, failed_count, provider, status, error_summary, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 'resend', 'sending', '', ?)`
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, 'sending', '', ?)`
       )
       .bind(
         campaignId,
@@ -1666,16 +1678,17 @@ export async function createEmptyDripCampaignD1(
         input.bodyText,
         input.physicalAddress,
         input.audienceTag,
+        initialProvider,
         now
       ),
     db
       .prepare(
         `INSERT INTO drip_campaigns (
            id, campaign_id, from_name, from_email, reply_to, subject, preview_text, body_text,
-           cta_label, cta_url, physical_address, campaign_type, audience_tag,
+           cta_label, cta_url, physical_address, campaign_type, audience_tag, provider_route,
            wave_size, interval_minutes, total_recipients, queued_count, sent_count, failed_count, skipped_count,
            waves_completed, status, next_run_at, last_run_at, last_error, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, 0, 'scheduled', ?, '', '', ?, ?)`
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, 0, 'scheduled', ?, '', '', ?, ?)`
       )
       .bind(
         dripId,
@@ -1691,6 +1704,7 @@ export async function createEmptyDripCampaignD1(
         input.physicalAddress,
         input.campaignType,
         input.audienceTag,
+        resolvedRoute,
         input.waveSize,
         input.intervalMinutes,
         input.nextRunAt,
@@ -1905,9 +1919,17 @@ export async function runDripWaveD1(
     };
   }
 
+  const dripRoute = parsePreferredEmailRoute(drip.providerRoute);
   const preflightQuotaStatus = await getResendUsage24hD1(db, env);
-  if (getTotalRemainingQuota(preflightQuotaStatus) <= 0) {
-    const quotaMsg = buildCombinedQuotaExhaustedMessage(preflightQuotaStatus);
+  const routeRemaining =
+    dripRoute !== 'auto'
+      ? Math.max(0, Number(preflightQuotaStatus.providers?.[dripRoute]?.remainingLast24h ?? 0))
+      : getTotalRemainingQuota(preflightQuotaStatus);
+  if (routeRemaining <= 0) {
+    const quotaMsg =
+      dripRoute !== 'auto'
+        ? `${EMAIL_PROVIDER_META[dripRoute].label} daily quota (${EMAIL_PROVIDER_META[dripRoute].dailyLimit}/day) reached. Switch route to Auto Overflow or another active mailer, or wait for rollover.`
+        : buildCombinedQuotaExhaustedMessage(preflightQuotaStatus);
     await db
       .prepare(
         `UPDATE drip_campaigns
@@ -1986,7 +2008,7 @@ export async function runDripWaveD1(
 
   if (toSend.length > 0) {
     const dispatchRes = await dispatchMultiProviderBatchD1(db, env, {
-      preferredRoute: 'auto',
+      preferredRoute: dripRoute,
       precomputedQuotaStatus: preflightQuotaStatus,
       unsubSecret,
       campaignId: drip.campaignId || drip.id,
@@ -2256,7 +2278,12 @@ export async function listDripQueueItemsD1(
 export async function updateDripCampaignConfigD1(
   db: D1Database,
   dripId: string,
-  updates: { waveSize?: number; intervalMinutes?: number; nextRunAt?: string }
+  updates: {
+    waveSize?: number;
+    intervalMinutes?: number;
+    nextRunAt?: string;
+    providerRoute?: EmailDispatchRoute;
+  }
 ): Promise<DripCampaignRecord | null> {
   const existing = await db.prepare('SELECT * FROM drip_campaigns WHERE id = ?').bind(dripId).first();
   if (!existing) return null;
@@ -2271,14 +2298,18 @@ export async function updateDripCampaignConfigD1(
       : Number(existing.interval_minutes ?? 45);
   const nextRun =
     updates.nextRunAt !== undefined ? String(updates.nextRunAt) : String(existing.next_run_at ?? '');
+  const nextRoute =
+    updates.providerRoute !== undefined
+      ? parsePreferredEmailRoute(updates.providerRoute)
+      : parsePreferredEmailRoute(existing.provider_route);
 
   await db
     .prepare(
       `UPDATE drip_campaigns
-       SET wave_size = ?, interval_minutes = ?, next_run_at = ?, updated_at = ?
+       SET wave_size = ?, interval_minutes = ?, provider_route = ?, next_run_at = ?, updated_at = ?
        WHERE id = ?`
     )
-    .bind(nextWaveSize, nextInterval, nextRun, now, dripId)
+    .bind(nextWaveSize, nextInterval, nextRoute, nextRun, now, dripId)
     .run();
 
   const row = await db.prepare('SELECT * FROM drip_campaigns WHERE id = ?').bind(dripId).first();
