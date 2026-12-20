@@ -43,6 +43,7 @@ import type {
   DripQueueItemRecord,
   EmailBlacklistEntry,
   EmailDispatchRoute,
+  EmailProviderDiagnosticItem,
   EmailProviderId,
   EmailWaveRecord,
   NewsletterCampaignRecord,
@@ -487,6 +488,14 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
   );
   const [isCheckingDeliverability, setIsCheckingDeliverability] = useState(false);
   const [deliverabilityReport, setDeliverabilityReport] = useState<DeliverabilityReport | null>(null);
+  const [providerDiagnostics, setProviderDiagnostics] = useState<{
+    checkedAt: string;
+    providers: EmailProviderDiagnosticItem[];
+  } | null>(null);
+  const [isCheckingProviderKeys, setIsCheckingProviderKeys] = useState(false);
+  const [retryingCampaignId, setRetryingCampaignId] = useState<string | null>(null);
+  const [retryingDripId, setRetryingDripId] = useState<string | null>(null);
+  const [copiedOpsKey, setCopiedOpsKey] = useState<string | null>(null);
   const [copiedDnsId, setCopiedDnsId] = useState<string | null>(null);
   const [lastTestedSeeds, setLastTestedSeeds] = useState<string[]>([]);
 
@@ -2073,6 +2082,119 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
     }
   };
 
+  const handleCopyOpsValue = async (keyId: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedOpsKey(keyId);
+      setTimeout(() => setCopiedOpsKey(null), 2000);
+    } catch {
+      showStatusMessage(`Copied reference: ${text}`, 'info');
+    }
+  };
+
+  const handleVerifyProviderKeys = async () => {
+    setIsCheckingProviderKeys(true);
+    try {
+      const res = await authedFetch('/api/admin/newsletter/providers/check', {
+        method: 'POST',
+      });
+      const { ok, data } = await readApiJson<{
+        error?: string;
+        checkedAt?: string;
+        providers?: EmailProviderDiagnosticItem[];
+      }>(res);
+      if (!ok || !Array.isArray(data.providers)) {
+        showStatusMessage(data.error || 'Could not verify mailer API keys.', 'error');
+        return;
+      }
+      const checkedAt = data.checkedAt || new Date().toISOString();
+      setProviderDiagnostics({ checkedAt, providers: data.providers });
+      const verifiedCount = data.providers.filter((p) => p.ok).length;
+      const errorCount = data.providers.filter((p) => p.configured && !p.ok).length;
+      showStatusMessage(
+        errorCount > 0
+          ? `Mailer key check finished: ${verifiedCount} verified, ${errorCount} flagged — see details in Deliverability.`
+          : `Mailer key check finished: ${verifiedCount} of ${data.providers.length} mailers verified (0 send credits used).`,
+        errorCount > 0 ? 'error' : 'success'
+      );
+      void refreshLiveQuota();
+    } catch (err) {
+      showStatusMessage(
+        err instanceof Error ? err.message : 'Network error verifying mailer keys.',
+        'error'
+      );
+    } finally {
+      setIsCheckingProviderKeys(false);
+    }
+  };
+
+  const handleRetryDripFailed = async (dripId: string) => {
+    setRetryingDripId(dripId);
+    try {
+      const res = await authedFetch(`/api/admin/newsletter/drip/${encodeURIComponent(dripId)}/retry-failed`, {
+        method: 'POST',
+      });
+      const { ok, data } = await readApiJson<{
+        error?: string;
+        message?: string;
+        dripCampaigns?: DripCampaignRecord[];
+        campaigns?: NewsletterCampaignRecord[];
+        resendQuota?: ResendQuotaStatus;
+      }>(res);
+      if (!ok) {
+        showStatusMessage(data.error || 'Could not retry failed wave recipients.', 'error');
+        return;
+      }
+      if (Array.isArray(data.dripCampaigns)) setDripCampaigns(data.dripCampaigns);
+      if (Array.isArray(data.campaigns)) setCampaigns(data.campaigns);
+      if (data.resendQuota) setResendQuota?.(data.resendQuota);
+      await onRefreshDashboard();
+      showStatusMessage(data.message || 'Retried failed queue recipients.', 'success');
+    } catch (err) {
+      showStatusMessage(
+        err instanceof Error ? err.message : 'Network error retrying failed queue recipients.',
+        'error'
+      );
+    } finally {
+      setRetryingDripId(null);
+    }
+  };
+
+  const handleRetryCampaignFailed = async (campaignId: string) => {
+    setRetryingCampaignId(campaignId);
+    try {
+      const res = await authedFetch(
+        `/api/admin/newsletter/campaigns/${encodeURIComponent(campaignId)}/retry-failed`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ providerRoute: 'auto' }),
+        }
+      );
+      const { ok, data } = await readApiJson<{
+        error?: string;
+        message?: string;
+        campaigns?: NewsletterCampaignRecord[];
+        resendQuota?: ResendQuotaStatus;
+      }>(res);
+      if (!ok) {
+        showStatusMessage(data.error || 'Could not retry failed campaign recipients.', 'error');
+        return;
+      }
+      if (Array.isArray(data.campaigns)) setCampaigns(data.campaigns);
+      if (data.resendQuota) setResendQuota?.(data.resendQuota);
+      await onRefreshDashboard();
+      showStatusMessage(data.message || 'Failed recipients retried across available mailers.', 'success');
+    } catch (err) {
+      showStatusMessage(
+        err instanceof Error ? err.message : 'Network error retrying failed campaign.',
+        'error'
+      );
+    } finally {
+      setRetryingCampaignId(null);
+    }
+  };
+
   const maxColumns = Math.max(...fileRows.slice(0, 10).map((r) => r.length), 1);
 
   const showKpis = activeSection === 'all' || activeSection === 'audience';
@@ -2177,7 +2299,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                 </div>
               )}
               {/* Entry Method Switcher */}
-              <div className="grid grid-cols-4 gap-1 p-1 bg-slate-200/70 dark:bg-slate-800 rounded-md text-[11px] font-semibold">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-1 p-1 bg-slate-200/70 dark:bg-slate-800 rounded-md text-[11px] font-semibold">
                 {[
                   { id: 'file', label: 'Bulk CSV' },
                   { id: 'manual', label: 'Single Entry' },
@@ -2191,7 +2313,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                       setImportPath(tab.id as typeof importPath);
                       setImportSummary(null);
                     }}
-                    className={`py-1.5 px-2 rounded transition-colors ${
+                    className={`min-h-[36px] sm:min-h-0 py-1.5 px-2 rounded transition-colors cursor-pointer ${
                       importPath === tab.id ? 'bg-white dark:bg-[#0F1623] text-[#0F2A44] dark:text-teal-400 shadow-xs' : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                     }`}
                   >
@@ -3089,7 +3211,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                   className="w-full h-8.5 px-2 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded"
                 >
                   <option value="auto">
-                    Auto Overflow ({configuredProviders.length > 0 ? configuredProviders.map((id) => id === 'resend' ? 'Resend' : id === 'brevo' ? 'Brevo' : 'Mailjet').join(' → ') : 'Resend → Brevo → Mailjet'})
+                    Balanced Auto ({configuredProviders.length > 0 ? configuredProviders.map((id) => id === 'resend' ? 'Resend' : id === 'brevo' ? 'Brevo' : 'Mailjet').join(' + ') : 'Resend + Brevo + Mailjet'})
                   </option>
                   <option value="resend">
                     Resend Only (100/day){resendQuota?.providers?.resend && !resendQuota.providers.resend.configured ? ' — not set' : ''}
@@ -3756,9 +3878,9 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
             )}
 
             {/* Action Buttons: Send Test to Myself & Launch Broadcast */}
-            <div className="pt-2 border-t border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-end justify-between gap-3">
-              <div className="flex items-end gap-2 flex-1">
-                <div className="flex-1">
+            <div className="pt-2 border-t border-slate-200 dark:border-slate-800 flex flex-col lg:flex-row lg:items-end justify-between gap-3">
+              <div className="flex flex-col sm:flex-row sm:items-end gap-2 flex-1 min-w-0">
+                <div className="flex-1 min-w-0">
                   <label htmlFor="cmp-test-email" className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
                     Test Inbox Address(es) — up to 5 real emails ({parsedTestSeeds.valid.length}/5 ready)
                   </label>
@@ -3784,25 +3906,25 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                       }
                     }}
                     placeholder="email1@gmail.com, email2@outlook.com, email3@yahoo.com..."
-                    className="w-full h-8.5 px-2.5 text-xs border border-slate-300 dark:border-slate-700 rounded focus:outline-none focus:border-[#0F2A44]"
+                    className="w-full h-10 sm:h-8.5 px-2.5 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded focus:outline-none focus:border-[#0F2A44]"
                   />
                 </div>
                 <button
                   type="button"
                   disabled={isSending || !subdomainCheck.ok}
                   onClick={handleSendTest}
-                  className="h-8.5 px-3 text-[11.5px] font-semibold rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1623] text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800/60 disabled:opacity-50 whitespace-nowrap"
+                  className="w-full sm:w-auto min-h-[42px] sm:min-h-0 h-auto sm:h-8.5 px-3 text-[11.5px] font-semibold rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1623] text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800/60 disabled:opacity-50 whitespace-nowrap cursor-pointer inline-flex items-center justify-center gap-1.5"
                 >
-                  <Mail className="w-3.5 h-3.5 inline mr-1" />
-                  {isSending && sendingMode === 'test' ? 'Sending test...' : 'Send Test (up to 5)'}
+                  <Mail className="w-3.5 h-3.5 shrink-0" />
+                  <span>{isSending && sendingMode === 'test' ? 'Sending test...' : 'Send Test (up to 5)'}</span>
                 </button>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-2">
                 <button
                   type="button"
                   onClick={() => setPreviewModalOpen(true)}
-                  className="h-9 px-3.5 text-xs font-semibold rounded border border-[#0F2A44] bg-white dark:bg-[#0F1623] text-[#0F2A44] dark:text-teal-400 hover:bg-slate-50 dark:hover:bg-slate-800/60 inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                  className="w-full sm:w-auto min-h-[42px] sm:min-h-0 h-auto sm:h-9 px-3.5 text-xs font-semibold rounded border border-[#0F2A44] bg-white dark:bg-[#0F1623] text-[#0F2A44] dark:text-teal-400 hover:bg-slate-50 dark:hover:bg-slate-800/60 inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer"
                 >
                   <Eye className="w-3.5 h-3.5" />
                   <span>Preview Modal</span>
@@ -3818,7 +3940,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                         largeSendConfirmText.trim().toUpperCase() !== `SEND ${effectiveDispatchCount}`)
                     }
                     onClick={handleScheduleDrip}
-                    className="h-9 px-4 text-xs font-semibold rounded bg-[#0F2A44] text-white hover:bg-[#163b5f] disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                    className="w-full sm:w-auto min-h-[42px] sm:min-h-0 h-auto sm:h-9 px-4 text-xs font-semibold rounded bg-[#0F2A44] text-white hover:bg-[#163b5f] disabled:opacity-50 whitespace-nowrap cursor-pointer"
                   >
                     {isSending && sendingMode === 'drip'
                       ? 'Scheduling Batches...'
@@ -3837,7 +3959,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                         largeSendConfirmText.trim().toUpperCase() !== `SEND ${effectiveDispatchCount}`)
                     }
                     onClick={handleBulkBroadcast}
-                    className="h-9 px-4 text-xs font-semibold rounded bg-[#0F2A44] text-white hover:bg-[#163b5f] disabled:opacity-50 whitespace-nowrap cursor-pointer"
+                    className="w-full sm:w-auto min-h-[42px] sm:min-h-0 h-auto sm:h-9 px-4 text-xs font-semibold rounded bg-[#0F2A44] text-white hover:bg-[#163b5f] disabled:opacity-50 whitespace-nowrap cursor-pointer"
                   >
                     {isSending && sendingMode === 'broadcast'
                       ? 'Sending Batches...'
@@ -3888,14 +4010,14 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                   Inspect &rarr;
                 </button>
               </div>
-              <div className="flex items-center gap-1.5 text-[11px] font-semibold">
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-semibold">
                 <button
                   type="button"
                   onClick={() => {
                     setPreviewMode('html');
                     setPreviewViewport('desktop');
                   }}
-                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded border ${
+                  className={`inline-flex items-center gap-1 min-h-[34px] sm:min-h-0 px-2.5 py-1 rounded border cursor-pointer ${
                     previewMode === 'html' && previewViewport === 'desktop'
                       ? 'bg-[#0F2A44] text-white border-[#0F2A44]'
                       : 'bg-white dark:bg-[#0F1623] text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700'
@@ -3910,7 +4032,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                     setPreviewMode('html');
                     setPreviewViewport('mobile');
                   }}
-                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded border ${
+                  className={`inline-flex items-center gap-1 min-h-[34px] sm:min-h-0 px-2.5 py-1 rounded border cursor-pointer ${
                     previewMode === 'html' && previewViewport === 'mobile'
                       ? 'bg-[#0F2A44] text-white border-[#0F2A44]'
                       : 'bg-white dark:bg-[#0F1623] text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700'
@@ -3922,7 +4044,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                 <button
                   type="button"
                   onClick={() => setPreviewMode((m) => (m === 'html' ? 'text' : 'html'))}
-                  className={`px-2.5 py-1 rounded border ${
+                  className={`min-h-[34px] sm:min-h-0 px-2.5 py-1 rounded border cursor-pointer ${
                     previewMode === 'text'
                       ? 'bg-[#0F2A44] text-white border-[#0F2A44]'
                       : 'bg-white dark:bg-[#0F1623] text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700'
@@ -3970,26 +4092,107 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
             d1QuotaExceeded={d1QuotaExceeded}
             onRefreshQuota={() => void refreshLiveQuota()}
           />
+          {/* ONE-CLICK PROVIDER KEY DIAGNOSTICS */}
           <section className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <div className="min-w-0">
+                <h3 className="text-xs font-bold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                  <Lock className="w-4 h-4 text-[#0F2A44] dark:text-teal-400 shrink-0" />
+                  <span>One-Click Mailer API Key Diagnostics</span>
+                </h3>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                  Tests live Resend, Brevo, and Mailjet credentials server-side without consuming any daily email quota.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={isCheckingProviderKeys}
+                onClick={() => void handleVerifyProviderKeys()}
+                className="w-full sm:w-auto min-h-[42px] sm:min-h-0 h-auto sm:h-8.5 px-3.5 rounded-lg bg-[#0F2A44] hover:bg-[#173B5E] text-white text-[11.5px] font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-60 cursor-pointer shrink-0 whitespace-nowrap"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isCheckingProviderKeys ? 'animate-spin' : ''}`} />
+                <span>{isCheckingProviderKeys ? 'Checking Keys...' : 'Verify Mailer Keys (3)'}</span>
+              </button>
+            </div>
+
+            {providerDiagnostics ? (
+              <div className="grid grid-cols-1 sm:grid-cols-3 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 dark:divide-slate-800 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50 overflow-hidden text-xs">
+                {providerDiagnostics.providers.map((item) => {
+                  const statusColor = item.ok
+                    ? 'text-emerald-700 dark:text-emerald-400'
+                    : item.configured
+                    ? 'text-red-700 dark:text-red-400'
+                    : 'text-amber-700 dark:text-amber-300';
+                  return (
+                    <div key={item.id} className="p-3 space-y-1.5 min-w-0">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-bold text-slate-900 dark:text-slate-100">
+                          {item.label}{' '}
+                          <span className="font-mono text-[10.5px] font-normal text-slate-500 dark:text-slate-400 tabular-nums">
+                            ({item.dailyLimit}/d)
+                          </span>
+                        </span>
+                        <span className={`inline-flex items-center gap-1 text-[11px] font-semibold ${statusColor}`}>
+                          {item.ok ? (
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                          ) : item.configured ? (
+                            <XCircle className="w-3.5 h-3.5" />
+                          ) : (
+                            <AlertTriangle className="w-3.5 h-3.5" />
+                          )}
+                          <span>
+                            {item.ok
+                              ? 'Verified'
+                              : item.configured
+                              ? 'Auth Error'
+                              : 'Not Set'}
+                          </span>
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-700 dark:text-slate-300 leading-snug">
+                        {item.summary}
+                      </p>
+                      {item.detail && (
+                        <p className="text-[10.5px] text-slate-500 dark:text-slate-400 leading-snug">
+                          {item.detail}
+                        </p>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50 px-3 py-2.5 text-[11px] text-slate-600 dark:text-slate-400 flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  Click <strong>Verify Mailer Keys (3)</strong> to confirm live API access for Resend, Brevo, and Mailjet on this deployment.
+                </span>
+                <span className="font-mono text-[10.5px] tabular-nums text-slate-500 dark:text-slate-400">
+                  {configuredProviders.length}/3 env keys detected
+                </span>
+              </div>
+            )}
+          </section>
+
+          <section className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
               <div>
                 <h3 className="text-xs font-bold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
                   <ShieldCheck className="w-4 h-4 text-[#0F2A44] dark:text-teal-400" />
                   <span>Pre-Flight DNS &amp; Auth Verifier (SPF / DKIM / DMARC)</span>
                 </h3>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 w-full sm:w-auto">
                 <input
                   type="text"
                   value={deliverabilityTarget}
                   onChange={(e) => setDeliverabilityTarget(e.target.value)}
-                  className="h-8 px-2.5 text-xs font-mono border border-slate-300 dark:border-slate-700 rounded w-60"
+                  className="h-10 sm:h-8 px-2.5 text-xs font-mono bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded w-full sm:w-60"
                 />
                 <button
                   type="button"
                   disabled={isCheckingDeliverability}
                   onClick={handleCheckDeliverability}
-                  className="h-8 px-3 text-[11.5px] font-semibold rounded bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap"
+                  className="min-h-[42px] sm:min-h-0 h-auto sm:h-8 px-3 text-[11.5px] font-semibold rounded bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap cursor-pointer"
                 >
                   {isCheckingDeliverability ? 'Checking...' : 'Run Audit'}
                 </button>
@@ -4230,7 +4433,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
               type="button"
               disabled={isTickingDrips}
               onClick={handleTickDueDrips}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1623] hover:bg-slate-50 dark:hover:bg-slate-800/60 text-[11px] font-semibold text-slate-700 dark:text-slate-300 disabled:opacity-50 cursor-pointer"
+              className="w-full sm:w-auto min-h-[38px] sm:min-h-0 inline-flex items-center justify-center gap-1 px-2.5 py-1.5 sm:py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1623] hover:bg-slate-50 dark:hover:bg-slate-800/60 text-[11px] font-semibold text-slate-700 dark:text-slate-300 disabled:opacity-50 cursor-pointer"
             >
               <RefreshCw className={`w-3 h-3 ${isTickingDrips ? 'animate-spin' : ''}`} />
               <span>Check Due Batches Now</span>
@@ -4324,7 +4527,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                               ? 'Mailjet Only'
                               : drip.providerRoute === 'resend'
                               ? 'Resend Only'
-                              : 'Auto Overflow'}
+                              : 'Balanced Auto'}
                           </strong>
                         </span>
                         <span>
@@ -4336,15 +4539,30 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                       </div>
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5 w-full sm:w-auto">
                       <button
                         type="button"
                         onClick={() => handleInspectDripItems(drip.id)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1623] text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/60 cursor-pointer"
+                        className="inline-flex items-center gap-1 min-h-[36px] sm:min-h-0 px-2.5 py-1 text-[11px] font-semibold rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1623] text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/60 cursor-pointer"
                       >
                         <Eye className="w-3 h-3" />
                         <span>{isInspecting ? 'Hide Emails' : 'Inspect Emails'}</span>
                       </button>
+                      {drip.failedCount > 0 && (
+                        <button
+                          type="button"
+                          disabled={retryingDripId === drip.id}
+                          onClick={() => void handleRetryDripFailed(drip.id)}
+                          className="inline-flex items-center gap-1 min-h-[36px] sm:min-h-0 px-2.5 py-1 text-[11px] font-semibold rounded border border-rose-200 dark:border-rose-900/70 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-900/60 disabled:opacity-50 cursor-pointer"
+                        >
+                          <RotateCcw className={`w-3 h-3 ${retryingDripId === drip.id ? 'animate-spin' : ''}`} />
+                          <span>
+                            {retryingDripId === drip.id
+                              ? 'Retrying...'
+                              : `Retry Failed (${drip.failedCount})`}
+                          </span>
+                        </button>
+                      )}
                       {!isTerminal && (
                         <>
                           <button
@@ -4359,7 +4577,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                                 setEditDripProviderRoute(drip.providerRoute ?? 'auto');
                               }
                             }}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1623] text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/60 cursor-pointer"
+                            className="inline-flex items-center gap-1 min-h-[36px] sm:min-h-0 px-2.5 py-1 text-[11px] font-semibold rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1623] text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/60 cursor-pointer"
                           >
                             <Settings2 className="w-3 h-3" />
                             <span>Edit Cadence</span>
@@ -4368,7 +4586,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                             type="button"
                             disabled={busy || drip.queuedCount === 0}
                             onClick={() => handleDripControlAction(drip.id, 'run-now')}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded border border-blue-200 dark:border-sky-900/70 bg-blue-50 dark:bg-sky-950/40 text-[#0F2A44] dark:text-teal-400 hover:bg-blue-100 dark:hover:bg-sky-900/60 disabled:opacity-50 cursor-pointer"
+                            className="inline-flex items-center gap-1 min-h-[36px] sm:min-h-0 px-2.5 py-1 text-[11px] font-semibold rounded border border-blue-200 dark:border-sky-900/70 bg-blue-50 dark:bg-sky-950/40 text-[#0F2A44] dark:text-teal-400 hover:bg-blue-100 dark:hover:bg-sky-900/60 disabled:opacity-50 cursor-pointer"
                           >
                             <Send className="w-3 h-3" />
                             <span>Run Next Batch</span>
@@ -4378,7 +4596,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                               type="button"
                               disabled={busy}
                               onClick={() => handleDripControlAction(drip.id, 'resume')}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded border border-emerald-200 dark:border-emerald-900/70 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 disabled:opacity-50 cursor-pointer"
+                              className="inline-flex items-center gap-1 min-h-[36px] sm:min-h-0 px-2.5 py-1 text-[11px] font-semibold rounded border border-emerald-200 dark:border-emerald-900/70 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 disabled:opacity-50 cursor-pointer"
                             >
                               <Play className="w-3 h-3" />
                               <span>Resume</span>
@@ -4388,7 +4606,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                               type="button"
                               disabled={busy}
                               onClick={() => handleDripControlAction(drip.id, 'pause')}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded border border-amber-200 dark:border-amber-900/70 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/60 disabled:opacity-50 cursor-pointer"
+                              className="inline-flex items-center gap-1 min-h-[36px] sm:min-h-0 px-2.5 py-1 text-[11px] font-semibold rounded border border-amber-200 dark:border-amber-900/70 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/60 disabled:opacity-50 cursor-pointer"
                             >
                               <Pause className="w-3 h-3" />
                               <span>Pause</span>
@@ -4398,7 +4616,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                             type="button"
                             disabled={busy}
                             onClick={() => handleDripControlAction(drip.id, 'cancel')}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold rounded border border-red-200 dark:border-red-900/70 bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-400 hover:bg-red-100 dark:hover:bg-red-900/60 disabled:opacity-50 cursor-pointer"
+                            className="inline-flex items-center gap-1 min-h-[36px] sm:min-h-0 px-2.5 py-1 text-[11px] font-semibold rounded border border-red-200 dark:border-red-900/70 bg-red-50 dark:bg-red-950/40 text-red-700 dark:text-red-400 hover:bg-red-100 dark:hover:bg-red-900/60 disabled:opacity-50 cursor-pointer"
                           >
                             <XCircle className="w-3 h-3" />
                             <span>Cancel</span>
@@ -4421,7 +4639,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                           max={1000}
                           value={editDripWaveSize}
                           onChange={(e) => setEditDripWaveSize(Number(e.target.value) || 50)}
-                          className="w-24 h-7.5 px-2 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded"
+                          className="w-24 h-8.5 sm:h-7.5 px-2 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded"
                         />
                       </div>
                       <div>
@@ -4434,7 +4652,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                           max={10080}
                           value={editDripIntervalMinutes}
                           onChange={(e) => setEditDripIntervalMinutes(Number(e.target.value) || 45)}
-                          className="w-28 h-7.5 px-2 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded"
+                          className="w-28 h-8.5 sm:h-7.5 px-2 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded"
                         />
                       </div>
                       <div>
@@ -4446,9 +4664,9 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                           onChange={(e) =>
                             setEditDripProviderRoute(e.target.value as EmailDispatchRoute)
                           }
-                          className="h-7.5 px-2 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded"
+                          className="h-8.5 sm:h-7.5 px-2 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded"
                         >
-                          <option value="auto">Auto Overflow (Resend → Brevo → Mailjet)</option>
+                          <option value="auto">Balanced Auto (Resend + Brevo + Mailjet)</option>
                           <option value="brevo">Brevo Only (300/day)</option>
                           <option value="mailjet">Mailjet Only (200/day)</option>
                           <option value="resend">Resend Only (100/day)</option>
@@ -4698,6 +4916,106 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
           </div>
         )}
       </section>
+
+      {/* UNATTENDED CRON & WEBHOOK STATUS CARD */}
+      <section className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-3 text-xs">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div>
+            <h3 className="font-bold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+              <Link2 className="w-4 h-4 text-[#0F2A44] dark:text-teal-400 shrink-0" />
+              <span>Unattended Cron &amp; Webhook Status</span>
+            </h3>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+              While this tab stays open, due waves auto-tick every 15s across Resend, Brevo, and Mailjet. Connect the cron URL below for unattended background waves even when all browser tabs are closed.
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={isTickingDrips}
+            onClick={handleTickDueDrips}
+            className="w-full sm:w-auto min-h-[38px] sm:min-h-0 inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1623] hover:bg-slate-50 dark:hover:bg-slate-800/60 text-[11px] font-semibold text-slate-700 dark:text-slate-300 disabled:opacity-50 cursor-pointer shrink-0"
+          >
+            <RefreshCw className={`w-3 h-3 ${isTickingDrips ? 'animate-spin' : ''}`} />
+            <span>Trigger Cron Tick Now</span>
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          {/* Closed-Tab Cron Trigger */}
+          <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50 p-3 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold text-slate-800 dark:text-slate-200">
+                External / Worker Cron Endpoint
+              </span>
+              <span className="font-mono text-[10.5px] tabular-nums text-slate-500 dark:text-slate-400">
+                {dripCampaigns.filter((d) => d.status === 'scheduled' || d.status === 'sending').length} active queue(s)
+              </span>
+            </div>
+            <div className="flex items-center justify-between gap-2 rounded border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F1623] px-2.5 py-1.5 font-mono text-[10.5px] text-slate-700 dark:text-slate-300">
+              <span className="truncate">
+                {typeof window !== 'undefined' ? `${window.location.origin}/api/cron/drip` : '/api/cron/drip'}
+              </span>
+              <button
+                type="button"
+                onClick={() =>
+                  void handleCopyOpsValue(
+                    'cron-url',
+                    typeof window !== 'undefined' ? `${window.location.origin}/api/cron/drip` : '/api/cron/drip'
+                  )
+                }
+                className="shrink-0 inline-flex items-center gap-1 font-sans font-semibold text-[#0F2A44] dark:text-teal-400 cursor-pointer"
+              >
+                {copiedOpsKey === 'cron-url' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                <span>Copy</span>
+              </button>
+            </div>
+            <p className="text-[10.5px] text-slate-500 dark:text-slate-400 leading-snug">
+              Call via <code>POST</code> every 5–15 min with header <code>Authorization: Bearer &lt;CRON_SECRET&gt;</code> (falls back to <code>UNSUBSCRIBE_SECRET</code> if unset).
+            </p>
+          </div>
+
+          {/* 3-Provider Webhook Endpoints */}
+          <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50 p-3 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold text-slate-800 dark:text-slate-200">
+                Delivery, Bounce &amp; Complaint Webhooks
+              </span>
+              <span className="font-mono text-[10.5px] text-emerald-700 dark:text-emerald-400 font-semibold">
+                {webhookConfigured ? 'Secret Verified' : 'Listeners Ready'}
+              </span>
+            </div>
+            <div className="space-y-1">
+              {[
+                { id: 'wh-resend', label: 'Resend', path: '/api/webhooks/resend' },
+                { id: 'wh-brevo', label: 'Brevo', path: '/api/webhooks/brevo' },
+                { id: 'wh-mailjet', label: 'Mailjet', path: '/api/webhooks/mailjet' },
+              ].map((wh) => {
+                const fullUrl =
+                  typeof window !== 'undefined' ? `${window.location.origin}${wh.path}` : wh.path;
+                return (
+                  <div
+                    key={wh.id}
+                    className="flex items-center justify-between gap-2 rounded border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F1623] px-2.5 py-1 text-[10.5px]"
+                  >
+                    <span className="truncate font-mono text-slate-700 dark:text-slate-300">
+                      <strong className="font-sans text-slate-900 dark:text-slate-100 mr-1.5">{wh.label}:</strong>
+                      {wh.path}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyOpsValue(wh.id, fullUrl)}
+                      className="shrink-0 inline-flex items-center gap-1 font-semibold text-[#0F2A44] dark:text-teal-400 cursor-pointer"
+                    >
+                      {copiedOpsKey === wh.id ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                      <span>Copy URL</span>
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      </section>
         </>
       )}
 
@@ -4705,52 +5023,132 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
       {showHistory && (
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
         <section className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-          <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 text-xs font-bold text-slate-900 dark:text-slate-100">
-            Sent Campaigns ({campaigns.length})
+          <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 text-xs font-bold text-slate-900 dark:text-slate-100 flex items-center justify-between gap-2">
+            <span>Sent Campaigns ({campaigns.length})</span>
+            <span className="text-[10.5px] font-normal text-slate-500 dark:text-slate-400">
+              Partial or failed runs can retry via Balanced Auto
+            </span>
           </div>
           {campaigns.length === 0 ? (
             <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">No campaigns sent yet.</div>
           ) : (
-            <div className="overflow-x-auto max-h-72 overflow-y-auto">
-              <table className="w-full text-left border-collapse text-xs">
-                <thead>
-                  <tr className="bg-slate-50 dark:bg-slate-900/70 border-b border-slate-200 dark:border-slate-800 text-[11px] text-slate-600 dark:text-slate-400">
-                    <th className="py-2 px-3">Subject</th>
-                    <th className="py-2 px-3">Sent / Total</th>
-                    <th className="py-2 px-3">Status</th>
-                    <th className="py-2 px-3">Date</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-                  {campaigns.map((c) => (
-                    <tr key={c.id}>
-                      <td className="py-2 px-3 font-medium text-slate-900 dark:text-slate-100">
+            <>
+              {/* Mobile card layout for easy reading and 1-tap retry */}
+              <div className="sm:hidden divide-y divide-slate-200 dark:divide-slate-800 max-h-96 overflow-y-auto">
+                {campaigns.map((c) => {
+                  const canRetry =
+                    c.failedCount > 0 || c.status === 'partial' || c.status === 'failed';
+                  return (
+                    <div key={c.id} className="p-3.5 space-y-2 text-xs">
+                      <div className="font-semibold text-slate-900 dark:text-slate-100 leading-snug">
                         {c.subject}
                         {c.audienceTag ? (
                           <span className="ml-1.5 text-[10px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800/80 text-slate-600 dark:text-slate-400 font-mono">
                             #{c.audienceTag}
                           </span>
                         ) : null}
-                      </td>
-                      <td className="py-2 px-3 tabular-nums">
-                        <span className="text-emerald-700 dark:text-emerald-400 font-semibold">{c.sentCount}</span> / {c.recipientCount}
-                      </td>
-                      <td className="py-2 px-3 capitalize">{c.status}</td>
-                      <td className="py-2 px-3 text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap">
-                        {new Date(c.createdAt).toLocaleString()}
-                      </td>
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] tabular-nums text-slate-600 dark:text-slate-400">
+                        <span>
+                          <strong className="text-emerald-700 dark:text-emerald-400">{c.sentCount}</strong> / {c.recipientCount} sent
+                          {c.failedCount > 0 ? (
+                            <span className="ml-1.5 text-rose-600 dark:text-rose-400 font-semibold">
+                              ({c.failedCount} failed)
+                            </span>
+                          ) : null}
+                        </span>
+                        <span className="capitalize font-semibold">{c.status}</span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 text-[10.5px] text-slate-500 dark:text-slate-400">
+                        <span>{new Date(c.createdAt).toLocaleString()}</span>
+                        {canRetry && (
+                          <button
+                            type="button"
+                            disabled={retryingCampaignId === c.id}
+                            onClick={() => void handleRetryCampaignFailed(c.id)}
+                            className="inline-flex items-center gap-1 min-h-[34px] px-2.5 py-1 rounded border border-rose-200 dark:border-rose-900/70 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 text-[11px] font-semibold disabled:opacity-50 cursor-pointer"
+                          >
+                            <RotateCcw className={`w-3 h-3 ${retryingCampaignId === c.id ? 'animate-spin' : ''}`} />
+                            <span>
+                              {retryingCampaignId === c.id
+                                ? 'Retrying...'
+                                : `Retry Failed (${Math.max(1, c.failedCount)})`}
+                            </span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Desktop & tablet table */}
+              <div className="hidden sm:block overflow-x-auto max-h-72 overflow-y-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="bg-slate-50 dark:bg-slate-900/70 border-b border-slate-200 dark:border-slate-800 text-[11px] text-slate-600 dark:text-slate-400">
+                      <th className="py-2 px-3">Subject</th>
+                      <th className="py-2 px-3">Sent / Total</th>
+                      <th className="py-2 px-3">Status</th>
+                      <th className="py-2 px-3">Date</th>
+                      <th className="py-2 px-3 text-right">Recovery</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                    {campaigns.map((c) => {
+                      const canRetry =
+                        c.failedCount > 0 || c.status === 'partial' || c.status === 'failed';
+                      return (
+                        <tr key={c.id}>
+                          <td className="py-2 px-3 font-medium text-slate-900 dark:text-slate-100">
+                            {c.subject}
+                            {c.audienceTag ? (
+                              <span className="ml-1.5 text-[10px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800/80 text-slate-600 dark:text-slate-400 font-mono">
+                                #{c.audienceTag}
+                              </span>
+                            ) : null}
+                          </td>
+                          <td className="py-2 px-3 tabular-nums whitespace-nowrap">
+                            <span className="text-emerald-700 dark:text-emerald-400 font-semibold">{c.sentCount}</span> / {c.recipientCount}
+                            {c.failedCount > 0 ? (
+                              <span className="ml-1.5 text-[10.5px] text-rose-600 dark:text-rose-400 font-semibold">
+                                ({c.failedCount} err)
+                              </span>
+                            ) : null}
+                          </td>
+                          <td className="py-2 px-3 capitalize">{c.status}</td>
+                          <td className="py-2 px-3 text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                            {new Date(c.createdAt).toLocaleString()}
+                          </td>
+                          <td className="py-2 px-3 text-right whitespace-nowrap">
+                            {canRetry ? (
+                              <button
+                                type="button"
+                                disabled={retryingCampaignId === c.id}
+                                onClick={() => void handleRetryCampaignFailed(c.id)}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded border border-rose-200 dark:border-rose-900/70 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-900/60 text-[10.5px] font-semibold disabled:opacity-50 cursor-pointer"
+                              >
+                                <RotateCcw className={`w-3 h-3 ${retryingCampaignId === c.id ? 'animate-spin' : ''}`} />
+                                <span>{retryingCampaignId === c.id ? 'Retrying...' : 'Retry Failed'}</span>
+                              </button>
+                            ) : (
+                              <span className="text-[10.5px] text-slate-400">—</span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </>
           )}
         </section>
 
         <section className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
           <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
             <span className="font-bold text-slate-900 dark:text-slate-100">Recent Delivery &amp; Webhook Logs ({sendLogs.length})</span>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               {sendLogs.length > 0 && (
                 <button
                   type="button"
@@ -4760,13 +5158,15 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                       buildSendLogsCsv(sendLogs)
                     )
                   }
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1623] hover:bg-slate-50 dark:hover:bg-slate-800/60 text-[11px] font-semibold text-slate-700 dark:text-slate-300 cursor-pointer"
+                  className="inline-flex items-center gap-1 min-h-[34px] sm:min-h-0 px-2.5 sm:px-2 py-1 sm:py-0.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1623] hover:bg-slate-50 dark:hover:bg-slate-800/60 text-[11px] font-semibold text-slate-700 dark:text-slate-300 cursor-pointer"
                 >
                   <Download className="w-3 h-3" />
                   <span>Export CSV</span>
                 </button>
               )}
-              <span className="text-[11px] text-slate-500 dark:text-slate-400 font-mono">/api/webhooks/resend</span>
+              <span className="text-[10.5px] text-slate-500 dark:text-slate-400 font-mono">
+                /api/webhooks/resend · brevo · mailjet
+              </span>
             </div>
           </div>
           {sendLogs.length === 0 ? (

@@ -1,5 +1,6 @@
 import type {
   EmailDispatchRoute,
+  EmailProviderDiagnosticItem,
   EmailProviderId,
   EmailProviderQuotaDetail,
   NewsletterSendLogRecord,
@@ -200,7 +201,7 @@ export function evaluateDailyQuotaThreshold(
     headline = 'Daily quota exhausted (100% used)';
     guidance =
       route !== 'auto'
-        ? `${EMAIL_PROVIDER_META[route].label} hit its ${dailyLimit}/day cap. Switch Sending Route to Auto Overflow or wait for the 24h rollover.`
+        ? `${EMAIL_PROVIDER_META[route].label} hit its ${dailyLimit}/day cap. Switch Sending Route to Balanced Auto or wait for the 24h rollover.`
         : `All configured capacity (${dailyLimit.toLocaleString()}/day) is used. New dispatches pause cleanly until the 24h window rolls over.`;
   } else if (severity === 'critical') {
     headline = `Critical quota threshold (${percentUsed}% used)`;
@@ -227,6 +228,323 @@ export function evaluateDailyQuotaThreshold(
     headline,
     guidance,
   };
+}
+
+/**
+ * Distributes `totalCount` sends proportionally across all providers with remaining
+ * daily quota (e.g. Resend 100/d, Brevo 300/d, Mailjet 200/d), guaranteeing that
+ * every configured provider shares traffic smoothly instead of draining Resend alone.
+ */
+export function allocateProviderBatchCounts(
+  totalCount: number,
+  remainingByProvider: Partial<Record<EmailProviderId, number>>,
+  providerOrder: EmailProviderId[] = EMAIL_PROVIDER_ORDER
+): Array<{ provider: EmailProviderId; count: number }> {
+  const safeTotal = Math.max(0, Math.floor(Number(totalCount) || 0));
+  if (safeTotal === 0) return [];
+
+  const available = providerOrder
+    .map((provider, orderIdx) => ({
+      provider,
+      orderIdx,
+      cap: Math.max(0, Math.floor(Number(remainingByProvider[provider] ?? 0) || 0)),
+    }))
+    .filter((entry) => entry.cap > 0);
+
+  const totalRemaining = available.reduce((sum, entry) => sum + entry.cap, 0);
+  if (totalRemaining <= 0) return [];
+
+  const target = Math.min(safeTotal, totalRemaining);
+  const allocations = available.map((entry) => {
+    const exact = (target * entry.cap) / totalRemaining;
+    const base = Math.min(entry.cap, Math.floor(exact));
+    return {
+      ...entry,
+      count: base,
+      remainder: exact - base,
+    };
+  });
+
+  let assigned = allocations.reduce((sum, entry) => sum + entry.count, 0);
+  let leftover = target - assigned;
+
+  if (leftover > 0) {
+    const ranked = [...allocations].sort((a, b) => {
+      if (Math.abs(b.remainder - a.remainder) > 1e-9) {
+        return b.remainder - a.remainder;
+      }
+      if (b.cap !== a.cap) return b.cap - a.cap;
+      return a.orderIdx - b.orderIdx;
+    });
+    let guard = 0;
+    while (leftover > 0 && guard < ranked.length * 4) {
+      let progressed = false;
+      for (const item of ranked) {
+        if (leftover <= 0) break;
+        if (item.count < item.cap) {
+          item.count += 1;
+          leftover -= 1;
+          progressed = true;
+        }
+      }
+      if (!progressed) break;
+      guard += 1;
+    }
+  }
+
+  assigned = allocations.reduce((sum, entry) => sum + entry.count, 0);
+  if (assigned === 0) return [];
+
+  return allocations
+    .filter((entry) => entry.count > 0)
+    .sort((a, b) => a.orderIdx - b.orderIdx)
+    .map((entry) => ({ provider: entry.provider, count: entry.count }));
+}
+
+/**
+ * Verifies live API connectivity for Resend, Brevo, and Mailjet without sending any emails
+ * or deducting daily transactional quota.
+ */
+export async function probeEmailProvidersHealth(
+  env: EmailProviderConfigMap
+): Promise<EmailProviderDiagnosticItem[]> {
+  const creds = normalizeProviderCredentials(env);
+
+  const checkResend = async (): Promise<EmailProviderDiagnosticItem> => {
+    const meta = EMAIL_PROVIDER_META.resend;
+    if (!creds.resendApiKey) {
+      return {
+        id: 'resend',
+        label: meta.label,
+        configured: false,
+        ok: false,
+        dailyLimit: meta.dailyLimit,
+        summary: 'Missing RESEND_API_KEY',
+        detail: 'Add RESEND_API_KEY to environment variables/Secrets to activate Resend (100/day).',
+      };
+    }
+    try {
+      const resp = await fetch('https://api.resend.com/domains', {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${creds.resendApiKey}`,
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(7000),
+      });
+      const raw = await resp.text().catch(() => '');
+      if (resp.ok) {
+        const json = (() => {
+          try {
+            return JSON.parse(raw) as { data?: Array<{ name?: string; status?: string }> };
+          } catch {
+            return {};
+          }
+        })();
+        const domains = Array.isArray(json.data) ? json.data : [];
+        const verified = domains.filter((d) => String(d.status ?? '').toLowerCase() === 'verified');
+        return {
+          id: 'resend',
+          label: meta.label,
+          configured: true,
+          ok: true,
+          httpStatus: resp.status,
+          dailyLimit: meta.dailyLimit,
+          summary:
+            verified.length > 0
+              ? `Connected · ${verified.length} verified domain${verified.length === 1 ? '' : 's'}`
+              : `Connected · ${domains.length} domain${domains.length === 1 ? '' : 's'} registered`,
+          detail: verified.map((d) => d.name).filter(Boolean).join(', ') || undefined,
+        };
+      }
+      if (resp.status === 401 && raw.includes('restricted_api_key')) {
+        return {
+          id: 'resend',
+          label: meta.label,
+          configured: true,
+          ok: true,
+          httpStatus: resp.status,
+          dailyLimit: meta.dailyLimit,
+          summary: 'Key active (Sending-only scope)',
+          detail: 'Key format is valid for sending; full-access key needed only for domain listing/contact sync.',
+        };
+      }
+      return {
+        id: 'resend',
+        label: meta.label,
+        configured: true,
+        ok: false,
+        httpStatus: resp.status,
+        dailyLimit: meta.dailyLimit,
+        summary: `Rejected (HTTP ${resp.status})`,
+        detail: extractApiErrorMessage(raw, 'Verify RESEND_API_KEY in dashboard.'),
+      };
+    } catch (err) {
+      return {
+        id: 'resend',
+        label: meta.label,
+        configured: true,
+        ok: false,
+        dailyLimit: meta.dailyLimit,
+        summary: 'Network check failed',
+        detail: err instanceof Error ? err.message : 'Unable to reach api.resend.com',
+      };
+    }
+  };
+
+  const checkBrevo = async (): Promise<EmailProviderDiagnosticItem> => {
+    const meta = EMAIL_PROVIDER_META.brevo;
+    if (!creds.brevoApiKey) {
+      return {
+        id: 'brevo',
+        label: meta.label,
+        configured: false,
+        ok: false,
+        dailyLimit: meta.dailyLimit,
+        summary: 'Missing BREVO_API_KEY',
+        detail: 'Add BREVO_API_KEY (xkeysib-...) in environment variables/Secrets for +300/day.',
+      };
+    }
+    try {
+      const resp = await fetch('https://api.brevo.com/v3/account', {
+        method: 'GET',
+        headers: {
+          'api-key': creds.brevoApiKey,
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(7000),
+      });
+      const raw = await resp.text().catch(() => '');
+      if (resp.ok) {
+        const json = (() => {
+          try {
+            return JSON.parse(raw) as {
+              email?: string;
+              plan?: Array<{ type?: string; credits?: number }>;
+            };
+          } catch {
+            return {};
+          }
+        })();
+        const freePlan = Array.isArray(json.plan) ? json.plan[0] : undefined;
+        const planInfo = freePlan?.type
+          ? ` (${freePlan.type}${typeof freePlan.credits === 'number' ? `, ${freePlan.credits} credits` : ''})`
+          : '';
+        return {
+          id: 'brevo',
+          label: meta.label,
+          configured: true,
+          ok: true,
+          httpStatus: resp.status,
+          dailyLimit: meta.dailyLimit,
+          summary: `Connected${json.email ? ` · ${json.email}` : ''}`,
+          detail: planInfo ? `Account plan: ${planInfo.trim()}` : 'Ready for balanced transactional sends.',
+        };
+      }
+      return {
+        id: 'brevo',
+        label: meta.label,
+        configured: true,
+        ok: false,
+        httpStatus: resp.status,
+        dailyLimit: meta.dailyLimit,
+        summary: `Rejected (HTTP ${resp.status})`,
+        detail: extractApiErrorMessage(raw, 'Verify BREVO_API_KEY (must be a v3 xkeysib- API key, not SMTP password).'),
+      };
+    } catch (err) {
+      return {
+        id: 'brevo',
+        label: meta.label,
+        configured: true,
+        ok: false,
+        dailyLimit: meta.dailyLimit,
+        summary: 'Network check failed',
+        detail: err instanceof Error ? err.message : 'Unable to reach api.brevo.com',
+      };
+    }
+  };
+
+  const checkMailjet = async (): Promise<EmailProviderDiagnosticItem> => {
+    const meta = EMAIL_PROVIDER_META.mailjet;
+    if (!creds.mailjetApiKey || !creds.mailjetSecretKey) {
+      return {
+        id: 'mailjet',
+        label: meta.label,
+        configured: false,
+        ok: false,
+        dailyLimit: meta.dailyLimit,
+        summary:
+          !creds.mailjetApiKey && !creds.mailjetSecretKey
+            ? 'Missing MAILJET_API_KEY & SECRET'
+            : !creds.mailjetApiKey
+            ? 'Missing MAILJET_API_KEY'
+            : 'Missing MAILJET_SECRET_KEY',
+        detail: 'Both MAILJET_API_KEY and MAILJET_SECRET_KEY are required for +200/day.',
+      };
+    }
+    try {
+      const basicAuth = `Basic ${btoa(`${creds.mailjetApiKey}:${creds.mailjetSecretKey}`)}`;
+      const resp = await fetch('https://api.mailjet.com/v3/REST/sender', {
+        method: 'GET',
+        headers: {
+          Authorization: basicAuth,
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(7000),
+      });
+      const raw = await resp.text().catch(() => '');
+      if (resp.ok) {
+        const json = (() => {
+          try {
+            return JSON.parse(raw) as {
+              Data?: Array<{ Email?: string; Status?: string }>;
+            };
+          } catch {
+            return {};
+          }
+        })();
+        const senders = Array.isArray(json.Data) ? json.Data : [];
+        const active = senders.filter((s) => String(s.Status ?? '').toLowerCase() === 'active');
+        return {
+          id: 'mailjet',
+          label: meta.label,
+          configured: true,
+          ok: true,
+          httpStatus: resp.status,
+          dailyLimit: meta.dailyLimit,
+          summary:
+            active.length > 0
+              ? `Connected · ${active.length} active sender${active.length === 1 ? '' : 's'}`
+              : `Connected · ${senders.length} sender${senders.length === 1 ? '' : 's'} listed`,
+          detail:
+            active.map((s) => s.Email).filter(Boolean).slice(0, 3).join(', ') ||
+            'Verify your sending domain/address under Mailjet Sender & Domains if needed.',
+        };
+      }
+      return {
+        id: 'mailjet',
+        label: meta.label,
+        configured: true,
+        ok: false,
+        httpStatus: resp.status,
+        dailyLimit: meta.dailyLimit,
+        summary: `Rejected (HTTP ${resp.status})`,
+        detail: extractApiErrorMessage(raw, 'Verify both MAILJET_API_KEY and MAILJET_SECRET_KEY.'),
+      };
+    } catch (err) {
+      return {
+        id: 'mailjet',
+        label: meta.label,
+        configured: true,
+        ok: false,
+        dailyLimit: meta.dailyLimit,
+        summary: 'Network check failed',
+        detail: err instanceof Error ? err.message : 'Unable to reach api.mailjet.com',
+      };
+    }
+  };
+
+  return Promise.all([checkResend(), checkBrevo(), checkMailjet()]);
 }
 
 interface PreparedRecipientMessage {
@@ -1219,27 +1537,27 @@ export async function dispatchWithProviderOverflow(options: {
   const providersUsedSet = new Set<EmailProviderId>();
   let totalSent = 0;
 
-  // Iterate through configured providers with available quota
-  for (const provider of configured) {
-    if (pendingQueue.length === 0) break;
-    const capacity = remainingQuotaMap.get(provider) ?? 0;
-    if (capacity <= 0) continue;
-
-    const batchForProvider = pendingQueue.splice(0, capacity);
+  const runAllocationSlice = async (
+    provider: EmailProviderId,
+    batchForProvider: PreparedRecipientMessage[]
+  ) => {
+    if (batchForProvider.length === 0) return;
     const res = await runSingleProviderDispatch(provider, options.env, batchForProvider, {
       campaignId: options.campaignId,
       waveTag: options.waveTag,
       delayMs: options.delayMs,
     });
 
-    const msgBySubKey = new Map(
-      batchForProvider.map((m, idx) => [`${idx}:${m.recipient.id}:${m.recipient.email}`, m])
-    );
-
     if (res.sentCount > 0) {
       providersUsedSet.add(provider);
       totalSent += res.sentCount;
+      const prevRem = remainingQuotaMap.get(provider) ?? 0;
+      remainingQuotaMap.set(provider, Math.max(0, prevRem - res.sentCount));
     }
+    if (res.dailyQuotaExceeded) {
+      remainingQuotaMap.set(provider, 0);
+    }
+
     for (const err of res.errors) {
       if (err && !aggregatedErrors.includes(err)) {
         aggregatedErrors.push(err);
@@ -1249,13 +1567,10 @@ export async function dispatchWithProviderOverflow(options: {
     const overflowed: PreparedRecipientMessage[] = [];
     batchForProvider.forEach((m, idx) => {
       const log = res.logs[idx];
-      const key = `${idx}:${m.recipient.id}:${m.recipient.email}`;
       if (log && log.status === 'sent') {
         finalLogsBySubscriber.set(`${m.recipient.id}:${m.recipient.email}`, log);
       } else if (res.dailyQuotaExceeded) {
-        // Re-queue quota-blocked recipients onto the next configured provider immediately
-        const orig = msgBySubKey.get(key);
-        if (orig) overflowed.push(orig);
+        overflowed.push(m);
       } else if (log) {
         finalLogsBySubscriber.set(`${m.recipient.id}:${m.recipient.email}`, log);
       }
@@ -1264,6 +1579,27 @@ export async function dispatchWithProviderOverflow(options: {
     if (overflowed.length > 0) {
       pendingQueue.unshift(...overflowed);
     }
+  };
+
+  // Phase 1: Proportional balanced distribution across ALL configured mailers with remaining headroom
+  const remainingObj: Partial<Record<EmailProviderId, number>> = {};
+  for (const id of configured) {
+    remainingObj[id] = remainingQuotaMap.get(id) ?? 0;
+  }
+  const balancedPlan = allocateProviderBatchCounts(pendingQueue.length, remainingObj, configured);
+  for (const slice of balancedPlan) {
+    if (pendingQueue.length === 0) break;
+    const batchForProvider = pendingQueue.splice(0, slice.count);
+    await runAllocationSlice(slice.provider, batchForProvider);
+  }
+
+  // Phase 2: Sequential overflow recovery if any provider returned mid-batch 429 quota while others still have headroom
+  for (const provider of configured) {
+    if (pendingQueue.length === 0) break;
+    const capacity = remainingQuotaMap.get(provider) ?? 0;
+    if (capacity <= 0) continue;
+    const batchForProvider = pendingQueue.splice(0, capacity);
+    await runAllocationSlice(provider, batchForProvider);
   }
 
   // Any remaining items in pendingQueue mean all configured providers are out of quota

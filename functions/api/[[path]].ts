@@ -46,6 +46,7 @@ import {
   addEmailBlacklistEntriesD1,
   addSentLogsToQuotaStatus,
   appendDripQueueChunkD1,
+  applyCampaignRetryOutcomeD1,
   autoStructureEmailWavesD1,
   buildCombinedQuotaExhaustedMessage,
   bulkSuppressSubscribersD1,
@@ -57,10 +58,13 @@ import {
   ensureComplianceTablesD1,
   generateIdD1,
   getConfiguredEmailProvidersD1,
+  getEmailProviderConfigD1,
   getResendUsage24hD1,
   getSubscriberAggregatesD1,
   getTotalRemainingQuota,
   getUnsubscribeSecretD1,
+  handleBrevoWebhookRequestD1,
+  handleMailjetWebhookRequestD1,
   handleResendWebhookRequestD1,
   handleUnsubscribeRequestD1,
   hasAnyEmailProviderD1,
@@ -73,6 +77,7 @@ import {
   listDueDripCampaignIdsD1,
   listEmailBlacklistD1,
   listEmailWavesD1,
+  listFailedRecipientsForCampaignD1,
   listSendLogsD1,
   listSubscribersD1,
   listSubscribersPaginatedD1,
@@ -80,6 +85,7 @@ import {
   mapDripCampaignRowD1,
   mapSubscriberRowD1,
   recordSendLogsAndStatsD1,
+  requeueFailedDripItemsD1,
   runDripWaveD1,
   updateDripCampaignConfigD1,
   updateDripCampaignControlD1,
@@ -90,6 +96,7 @@ import {
   buildMultiProviderQuotaStatus,
   EMAIL_PROVIDER_META,
   parsePreferredEmailRoute,
+  probeEmailProvidersHealth,
 } from '../../src/utils/emailProviders';
 import {
   ADMIN_RESET_CODE_TTL_MS,
@@ -3395,6 +3402,15 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
     });
   }
 
+  // POST /api/admin/newsletter/providers/check (live non-sending key connectivity verification)
+  if (method === 'POST' && subPath === 'admin/newsletter/providers/check') {
+    const providers = await probeEmailProvidersHealth(getEmailProviderConfigD1(env));
+    return jsonResponse({
+      checkedAt: new Date().toISOString(),
+      providers,
+    });
+  }
+
   // POST /api/admin/newsletter/deliverability-check
   if (method === 'POST' && subPath === 'admin/newsletter/deliverability-check') {
     const body = await readJsonBody(request);
@@ -3835,6 +3851,104 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       .run();
     const updatedRow = await db.prepare('SELECT * FROM newsletter_campaigns WHERE id = ?').bind(campaignId).first();
     return jsonResponse({ campaign: updatedRow ? mapCampaignRowD1(updatedRow) : null });
+  }
+
+  // POST /api/admin/newsletter/campaigns/:id/retry-failed
+  if (method === 'POST' && subPath.startsWith('admin/newsletter/campaigns/') && subPath.endsWith('/retry-failed')) {
+    if (!hasAnyEmailProviderD1(env)) {
+      return jsonResponse({ error: 'No email provider API key is active on this deployment.' }, 500);
+    }
+    const unsubSecret = getUnsubscribeSecretD1(env);
+    if (!unsubSecret) {
+      return jsonResponse({ error: 'UNSUBSCRIBE_SECRET is not configured in environment variables.' }, 500);
+    }
+    const campaignId = decodeURIComponent(
+      subPath.slice('admin/newsletter/campaigns/'.length, -'/retry-failed'.length)
+    );
+    if (!campaignId) return jsonResponse({ error: 'campaignId is required.' }, 400);
+
+    const existing = await db.prepare('SELECT * FROM newsletter_campaigns WHERE id = ?').bind(campaignId).first();
+    if (!existing) return jsonResponse({ error: 'Campaign not found.' }, 404);
+    const campaignRecord = mapCampaignRowD1(existing);
+
+    const failedRecipients = await listFailedRecipientsForCampaignD1(db, campaignId);
+    if (failedRecipients.length === 0) {
+      return jsonResponse(
+        { error: 'No retryable failed active recipients remain on this campaign.' },
+        400
+      );
+    }
+
+    const body = await readJsonBody(request);
+    const preferredRoute = parsePreferredEmailRoute(body.providerRoute ?? 'auto');
+    const blacklistIndex = buildBlacklistIndex(await listEmailBlacklistD1(db));
+    const eligible = failedRecipients.filter((r) => {
+      const flagged = evaluateSingleRecipientPreDispatch(
+        {
+          id: r.id,
+          email: r.email,
+          name: r.name,
+          tags: r.waveTag ? [r.waveTag] : [],
+        },
+        blacklistIndex
+      );
+      return !(flagged && flagged.severity === 'block');
+    });
+
+    if (eligible.length === 0) {
+      return jsonResponse(
+        { error: 'All failed recipients are currently suppressed or blacklisted.' },
+        400
+      );
+    }
+
+    const result = await dispatchMultiProviderBatchD1(db, env, {
+      preferredRoute,
+      unsubSecret,
+      campaignId,
+      recipients: eligible,
+      fromName: campaignRecord.fromName || REQUIRED_FROM_NAME,
+      fromEmail: campaignRecord.fromEmail || REQUIRED_FROM_EMAIL,
+      replyTo: campaignRecord.replyTo || REQUIRED_REPLY_TO_EMAIL,
+      subject: campaignRecord.subject,
+      previewText: campaignRecord.previewText,
+      bodyText: campaignRecord.bodyText,
+      physicalAddress: campaignRecord.physicalAddress,
+      campaignType: 'newsletter',
+      ctaLabel: '',
+      ctaUrl: '',
+      waveTag: campaignRecord.audienceTag,
+      isTest: false,
+      delayMs: 600,
+    });
+
+    const updatedCampaign = await applyCampaignRetryOutcomeD1(
+      db,
+      campaignId,
+      result.logs,
+      result.providersUsed,
+      result.errors
+    );
+
+    const [campaigns, sendLogs, resendQuota] = await Promise.all([
+      listCampaignsD1(db),
+      listSendLogsD1(db, 300),
+      getResendUsage24hD1(db, env),
+    ]);
+
+    return jsonResponse({
+      sentCount: result.sentCount,
+      failedCount: result.failedCount,
+      dailyQuotaExceeded: Boolean(result.dailyQuotaExceeded),
+      campaign: updatedCampaign,
+      campaigns,
+      sendLogs,
+      resendQuota,
+      message:
+        result.sentCount > 0
+          ? `Retried failed recipients: ${result.sentCount} recovered${result.failedCount > 0 ? `, ${result.failedCount} still failing` : ''}.`
+          : result.errors[0] || 'Retry failed did not recover any recipients.',
+    });
   }
 
   // POST /api/admin/newsletter/send
@@ -4344,6 +4458,29 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       });
     }
 
+    if (action === 'retry-failed') {
+      const requeued = await requeueFailedDripItemsD1(db, dripId);
+      if (!requeued.drip) {
+        return jsonResponse({ error: 'Drip campaign not found.' }, 404);
+      }
+      if (requeued.requeuedCount === 0) {
+        return jsonResponse({ error: 'No failed queue items remain to retry on this wave.' }, 400);
+      }
+      const waveRes = await runDripWaveD1(db, env, dripId, true);
+      return jsonResponse({
+        requeuedCount: requeued.requeuedCount,
+        sentCount: waveRes.sentCount,
+        failedCount: waveRes.failedCount,
+        dailyQuotaExceeded: Boolean(waveRes.dailyQuotaExceeded),
+        drip: waveRes.drip ?? requeued.drip,
+        dripCampaigns: await listDripCampaignsD1(db),
+        campaigns: await listCampaignsD1(db),
+        sendLogs: await listSendLogsD1(db, 300),
+        resendQuota: await getResendUsage24hD1(db, env),
+        message: `Re-queued ${requeued.requeuedCount} failed item${requeued.requeuedCount === 1 ? '' : 's'} — Batch retry dispatched (${waveRes.sentCount} sent, ${waveRes.failedCount} failed).`,
+      });
+    }
+
     if (action === 'pause' || action === 'resume' || action === 'cancel') {
       const updated = await updateDripCampaignControlD1(db, dripId, action);
       if (!updated) {
@@ -4370,6 +4507,26 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
   // POST /api/webhooks/resend
   if (method === 'POST' && subPath === 'webhooks/resend') {
     return handleResendWebhookRequestD1(request, env);
+  }
+
+  // GET / POST /api/webhooks/brevo
+  if (subPath === 'webhooks/brevo') {
+    if (method === 'GET') {
+      return jsonResponse({ ok: true, provider: 'brevo' });
+    }
+    if (method === 'POST') {
+      return handleBrevoWebhookRequestD1(request, env);
+    }
+  }
+
+  // GET / POST /api/webhooks/mailjet
+  if (subPath === 'webhooks/mailjet') {
+    if (method === 'GET') {
+      return jsonResponse({ ok: true, provider: 'mailjet' });
+    }
+    if (method === 'POST') {
+      return handleMailjetWebhookRequestD1(request, env);
+    }
   }
 
   // GET | POST /api/cron/drip (optional external Cron / Cloudflare Worker trigger for closed-tab automation)

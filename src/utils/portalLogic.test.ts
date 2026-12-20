@@ -36,6 +36,8 @@ import { zipSync, strToU8 } from 'fflate';
 import { parseXlsxBufferToRows } from './xlsxReader';
 import {
   importUnsubscribeSigningKey,
+  parseBrevoWebhookEvents,
+  parseMailjetWebhookEvents,
   signUnsubscribeToken,
   verifyResendWebhookSignature,
   verifyUnsubscribeToken,
@@ -80,6 +82,7 @@ import {
 } from './preDispatchCheck';
 import {
   addSentLogsToQuotaStatus,
+  allocateProviderBatchCounts,
   buildMultiProviderQuotaStatus,
   dispatchWithProviderOverflow,
   evaluateDailyQuotaThreshold,
@@ -1346,13 +1349,97 @@ test('evaluateDailyQuotaThreshold classifies healthy, 75% warning, 90% critical,
   assert.equal(exhausted.exceedsPlannedDispatch, true);
 });
 
-test('parsePreferredEmailRoute normalizes auto overflow and explicit mailer routes safely', () => {
+test('parsePreferredEmailRoute normalizes balanced auto and explicit mailer routes safely', () => {
   assert.equal(parsePreferredEmailRoute('auto'), 'auto');
   assert.equal(parsePreferredEmailRoute('BREVO'), 'brevo');
   assert.equal(parsePreferredEmailRoute(' mailjet '), 'mailjet');
   assert.equal(parsePreferredEmailRoute('resend'), 'resend');
   assert.equal(parsePreferredEmailRoute('unknown'), 'auto');
   assert.equal(parsePreferredEmailRoute(undefined), 'auto');
+});
+
+test('allocateProviderBatchCounts proportionally balances sends across Resend, Brevo, and Mailjet by remaining quota', () => {
+  const full50 = allocateProviderBatchCounts(50, {
+    resend: 100,
+    brevo: 300,
+    mailjet: 200,
+  });
+  const map50 = Object.fromEntries(full50.map((item) => [item.provider, item.count]));
+  assert.equal(map50.resend + map50.brevo + map50.mailjet, 50);
+  // Proportionally distributed ~8/25/17 instead of draining Resend alone
+  assert.equal(map50.resend, 8);
+  assert.equal(map50.brevo, 25);
+  assert.equal(map50.mailjet, 17);
+
+  // When Resend is exhausted, remainder redistributes cleanly across Brevo and Mailjet
+  const noResend = allocateProviderBatchCounts(60, {
+    resend: 0,
+    brevo: 300,
+    mailjet: 200,
+  });
+  const mapNoResend = Object.fromEntries(noResend.map((item) => [item.provider, item.count]));
+  assert.equal(mapNoResend.resend ?? 0, 0);
+  assert.equal(mapNoResend.brevo, 36);
+  assert.equal(mapNoResend.mailjet, 24);
+
+  // Total requested higher than combined remaining headroom caps accurately without over-allocating
+  const capped = allocateProviderBatchCounts(100, {
+    resend: 5,
+    brevo: 20,
+    mailjet: 10,
+  });
+  const mapCapped = Object.fromEntries(capped.map((item) => [item.provider, item.count]));
+  assert.equal(mapCapped.resend, 5);
+  assert.equal(mapCapped.brevo, 20);
+  assert.equal(mapCapped.mailjet, 10);
+});
+
+test('parseBrevoWebhookEvents normalizes delivered, hard_bounce, spam, and unsubscribed payloads', () => {
+  const events = parseBrevoWebhookEvents([
+    { event: 'delivered', email: 'Alice@Example.com', 'message-id': '<br-123@brevo.com>' },
+    { event: 'hard_bounce', email: 'bad@example.com', 'message-id': '<br-124@brevo.com>' },
+    { event: 'spam', email: 'complainer@example.com', 'message-id': '<br-125@brevo.com>' },
+    { event: 'unsubscribed', email: 'optout@example.com', 'message-id': '<br-126@brevo.com>' },
+    { event: 'opened', email: 'reader@example.com', 'message-id': '<br-127@brevo.com>' },
+  ]);
+
+  assert.equal(events.length, 5);
+  assert.equal(events[0].provider, 'brevo');
+  assert.equal(events[0].normalizedType, 'email.delivered');
+  assert.deepEqual(events[0].recipientEmails, ['alice@example.com']);
+  assert.equal(events[0].messageId, '<br-123@brevo.com>');
+
+  assert.equal(events[1].normalizedType, 'email.bounced');
+  assert.equal(events[1].bounceType, 'permanent');
+  assert.equal(events[2].normalizedType, 'email.complained');
+  assert.equal(events[3].normalizedType, 'email.unsubscribed');
+  assert.equal(events[4].normalizedType, 'ignored');
+});
+
+test('parseMailjetWebhookEvents normalizes sent, bounce (hard vs soft), spam, and unsub payloads', () => {
+  const events = parseMailjetWebhookEvents([
+    { event: 'sent', email: 'Bob@Example.com', MessageID: 9918273645 },
+    { event: 'bounce', email: 'soft@example.com', MessageID: 9918273646, hard_bounce: false },
+    { event: 'bounce', email: 'hard@example.com', MessageID: 9918273647, hard_bounce: true },
+    { event: 'spam', email: 'abuse@example.com', MessageUUID: 'guid-888' },
+    { event: 'unsub', email: 'bye@example.com', MessageID: '9918273648' },
+  ]);
+
+  assert.equal(events.length, 5);
+  assert.equal(events[0].provider, 'mailjet');
+  assert.equal(events[0].normalizedType, 'email.delivered');
+  assert.deepEqual(events[0].recipientEmails, ['bob@example.com']);
+  assert.equal(events[0].messageId, '9918273645');
+
+  assert.equal(events[1].normalizedType, 'email.bounced');
+  assert.equal(events[1].bounceType, 'transient');
+  assert.equal(events[2].normalizedType, 'email.bounced');
+  assert.equal(events[2].bounceType, 'permanent');
+  assert.deepEqual(events[2].recipientEmails, ['hard@example.com']);
+
+  assert.equal(events[3].normalizedType, 'email.complained');
+  assert.equal(events[3].messageId, 'guid-888');
+  assert.equal(events[4].normalizedType, 'email.unsubscribed');
 });
 
 

@@ -49,10 +49,17 @@ import {
   SUPPRESSED_SUBSCRIBER_STATUSES,
 } from '../src/utils/subscriberImport';
 import {
+  type NormalizedEmailWebhookEvent,
+  parseBrevoWebhookEvents,
+  parseMailjetWebhookEvents,
   renderUnsubscribeHtmlPage,
   verifyResendWebhookSignature,
   verifyUnsubscribeToken,
 } from '../src/utils/unsubscribeToken';
+import {
+  extractBearerToken,
+  verifyEnvAdminAccessCode,
+} from '../src/utils/adminAuth';
 
 export interface D1Result<T = Record<string, unknown>> {
   results: T[];
@@ -80,6 +87,8 @@ export interface PagesEnv {
   RESEND_API_KEY?: string;
   RESEND_DEFAULT_FROM?: string;
   RESEND_WEBHOOK_SECRET?: string;
+  BREVO_WEBHOOK_SECRET?: string;
+  MAILJET_WEBHOOK_SECRET?: string;
   BREVO_API_KEY?: string;
   MAILJET_API_KEY?: string;
   MAILJET_SECRET_KEY?: string;
@@ -1427,6 +1436,229 @@ export async function handleResendWebhookRequestD1(
   return jsonResponseD1({ ok: true, eventType, action, updatedCount }, 200);
 }
 
+async function verifyOptionalWebhookSecretD1(
+  request: Request,
+  configuredSecret: string | undefined
+): Promise<boolean> {
+  const expected = (configuredSecret || '').trim();
+  if (!expected) return true;
+  const url = new URL(request.url);
+  const supplied =
+    (url.searchParams.get('token') || '').trim() ||
+    extractBearerToken(request.headers.get('Authorization')) ||
+    (request.headers.get('x-webhook-secret') || '').trim();
+  return verifyEnvAdminAccessCode(supplied, expected);
+}
+
+async function applyNormalizedWebhookEventsD1(
+  db: D1Database,
+  events: NormalizedEmailWebhookEvent[],
+  rawBody: string
+): Promise<{ processed: number; updatedCount: number; actions: string[] }> {
+  const receivedAt = new Date().toISOString();
+  const statements: D1PreparedStatement[] = [];
+  const actions: string[] = [];
+  let updatedCount = 0;
+
+  for (const ev of events.slice(0, 100)) {
+    const cleanEmails = ev.recipientEmails;
+    const messageId = ev.messageId;
+    const now = ev.occurredAt || receivedAt;
+
+    statements.push(
+      db
+        .prepare(
+          `INSERT INTO email_events (id, event_type, resend_message_id, recipient_email, bounce_type, payload_json, occurred_at, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .bind(
+          generateIdD1('evt'),
+          `${ev.provider}:${ev.rawEventType}`,
+          messageId,
+          cleanEmails.join(',').slice(0, 320),
+          ev.bounceType.slice(0, 64),
+          rawBody.slice(0, 8000),
+          now,
+          receivedAt
+        )
+    );
+
+    if (ev.normalizedType === 'email.complained') {
+      actions.push('suppressed_complained');
+      for (const email of cleanEmails) {
+        statements.push(
+          db
+            .prepare("UPDATE newsletter_subscribers SET status = 'complained', updated_at = ? WHERE email = ?")
+            .bind(now, email),
+          db
+            .prepare("UPDATE subscribers SET status = 'complained', updated_at = ? WHERE email = ?")
+            .bind(now, email)
+        );
+        updatedCount += 1;
+      }
+      if (messageId) {
+        statements.push(
+          db
+            .prepare("UPDATE newsletter_send_logs SET status = 'complained' WHERE resend_message_id = ?")
+            .bind(messageId)
+        );
+      }
+    } else if (ev.normalizedType === 'email.unsubscribed') {
+      actions.push('suppressed_unsubscribed');
+      for (const email of cleanEmails) {
+        statements.push(
+          db
+            .prepare(
+              "UPDATE newsletter_subscribers SET status = 'unsubscribed', unsubscribed_at = ?, updated_at = ? WHERE email = ?"
+            )
+            .bind(now, now, email),
+          db
+            .prepare(
+              "UPDATE subscribers SET status = 'unsubscribed', unsubscribed_at = ?, updated_at = ? WHERE email = ?"
+            )
+            .bind(now, now, email)
+        );
+        updatedCount += 1;
+      }
+    } else if (ev.normalizedType === 'email.bounced') {
+      const isTransient = /transient|soft/i.test(ev.bounceType);
+      actions.push(isTransient ? 'incremented_transient_bounce' : 'suppressed_bounced');
+      for (const email of cleanEmails) {
+        if (isTransient) {
+          statements.push(
+            db
+              .prepare(
+                'UPDATE newsletter_subscribers SET bounce_count = bounce_count + 1, updated_at = ? WHERE email = ?'
+              )
+              .bind(now, email),
+            db
+              .prepare(
+                'UPDATE subscribers SET bounce_count = bounce_count + 1, updated_at = ? WHERE email = ?'
+              )
+              .bind(now, email)
+          );
+        } else {
+          statements.push(
+            db
+              .prepare(
+                "UPDATE newsletter_subscribers SET status = 'bounced', bounce_count = bounce_count + 1, updated_at = ? WHERE email = ?"
+              )
+              .bind(now, email),
+            db
+              .prepare(
+                "UPDATE subscribers SET status = 'bounced', bounce_count = bounce_count + 1, updated_at = ? WHERE email = ?"
+              )
+              .bind(now, email)
+          );
+        }
+        updatedCount += 1;
+      }
+      if (messageId) {
+        statements.push(
+          db
+            .prepare("UPDATE newsletter_send_logs SET status = 'bounced' WHERE resend_message_id = ?")
+            .bind(messageId)
+        );
+      }
+    } else if (ev.normalizedType === 'email.delivered') {
+      actions.push('recorded_delivered');
+      let alreadyCountedOnSend = false;
+      if (messageId) {
+        const existingLog = await db
+          .prepare('SELECT status FROM newsletter_send_logs WHERE resend_message_id = ? LIMIT 1')
+          .bind(messageId)
+          .first<{ status?: string }>();
+        alreadyCountedOnSend = Boolean(
+          existingLog && (existingLog.status === 'sent' || existingLog.status === 'delivered')
+        );
+      }
+      const sendCountIncrement = alreadyCountedOnSend ? 0 : 1;
+      for (const email of cleanEmails) {
+        statements.push(
+          db
+            .prepare(
+              'UPDATE newsletter_subscribers SET last_sent_at = ?, send_count = send_count + ?, updated_at = ? WHERE email = ?'
+            )
+            .bind(now, sendCountIncrement, now, email),
+          db
+            .prepare(
+              'UPDATE subscribers SET last_sent_at = ?, send_count = send_count + ?, updated_at = ? WHERE email = ?'
+            )
+            .bind(now, sendCountIncrement, now, email)
+        );
+        updatedCount += 1;
+      }
+      if (messageId) {
+        statements.push(
+          db
+            .prepare("UPDATE newsletter_send_logs SET status = 'delivered' WHERE resend_message_id = ?")
+            .bind(messageId)
+        );
+      }
+    }
+  }
+
+  for (let i = 0; i < statements.length; i += 50) {
+    await db.batch(statements.slice(i, i + 50));
+  }
+
+  return {
+    processed: Math.min(events.length, 100),
+    updatedCount,
+    actions: Array.from(new Set(actions)),
+  };
+}
+
+export async function handleBrevoWebhookRequestD1(
+  request: Request,
+  env: PagesEnv
+): Promise<Response> {
+  if (!env.DB) {
+    return jsonResponseD1({ error: 'D1 database binding is unavailable.' }, 503);
+  }
+  const authorized = await verifyOptionalWebhookSecretD1(request, env.BREVO_WEBHOOK_SECRET);
+  if (!authorized) {
+    return jsonResponseD1({ error: 'Unauthorized Brevo webhook request.' }, 401);
+  }
+  const db = env.DB;
+  await ensureComplianceTablesD1(db);
+  const rawBody = await request.text();
+  let payload: unknown;
+  try {
+    payload = JSON.parse(rawBody || '{}');
+  } catch {
+    return jsonResponseD1({ error: 'Invalid JSON webhook body.' }, 400);
+  }
+  const events = parseBrevoWebhookEvents(payload);
+  const summary = await applyNormalizedWebhookEventsD1(db, events, rawBody);
+  return jsonResponseD1({ ok: true, provider: 'brevo', ...summary }, 200);
+}
+
+export async function handleMailjetWebhookRequestD1(
+  request: Request,
+  env: PagesEnv
+): Promise<Response> {
+  if (!env.DB) {
+    return jsonResponseD1({ error: 'D1 database binding is unavailable.' }, 503);
+  }
+  const authorized = await verifyOptionalWebhookSecretD1(request, env.MAILJET_WEBHOOK_SECRET);
+  if (!authorized) {
+    return jsonResponseD1({ error: 'Unauthorized Mailjet webhook request.' }, 401);
+  }
+  const db = env.DB;
+  await ensureComplianceTablesD1(db);
+  const rawBody = await request.text();
+  let payload: unknown;
+  try {
+    payload = JSON.parse(rawBody || '{}');
+  } catch {
+    return jsonResponseD1({ error: 'Invalid JSON webhook body.' }, 400);
+  }
+  const events = parseMailjetWebhookEvents(payload);
+  const summary = await applyNormalizedWebhookEventsD1(db, events, rawBody);
+  return jsonResponseD1({ ok: true, provider: 'mailjet', ...summary }, 200);
+}
+
 export function mapDripCampaignRowD1(row: Record<string, unknown>): DripCampaignRecord {
   const rawStatus = String(row.status ?? 'scheduled');
   const status: DripCampaignStatus =
@@ -2328,6 +2560,203 @@ export async function listDueDripCampaignIdsD1(db: D1Database): Promise<string[]
     .bind(now)
     .all<{ id: string }>();
   return res.results.map((r) => String(r.id));
+}
+
+export async function requeueFailedDripItemsD1(
+  db: D1Database,
+  dripId: string
+): Promise<{ requeuedCount: number; drip: DripCampaignRecord | null }> {
+  const existing = await db.prepare('SELECT * FROM drip_campaigns WHERE id = ?').bind(dripId).first();
+  if (!existing) return { requeuedCount: 0, drip: null };
+  const now = new Date().toISOString();
+
+  const failedRows = await db
+    .prepare(`SELECT id FROM drip_queue_items WHERE drip_id = ? AND status = 'failed' LIMIT 500`)
+    .bind(dripId)
+    .all<{ id: string }>();
+  const failedIds = failedRows.results.map((r) => String(r.id));
+  if (failedIds.length === 0) {
+    return { requeuedCount: 0, drip: mapDripCampaignRowD1(existing) };
+  }
+
+  const stmt = db.prepare(
+    `UPDATE drip_queue_items SET status = 'queued', error_message = 'Queued for retry', updated_at = ? WHERE id = ?`
+  );
+  for (let i = 0; i < failedIds.length; i += 50) {
+    await db.batch(failedIds.slice(i, i + 50).map((id) => stmt.bind(now, id)));
+  }
+
+  const countsRes = await db
+    .prepare('SELECT status, COUNT(*) as cnt FROM drip_queue_items WHERE drip_id = ? GROUP BY status')
+    .bind(dripId)
+    .all<{ status: string; cnt: number }>();
+  const counts = new Map(countsRes.results.map((r) => [String(r.status), Number(r.cnt)]));
+  const queuedCount = (counts.get('queued') ?? 0) + (counts.get('processing') ?? 0);
+  const sentCount = counts.get('sent') ?? 0;
+  const failedCount = counts.get('failed') ?? 0;
+  const skippedCount = counts.get('skipped') ?? 0;
+
+  const stmts: D1PreparedStatement[] = [
+    db
+      .prepare(
+        `UPDATE drip_campaigns
+         SET queued_count = ?, sent_count = ?, failed_count = ?, skipped_count = ?,
+             status = 'scheduled', next_run_at = ?, last_error = '', updated_at = ?
+         WHERE id = ?`
+      )
+      .bind(queuedCount, sentCount, failedCount, skippedCount, now, now, dripId),
+  ];
+  const parentId = String(existing.campaign_id ?? '');
+  if (parentId) {
+    stmts.push(
+      db
+        .prepare(`UPDATE newsletter_campaigns SET failed_count = ?, status = 'sending' WHERE id = ?`)
+        .bind(failedCount, parentId)
+    );
+  }
+  await db.batch(stmts);
+
+  const row = await db.prepare('SELECT * FROM drip_campaigns WHERE id = ?').bind(dripId).first();
+  return { requeuedCount: failedIds.length, drip: row ? mapDripCampaignRowD1(row) : null };
+}
+
+export async function listFailedRecipientsForCampaignD1(
+  db: D1Database,
+  campaignId: string
+): Promise<Array<{ id: string; email: string; name: string; waveTag: string }>> {
+  const logRes = await db
+    .prepare(
+      `SELECT DISTINCT subscriber_id, recipient_email, wave_tag
+       FROM newsletter_send_logs
+       WHERE campaign_id = ? AND status = 'failed'
+         AND subscriber_id NOT IN (
+           SELECT subscriber_id FROM newsletter_send_logs
+           WHERE campaign_id = ? AND status IN ('sent', 'delivered')
+         )
+       LIMIT 200`
+    )
+    .bind(campaignId, campaignId)
+    .all<{ subscriber_id: string; recipient_email: string; wave_tag?: string }>();
+
+  const candidates = logRes.results.map((r) => ({
+    id: String(r.subscriber_id),
+    email: String(r.recipient_email).trim().toLowerCase(),
+    waveTag: String(r.wave_tag ?? ''),
+  }));
+
+  if (candidates.length === 0) {
+    const dripRes = await db
+      .prepare(
+        `SELECT dqi.subscriber_id, dqi.email, dqi.name, dqi.wave_key
+         FROM drip_queue_items dqi
+         INNER JOIN drip_campaigns dc ON dc.id = dqi.drip_id
+         WHERE dc.campaign_id = ? AND dqi.status = 'failed'
+         LIMIT 200`
+      )
+      .bind(campaignId)
+      .all<{ subscriber_id: string; email: string; name?: string; wave_key?: string }>();
+    for (const r of dripRes.results) {
+      candidates.push({
+        id: String(r.subscriber_id),
+        email: String(r.email).trim().toLowerCase(),
+        waveTag: String(r.wave_key ?? ''),
+      });
+    }
+  }
+
+  if (candidates.length === 0) return [];
+  const subs = await listActiveSendableSubscribersD1(
+    db,
+    '',
+    candidates.map((c) => c.id)
+  );
+  const subById = new Map(subs.map((s) => [s.id, s]));
+  return candidates
+    .map((c) => {
+      const sub = subById.get(c.id);
+      if (!sub) return null;
+      return {
+        id: sub.id,
+        email: sub.email,
+        name: sub.name,
+        waveTag: c.waveTag || sub.tags.find((t) => t.startsWith('wave-')) || '',
+      };
+    })
+    .filter((x): x is { id: string; email: string; name: string; waveTag: string } => Boolean(x));
+}
+
+export async function applyCampaignRetryOutcomeD1(
+  db: D1Database,
+  campaignId: string,
+  sentLogs: Array<{
+    campaignId: string;
+    subscriberId: string;
+    recipientEmail: string;
+    resendMessageId: string;
+    provider?: string;
+    status: NewsletterSendLogRecord['status'];
+    waveTag?: string;
+  }>,
+  providersUsed: EmailProviderId[],
+  errors: string[]
+): Promise<NewsletterCampaignRecord | null> {
+  const existing = await db.prepare('SELECT * FROM newsletter_campaigns WHERE id = ?').bind(campaignId).first();
+  if (!existing) return null;
+
+  const succeededSubIds = Array.from(
+    new Set(sentLogs.filter((l) => l.status === 'sent').map((l) => l.subscriberId).filter(Boolean))
+  );
+
+  if (succeededSubIds.length > 0) {
+    const delStmt = db.prepare(
+      `DELETE FROM newsletter_send_logs WHERE campaign_id = ? AND subscriber_id = ? AND status = 'failed'`
+    );
+    for (let i = 0; i < succeededSubIds.length; i += 50) {
+      await db.batch(succeededSubIds.slice(i, i + 50).map((sid) => delStmt.bind(campaignId, sid)));
+    }
+    const now = new Date().toISOString();
+    const updDrip = db.prepare(
+      `UPDATE drip_queue_items SET status = 'sent', error_message = '', sent_at = ?, updated_at = ?
+       WHERE subscriber_id = ? AND status = 'failed'
+         AND drip_id IN (SELECT id FROM drip_campaigns WHERE campaign_id = ?)`
+    );
+    for (let i = 0; i < succeededSubIds.length; i += 50) {
+      await db.batch(
+        succeededSubIds.slice(i, i + 50).map((sid) => updDrip.bind(now, now, sid, campaignId))
+      );
+    }
+    await recordSendLogsAndStatsD1(
+      db,
+      sentLogs.filter((l) => l.status === 'sent')
+    );
+  }
+
+  const nextSent = Number(existing.sent_count ?? 0) + succeededSubIds.length;
+  const nextFailed = Math.max(0, Number(existing.failed_count ?? 0) - succeededSubIds.length);
+  const nextStatus: NewsletterCampaignRecord['status'] =
+    nextFailed === 0 && nextSent > 0 ? 'sent' : nextSent > 0 ? 'partial' : 'failed';
+  const prevProv = String(existing.provider ?? '');
+  const nextProv =
+    providersUsed.length > 1
+      ? 'multi'
+      : providersUsed.length === 1
+      ? prevProv && prevProv !== providersUsed[0] && prevProv !== 'multi'
+        ? 'multi'
+        : providersUsed[0]
+      : prevProv || 'resend';
+  const nextErr = errors.length > 0 ? errors.join('; ').slice(0, 300) : nextFailed === 0 ? '' : String(existing.error_summary ?? '');
+
+  await db
+    .prepare(
+      `UPDATE newsletter_campaigns
+       SET sent_count = ?, failed_count = ?, status = ?, provider = ?, error_summary = ?
+       WHERE id = ?`
+    )
+    .bind(nextSent, nextFailed, nextStatus, nextProv, nextErr, campaignId)
+    .run();
+
+  const updated = await db.prepare('SELECT * FROM newsletter_campaigns WHERE id = ?').bind(campaignId).first();
+  return updated ? mapCampaignRowD1(updated) : null;
 }
 
 export async function listEmailWavesD1(

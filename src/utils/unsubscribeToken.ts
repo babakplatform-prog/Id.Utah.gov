@@ -235,6 +235,131 @@ export async function verifyResendWebhookSignature(
   return { valid: false, reason: 'Webhook signature mismatch.' };
 }
 
+export interface NormalizedEmailWebhookEvent {
+  provider: 'resend' | 'brevo' | 'mailjet';
+  rawEventType: string;
+  normalizedType:
+    | 'email.delivered'
+    | 'email.bounced'
+    | 'email.complained'
+    | 'email.unsubscribed'
+    | 'ignored';
+  recipientEmails: string[];
+  messageId: string;
+  bounceType: string;
+  occurredAt: string;
+}
+
+function normalizeWebhookEmailList(raw: unknown): string[] {
+  const list = Array.isArray(raw) ? raw : raw ? [raw] : [];
+  return Array.from(
+    new Set(
+      list
+        .map((v) => String(v ?? '').trim().toLowerCase())
+        .filter((e) => e.includes('@'))
+    )
+  );
+}
+
+export function parseBrevoWebhookEvents(payload: unknown): NormalizedEmailWebhookEvent[] {
+  const items = Array.isArray(payload)
+    ? payload
+    : payload && typeof payload === 'object'
+    ? [payload]
+    : [];
+
+  return items
+    .filter((raw): raw is Record<string, unknown> => Boolean(raw && typeof raw === 'object'))
+    .map((ev) => {
+      const rawType = String(ev.event ?? ev.type ?? '').trim().toLowerCase();
+      const recipientEmails = normalizeWebhookEmailList(ev.email ?? ev.recipient);
+      const messageId = String(ev['message-id'] ?? ev.message_id ?? ev.messageId ?? '').trim();
+      const tsEpoch = Number(ev.ts_event ?? ev.ts_epoch ?? ev.ts);
+      const occurredAt =
+        typeof ev.date === 'string' && ev.date.trim()
+          ? ev.date.trim()
+          : Number.isFinite(tsEpoch) && tsEpoch > 0
+          ? new Date(tsEpoch * 1000).toISOString()
+          : new Date().toISOString();
+
+      let normalizedType: NormalizedEmailWebhookEvent['normalizedType'] = 'ignored';
+      let bounceType = '';
+      if (rawType === 'delivered') {
+        normalizedType = 'email.delivered';
+      } else if (
+        rawType === 'hard_bounce' ||
+        rawType === 'blocked' ||
+        rawType === 'invalid_email' ||
+        rawType === 'error'
+      ) {
+        normalizedType = 'email.bounced';
+        bounceType = 'permanent';
+      } else if (rawType === 'soft_bounce' || rawType === 'deferred') {
+        normalizedType = 'email.bounced';
+        bounceType = 'transient';
+      } else if (rawType === 'spam' || rawType === 'complaint') {
+        normalizedType = 'email.complained';
+      } else if (rawType === 'unsubscribed' || rawType === 'unsubscribe') {
+        normalizedType = 'email.unsubscribed';
+      }
+
+      return {
+        provider: 'brevo' as const,
+        rawEventType: rawType || 'unknown',
+        normalizedType,
+        recipientEmails,
+        messageId,
+        bounceType,
+        occurredAt,
+      };
+    });
+}
+
+export function parseMailjetWebhookEvents(payload: unknown): NormalizedEmailWebhookEvent[] {
+  const items = Array.isArray(payload)
+    ? payload
+    : payload && typeof payload === 'object'
+    ? [payload]
+    : [];
+
+  return items
+    .filter((raw): raw is Record<string, unknown> => Boolean(raw && typeof raw === 'object'))
+    .map((ev) => {
+      const rawType = String(ev.event ?? '').trim().toLowerCase();
+      const recipientEmails = normalizeWebhookEmailList(ev.email);
+      const messageId = String(ev.MessageUUID ?? ev.MessageID ?? ev.message_id ?? '').trim();
+      const timeSec = Number(ev.time);
+      const occurredAt =
+        Number.isFinite(timeSec) && timeSec > 0
+          ? new Date(timeSec * 1000).toISOString()
+          : new Date().toISOString();
+
+      let normalizedType: NormalizedEmailWebhookEvent['normalizedType'] = 'ignored';
+      let bounceType = '';
+      if (rawType === 'sent') {
+        normalizedType = 'email.delivered';
+      } else if (rawType === 'bounce' || rawType === 'blocked') {
+        normalizedType = 'email.bounced';
+        const isSoft = ev.hard_bounce === false && rawType === 'bounce' && ev.blocked !== true;
+        bounceType = isSoft ? 'transient' : 'permanent';
+      } else if (rawType === 'spam') {
+        normalizedType = 'email.complained';
+      } else if (rawType === 'unsub') {
+        normalizedType = 'email.unsubscribed';
+      }
+
+      return {
+        provider: 'mailjet' as const,
+        rawEventType: rawType || 'unknown',
+        normalizedType,
+        recipientEmails,
+        messageId,
+        bounceType,
+        occurredAt,
+      };
+    });
+}
+
 function htmlEsc(raw: string): string {
   return raw
     .replace(/&/g, '&amp;')

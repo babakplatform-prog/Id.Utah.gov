@@ -9,6 +9,8 @@ import {
   addEmailBlacklistEntries,
   addNewsletterSubscribers,
   appendDripQueueItems,
+  applyCampaignRetryOutcome,
+  applyNormalizedWebhookEvents,
   applyResendWebhookEvent,
   autoStructureEmailWaves,
   bulkSuppressSubscribers,
@@ -25,6 +27,7 @@ import {
   getAdminDashboardData,
   getAdminSettings,
   getDripCampaignById,
+  getNewsletterCampaignById,
   getPortalConfig,
   getProcessEmailProviderConfig,
   getResendUsage24h,
@@ -38,6 +41,7 @@ import {
   listDueDripCampaignIds,
   listEmailBlacklist,
   listEmailWaves,
+  listFailedRecipientsForCampaign,
   listNewsletterCampaigns,
   listNewsletterSendLogs,
   listNewsletterSubscribers,
@@ -51,6 +55,7 @@ import {
   recoverInterruptedDripWaves,
   regenerateVerificationCode,
   registerAccount,
+  requeueFailedDripItems,
   saveAdminSettings,
   savePortalConfig,
   setAdminDecision,
@@ -96,6 +101,7 @@ import {
   getConfiguredEmailProviders,
   hasAnyEmailProviderConfigured,
   parsePreferredEmailRoute,
+  probeEmailProvidersHealth,
 } from './src/utils/emailProviders.ts';
 import {
   CANONICAL_SITE_URL,
@@ -124,6 +130,8 @@ import {
   parseBlacklistInput,
 } from './src/utils/preDispatchCheck.ts';
 import {
+  parseBrevoWebhookEvents,
+  parseMailjetWebhookEvents,
   renderUnsubscribeHtmlPage,
   verifyResendWebhookSignature,
   verifyUnsubscribeToken,
@@ -2451,6 +2459,14 @@ app.get('/api/admin/newsletter/quota', (_req, res) => {
   });
 });
 
+app.post('/api/admin/newsletter/providers/check', async (_req, res) => {
+  const providers = await probeEmailProvidersHealth(getProcessEmailProviderConfig());
+  res.json({
+    checkedAt: new Date().toISOString(),
+    providers,
+  });
+});
+
 app.post('/api/admin/newsletter/deliverability-check', async (req, res) => {
   const rawDomain = String(req.body?.domain ?? req.body?.fromEmail ?? '').trim();
   const domainCheck = validateEmailDomainName(rawDomain);
@@ -2848,6 +2864,104 @@ app.post('/api/admin/newsletter/campaigns/complete', (req, res) => {
     sendLogs: listNewsletterSendLogs(150),
   });
   res.json({ campaign: updated });
+});
+
+app.post('/api/admin/newsletter/campaigns/:id/retry-failed', async (req, res) => {
+  const providerConfig = getProcessEmailProviderConfig();
+  if (!hasAnyEmailProviderConfigured(providerConfig)) {
+    res.status(500).json({ error: 'No email provider API key is configured in server Secrets.' });
+    return;
+  }
+  const unsubSecret = getUnsubscribeSecret();
+  if (!unsubSecret) {
+    res.status(500).json({ error: 'UNSUBSCRIBE_SECRET is not configured in server Secrets.' });
+    return;
+  }
+  const campaignId = String(req.params.id ?? '').trim();
+  const campaign = getNewsletterCampaignById(campaignId);
+  if (!campaign) {
+    res.status(404).json({ error: 'Campaign not found.' });
+    return;
+  }
+
+  const failedRecipients = listFailedRecipientsForCampaign(campaignId);
+  if (failedRecipients.length === 0) {
+    res.status(400).json({ error: 'No retryable failed active recipients remain on this campaign.' });
+    return;
+  }
+
+  const preferredRoute = parsePreferredEmailRoute(req.body?.providerRoute ?? 'auto');
+  const blacklistIndex = buildBlacklistIndex(listEmailBlacklist());
+  const eligible = failedRecipients.filter((r) => {
+    const flagged = evaluateSingleRecipientPreDispatch(
+      {
+        id: r.id,
+        email: r.email,
+        name: r.name,
+        tags: r.waveTag ? [r.waveTag] : [],
+      },
+      blacklistIndex
+    );
+    return !(flagged && flagged.severity === 'block');
+  });
+
+  if (eligible.length === 0) {
+    res.status(400).json({ error: 'All failed recipients are currently suppressed or blacklisted.' });
+    return;
+  }
+
+  const result = await dispatchWithProviderOverflow({
+    env: providerConfig,
+    quotaStatus: getResendUsage24h(),
+    preferredRoute,
+    unsubSecret,
+    campaignId,
+    recipients: eligible,
+    fromName: campaign.fromName || REQUIRED_FROM_NAME,
+    fromEmail: campaign.fromEmail || REQUIRED_FROM_EMAIL,
+    replyTo: campaign.replyTo || REQUIRED_REPLY_TO_EMAIL,
+    subject: campaign.subject,
+    previewText: campaign.previewText,
+    bodyText: campaign.bodyText,
+    physicalAddress: campaign.physicalAddress,
+    campaignType: 'newsletter',
+    ctaLabel: '',
+    ctaUrl: '',
+    waveTag: campaign.audienceTag,
+    isTest: false,
+    delayMs: 600,
+  });
+
+  const updatedCampaign = applyCampaignRetryOutcome(
+    campaignId,
+    result.logs,
+    result.providersUsed,
+    result.errors
+  );
+  const campaigns = listNewsletterCampaigns();
+  const sendLogs = listNewsletterSendLogs(300);
+  const resendQuota = getResendUsage24h();
+
+  broadcastEvent('newsletter_updated', {
+    campaigns,
+    sendLogs,
+    resendQuota,
+    subscribers: listNewsletterSubscribers(500),
+  });
+
+  res.json({
+    sentCount: result.sentCount,
+    failedCount: result.failedCount,
+    dailyQuotaExceeded: Boolean(result.dailyQuotaExceeded),
+    campaign: updatedCampaign,
+    campaigns,
+    sendLogs,
+    resendQuota,
+    message:
+      result.sentCount > 0
+        ? `Retried failed recipients: ${result.sentCount} recovered${result.failedCount > 0 ? `, ${result.failedCount} still failing` : ''}.`
+        : result.errors[0] || 'Retry failed did not recover any recipients.',
+  });
 });
 
 app.post('/api/admin/newsletter/send', async (req, res) => {
@@ -3638,6 +3752,31 @@ app.post('/api/admin/newsletter/drip/:id/:action(pause|resume|cancel)', (req, re
   });
 });
 
+app.post('/api/admin/newsletter/drip/:id/retry-failed', async (req, res) => {
+  const requeued = requeueFailedDripItems(req.params.id);
+  if (!requeued.drip) {
+    res.status(404).json({ error: 'Drip campaign not found.' });
+    return;
+  }
+  if (requeued.requeuedCount === 0) {
+    res.status(400).json({ error: 'No failed queue items remain to retry on this wave.' });
+    return;
+  }
+  const waveRes = await processDripWave(requeued.drip.id, true);
+  res.json({
+    requeuedCount: requeued.requeuedCount,
+    sentCount: waveRes.sentCount,
+    failedCount: waveRes.failedCount,
+    dailyQuotaExceeded: Boolean(waveRes.dailyQuotaExceeded),
+    drip: waveRes.drip ?? requeued.drip,
+    dripCampaigns: listDripCampaigns(),
+    campaigns: listNewsletterCampaigns(),
+    sendLogs: listNewsletterSendLogs(300),
+    resendQuota: getResendUsage24h(),
+    message: `Re-queued ${requeued.requeuedCount} failed item${requeued.requeuedCount === 1 ? '' : 's'} — Batch retry dispatched (${waveRes.sentCount} sent, ${waveRes.failedCount} failed).`,
+  });
+});
+
 // Public HMAC-SHA256 Unsubscribe Endpoints (GET + POST zero-auth RFC-8058 One-Click)
 async function handleUnsubscribeHttp(req: Request, res: Response): Promise<void> {
   const token = String(req.query.token ?? req.body?.token ?? '').trim();
@@ -3909,6 +4048,66 @@ app.post('/api/webhooks/resend', (req, res) => {
 
 app.post('/webhooks/resend', (req, res) => {
   void handleResendWebhookHttp(req, res);
+});
+
+async function handleProviderWebhookHttp(
+  provider: 'brevo' | 'mailjet',
+  req: Request,
+  res: Response
+): Promise<void> {
+  const expectedSecret = (
+    provider === 'brevo'
+      ? process.env.BREVO_WEBHOOK_SECRET || ''
+      : process.env.MAILJET_WEBHOOK_SECRET || ''
+  ).trim();
+  if (expectedSecret) {
+    const supplied =
+      String(req.query.token ?? '').trim() ||
+      extractBearerToken(req.headers.authorization) ||
+      String(req.headers['x-webhook-secret'] ?? '').trim();
+    const ok = await verifyEnvAdminAccessCode(supplied, expectedSecret);
+    if (!ok) {
+      res.status(401).json({ error: `Unauthorized ${provider} webhook request.` });
+      return;
+    }
+  }
+  const rawBody = (req as Request & { rawBody?: string }).rawBody ?? JSON.stringify(req.body ?? {});
+  const events =
+    provider === 'brevo'
+      ? parseBrevoWebhookEvents(req.body)
+      : parseMailjetWebhookEvents(req.body);
+  const summary = applyNormalizedWebhookEvents(events, rawBody);
+  broadcastEvent('newsletter_updated', {
+    subscribers: listNewsletterSubscribers(500),
+    sendLogs: listNewsletterSendLogs(300),
+  });
+  res.status(200).json({ ok: true, provider, ...summary });
+}
+
+app.get('/api/webhooks/brevo', (_req, res) => {
+  res.json({ ok: true, provider: 'brevo' });
+});
+app.post('/api/webhooks/brevo', (req, res) => {
+  void handleProviderWebhookHttp('brevo', req, res);
+});
+app.get('/webhooks/brevo', (_req, res) => {
+  res.json({ ok: true, provider: 'brevo' });
+});
+app.post('/webhooks/brevo', (req, res) => {
+  void handleProviderWebhookHttp('brevo', req, res);
+});
+
+app.get('/api/webhooks/mailjet', (_req, res) => {
+  res.json({ ok: true, provider: 'mailjet' });
+});
+app.post('/api/webhooks/mailjet', (req, res) => {
+  void handleProviderWebhookHttp('mailjet', req, res);
+});
+app.get('/webhooks/mailjet', (_req, res) => {
+  res.json({ ok: true, provider: 'mailjet' });
+});
+app.post('/webhooks/mailjet', (req, res) => {
+  void handleProviderWebhookHttp('mailjet', req, res);
 });
 
 // ============================================================================

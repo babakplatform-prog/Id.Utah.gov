@@ -654,7 +654,7 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
                 </div>
               </div>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 w-full sm:w-auto">
               <input
                 ref={bulkCsvInputRef}
                 type="file"
@@ -666,7 +666,7 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
                 type="button"
                 disabled={Boolean(csvSplitProgress?.active)}
                 onClick={() => bulkCsvInputRef.current?.click()}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#0F2A44] hover:bg-[#173B5E] text-white text-xs font-semibold disabled:opacity-50 cursor-pointer shadow-2xs"
+                className="flex-1 sm:flex-none inline-flex items-center justify-center gap-1.5 min-h-[40px] sm:min-h-0 px-3 py-1.5 rounded-md bg-[#0F2A44] hover:bg-[#173B5E] text-white text-xs font-semibold disabled:opacity-50 cursor-pointer shadow-2xs"
               >
                 <Upload className="w-3.5 h-3.5 text-[#E8C97A]" />
                 <span>{csvEntries.length > 0 ? 'Choose Different CSV/XLSX' : 'Upload 10,000-Email CSV / XLSX'}</span>
@@ -680,7 +680,7 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
                     setCsvStats(null);
                   }}
                   title="Clear loaded CSV"
-                  className="p-1.5 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1623] text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-100 cursor-pointer"
+                  className="min-h-[40px] min-w-[40px] sm:min-h-0 sm:min-w-0 inline-flex items-center justify-center p-1.5 rounded-md border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1623] text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-100 cursor-pointer"
                 >
                   <X className="w-3.5 h-3.5" />
                 </button>
@@ -841,7 +841,7 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
                   type="button"
                   disabled={Boolean(csvSplitProgress?.active)}
                   onClick={handleCommitBulkCsvWaves}
-                  className="h-8.5 px-4 rounded-md bg-[#0066CC] hover:bg-[#0052A3] text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50 cursor-pointer shadow-xs"
+                  className="w-full sm:w-auto min-h-[40px] sm:min-h-0 h-auto sm:h-8.5 px-4 py-2 sm:py-0 rounded-md bg-[#0066CC] hover:bg-[#0052A3] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-50 cursor-pointer shadow-xs"
                 >
                   <Database className="w-3.5 h-3.5" />
                   <span>
@@ -985,18 +985,18 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <input
                 type="text"
                 value={waveNotes}
                 onChange={(e) => setWaveNotes(e.target.value)}
                 placeholder="Optional wave notes (e.g., Cohort A, Priority Notice)"
-                className="flex-1 min-w-[180px] h-8 px-2.5 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded"
+                className="w-full sm:flex-1 min-w-0 sm:min-w-[180px] h-9 sm:h-8 px-2.5 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded"
               />
               <button
                 type="submit"
                 disabled={isSavingWave}
-                className="h-8 px-3.5 rounded bg-[#0F2A44] hover:bg-[#173B5E] text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                className="w-full sm:w-auto min-h-[40px] sm:min-h-0 h-auto sm:h-8 px-3.5 rounded bg-[#0F2A44] hover:bg-[#173B5E] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-50 cursor-pointer shrink-0"
               >
                 <Database className="w-3.5 h-3.5" />
                 {isSavingWave
@@ -1052,7 +1052,7 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
                 </button>
               </div>
 
-              <div className="grid grid-cols-2 gap-2">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 {strategy === 'fixed_size' ? (
                   <div>
                     <label className="block text-[10.5px] font-semibold text-slate-600 dark:text-slate-400 mb-0.5">
@@ -1061,7 +1061,7 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
                     <select
                       value={fixedSize}
                       onChange={(e) => setFixedSize(Number(e.target.value))}
-                      className="w-full h-8 px-2 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded"
+                      className="w-full h-9 sm:h-8 px-2 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded"
                     >
                       <option value={25}>25 / wave</option>
                       <option value={50}>50 / wave</option>
@@ -1075,7 +1075,7 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
                     <label className="block text-[10.5px] font-semibold text-slate-600 dark:text-slate-400 mb-0.5">
                       Ramp Schedule
                     </label>
-                    <div className="h-8 px-2 flex items-center text-[11px] font-mono bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-800 rounded text-slate-700 dark:text-slate-300">
+                    <div className="h-9 sm:h-8 px-2 flex items-center text-[11px] font-mono bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-800 rounded text-slate-700 dark:text-slate-300">
                       50, 100, 200, 400, 500
                     </div>
                   </div>
@@ -1087,7 +1087,7 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
                   <select
                     value={autoIntervalMinutes}
                     onChange={(e) => setAutoIntervalMinutes(Number(e.target.value))}
-                    className="w-full h-8 px-2 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded"
+                    className="w-full h-9 sm:h-8 px-2 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded"
                   >
                     <option value={30}>Every 30 min</option>
                     <option value={45}>Every 45 min (Optimal)</option>
@@ -1263,13 +1263,13 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
                         )}
                       </div>
 
-                      <div className="flex flex-wrap items-center gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5 w-full sm:w-auto">
                         <button
                           type="button"
                           onClick={() =>
                             setExpandedWaveKey(isExpanded ? null : wave.waveKey)
                           }
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1623] hover:bg-slate-50 dark:hover:bg-slate-800/60 text-[11px] font-semibold text-slate-700 dark:text-slate-300 cursor-pointer"
+                          className="inline-flex items-center gap-1 min-h-[36px] sm:min-h-0 px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1623] hover:bg-slate-50 dark:hover:bg-slate-800/60 text-[11px] font-semibold text-slate-700 dark:text-slate-300 cursor-pointer"
                         >
                           {isExpanded ? (
                             <ChevronUp className="w-3.5 h-3.5" />
@@ -1281,7 +1281,7 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
                         <button
                           type="button"
                           onClick={() => onTargetWaveInComposer(wave, false)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1623] hover:bg-slate-50 dark:hover:bg-slate-800/60 text-[11px] font-semibold text-[#0F2A44] dark:text-teal-400 cursor-pointer"
+                          className="inline-flex items-center gap-1 min-h-[36px] sm:min-h-0 px-2.5 py-1.5 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-[#0F1623] hover:bg-slate-50 dark:hover:bg-slate-800/60 text-[11px] font-semibold text-[#0F2A44] dark:text-teal-400 cursor-pointer"
                         >
                           <Send className="w-3 h-3" />
                           <span>Target Wave</span>
@@ -1289,7 +1289,7 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
                         <button
                           type="button"
                           onClick={() => onTargetWaveInComposer(wave, true)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded bg-[#0F2A44] hover:bg-[#173B5E] text-white text-[11px] font-semibold cursor-pointer"
+                          className="inline-flex items-center gap-1 min-h-[36px] sm:min-h-0 px-2.5 py-1.5 rounded bg-[#0F2A44] hover:bg-[#173B5E] text-white text-[11px] font-semibold cursor-pointer"
                         >
                           <Clock className="w-3 h-3" />
                           <span>Automate Wave</span>
@@ -1299,7 +1299,7 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
                           disabled={busyDeleteKey === wave.waveKey}
                           onClick={() => handleDeleteWave(wave.waveKey, false)}
                           title="Delete wave record (keeps subscribers in database)"
-                          className="p-1.5 rounded border border-slate-200 dark:border-slate-800 text-slate-400 hover:text-red-600 hover:border-red-200 hover:bg-red-50 dark:hover:bg-red-950/60 disabled:opacity-40 cursor-pointer"
+                          className="min-h-[36px] min-w-[36px] sm:min-h-0 sm:min-w-0 inline-flex items-center justify-center p-1.5 rounded border border-slate-200 dark:border-slate-800 text-slate-400 hover:text-red-600 hover:border-red-200 hover:bg-red-50 dark:hover:bg-red-950/60 disabled:opacity-40 cursor-pointer"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>

@@ -155,7 +155,7 @@ export const DailyQuotaMeter: React.FC<DailyQuotaMeterProps> = ({
             <button
               type="button"
               onClick={onApplySafePreset}
-              className="px-2.5 py-1 rounded-md bg-[#0F2A44] hover:bg-[#163b5f] text-white text-[11px] font-semibold whitespace-nowrap cursor-pointer shrink-0"
+              className="w-full sm:w-auto min-h-[38px] sm:min-h-0 px-3 py-1.5 sm:py-1 rounded-md bg-[#0F2A44] hover:bg-[#163b5f] text-white text-[11px] font-semibold whitespace-nowrap cursor-pointer shrink-0"
             >
               {effectiveCombinedLimit >= 500
                 ? 'Use 500/Day Multi-Engine'
@@ -200,7 +200,7 @@ export const DailyQuotaMeter: React.FC<DailyQuotaMeterProps> = ({
               onClick={onRefreshQuota}
               disabled={isRefreshing || d1QuotaExceeded}
               title="Refresh live 24h provider usage"
-              className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/70 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-semibold text-slate-700 dark:text-slate-200 disabled:opacity-50 cursor-pointer"
+              className="inline-flex items-center justify-center gap-1 min-h-[36px] sm:min-h-0 px-2.5 sm:px-2 py-1 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/70 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-semibold text-slate-700 dark:text-slate-200 disabled:opacity-50 cursor-pointer"
             >
               <RefreshCw className={`w-3 h-3 ${isRefreshing ? 'animate-spin' : ''}`} />
               <span>{isRefreshing ? 'Syncing' : 'Refresh'}</span>

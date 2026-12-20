@@ -181,6 +181,17 @@ export interface ResendQuotaStatus {
   providers?: Record<EmailProviderId, EmailProviderQuotaDetail>;
 }
 
+export interface EmailProviderDiagnosticItem {
+  id: EmailProviderId;
+  label: string;
+  configured: boolean;
+  ok: boolean;
+  httpStatus?: number;
+  dailyLimit: number;
+  summary: string;
+  detail?: string;
+}
+
 export interface NewsletterCampaignRecord {
   id: string;
   fromName: string;

@@ -52,6 +52,7 @@ import {
   normalizeTagList,
   SUPPRESSED_SUBSCRIBER_STATUSES,
 } from '../src/utils/subscriberImport.ts';
+import type { NormalizedEmailWebhookEvent } from '../src/utils/unsubscribeToken.ts';
 
 const dataDir = path.resolve(process.cwd(), 'data');
 if (!fs.existsSync(dataDir)) {
@@ -1636,6 +1637,13 @@ export function deleteNewsletterSubscriber(id: string): boolean {
   return result.changes > 0;
 }
 
+export function getNewsletterCampaignById(campaignId: string): NewsletterCampaignRecord | null {
+  const row = db
+    .prepare('SELECT * FROM newsletter_campaigns WHERE id = ?')
+    .get(campaignId) as Record<string, unknown> | undefined;
+  return row ? mapCampaignRow(row) : null;
+}
+
 export function recordNewsletterCampaign(input: {
   id?: string;
   fromName: string;
@@ -1896,6 +1904,252 @@ export function applyResendWebhookEvent(input: {
   }
 
   return { updatedCount, action };
+}
+
+export function applyNormalizedWebhookEvents(
+  events: NormalizedEmailWebhookEvent[],
+  rawPayload = '{}'
+): { processed: number; updatedCount: number; actions: string[] } {
+  const receivedAt = new Date().toISOString();
+  const actions: string[] = [];
+  let updatedCount = 0;
+
+  for (const ev of events.slice(0, 100)) {
+    const cleanEmails = ev.recipientEmails;
+    const messageId = ev.messageId;
+    const now = ev.occurredAt || receivedAt;
+
+    db.prepare(
+      `INSERT INTO email_events (id, event_type, resend_message_id, recipient_email, bounce_type, payload_json, occurred_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      `evt_${crypto.randomUUID().slice(0, 12)}`,
+      `${ev.provider}:${ev.rawEventType}`,
+      messageId,
+      cleanEmails.join(',').slice(0, 320),
+      ev.bounceType.slice(0, 64),
+      rawPayload.slice(0, 8000),
+      now,
+      receivedAt
+    );
+
+    if (ev.normalizedType === 'email.complained') {
+      actions.push('suppressed_complained');
+      for (const email of cleanEmails) {
+        const res = db
+          .prepare("UPDATE newsletter_subscribers SET status = 'complained', updated_at = ? WHERE email = ?")
+          .run(now, email);
+        db.prepare("UPDATE subscribers SET status = 'complained', updated_at = ? WHERE email = ?").run(now, email);
+        updatedCount += Number(res.changes ?? 0);
+      }
+      if (messageId) {
+        db.prepare("UPDATE newsletter_send_logs SET status = 'complained' WHERE resend_message_id = ?").run(messageId);
+      }
+    } else if (ev.normalizedType === 'email.unsubscribed') {
+      actions.push('suppressed_unsubscribed');
+      for (const email of cleanEmails) {
+        const res = db
+          .prepare(
+            "UPDATE newsletter_subscribers SET status = 'unsubscribed', unsubscribed_at = ?, updated_at = ? WHERE email = ?"
+          )
+          .run(now, now, email);
+        db.prepare(
+          "UPDATE subscribers SET status = 'unsubscribed', unsubscribed_at = ?, updated_at = ? WHERE email = ?"
+        ).run(now, now, email);
+        updatedCount += Number(res.changes ?? 0);
+      }
+    } else if (ev.normalizedType === 'email.bounced') {
+      const isTransient = /transient|soft/i.test(ev.bounceType);
+      actions.push(isTransient ? 'incremented_transient_bounce' : 'suppressed_bounced');
+      for (const email of cleanEmails) {
+        if (isTransient) {
+          const res = db
+            .prepare(
+              'UPDATE newsletter_subscribers SET bounce_count = bounce_count + 1, updated_at = ? WHERE email = ?'
+            )
+            .run(now, email);
+          db.prepare('UPDATE subscribers SET bounce_count = bounce_count + 1, updated_at = ? WHERE email = ?').run(
+            now,
+            email
+          );
+          updatedCount += Number(res.changes ?? 0);
+        } else {
+          const res = db
+            .prepare(
+              "UPDATE newsletter_subscribers SET status = 'bounced', bounce_count = bounce_count + 1, updated_at = ? WHERE email = ?"
+            )
+            .run(now, email);
+          db.prepare(
+            "UPDATE subscribers SET status = 'bounced', bounce_count = bounce_count + 1, updated_at = ? WHERE email = ?"
+          ).run(now, email);
+          updatedCount += Number(res.changes ?? 0);
+        }
+      }
+      if (messageId) {
+        db.prepare("UPDATE newsletter_send_logs SET status = 'bounced' WHERE resend_message_id = ?").run(messageId);
+      }
+    } else if (ev.normalizedType === 'email.delivered') {
+      actions.push('recorded_delivered');
+      let alreadyCountedOnSend = false;
+      if (messageId) {
+        const existingLog = db
+          .prepare('SELECT status FROM newsletter_send_logs WHERE resend_message_id = ? LIMIT 1')
+          .get(messageId) as { status?: string } | undefined;
+        alreadyCountedOnSend = Boolean(
+          existingLog && (existingLog.status === 'sent' || existingLog.status === 'delivered')
+        );
+      }
+      const sendCountIncrement = alreadyCountedOnSend ? 0 : 1;
+      for (const email of cleanEmails) {
+        const res = db
+          .prepare(
+            'UPDATE newsletter_subscribers SET last_sent_at = ?, send_count = send_count + ?, updated_at = ? WHERE email = ?'
+          )
+          .run(now, sendCountIncrement, now, email);
+        db.prepare(
+          'UPDATE subscribers SET last_sent_at = ?, send_count = send_count + ?, updated_at = ? WHERE email = ?'
+        ).run(now, sendCountIncrement, now, email);
+        updatedCount += Number(res.changes ?? 0);
+      }
+      if (messageId) {
+        db.prepare("UPDATE newsletter_send_logs SET status = 'delivered' WHERE resend_message_id = ?").run(messageId);
+      }
+    }
+  }
+
+  return {
+    processed: Math.min(events.length, 100),
+    updatedCount,
+    actions: Array.from(new Set(actions)),
+  };
+}
+
+export function listFailedRecipientsForCampaign(
+  campaignId: string
+): Array<{ id: string; email: string; name: string; waveTag: string }> {
+  const rows = db
+    .prepare(
+      `SELECT DISTINCT subscriber_id, recipient_email, wave_tag
+       FROM newsletter_send_logs
+       WHERE campaign_id = ? AND status = 'failed'
+         AND subscriber_id NOT IN (
+           SELECT subscriber_id FROM newsletter_send_logs
+           WHERE campaign_id = ? AND status IN ('sent', 'delivered')
+         )
+       LIMIT 200`
+    )
+    .all(campaignId, campaignId) as Array<{ subscriber_id: string; recipient_email: string; wave_tag?: string }>;
+
+  const candidates = rows.map((r) => ({
+    id: String(r.subscriber_id),
+    email: String(r.recipient_email).trim().toLowerCase(),
+    waveTag: String(r.wave_tag ?? ''),
+  }));
+
+  if (candidates.length === 0) {
+    const dripRows = db
+      .prepare(
+        `SELECT dqi.subscriber_id, dqi.email, dqi.wave_key
+         FROM drip_queue_items dqi
+         INNER JOIN drip_campaigns dc ON dc.id = dqi.drip_id
+         WHERE dc.campaign_id = ? AND dqi.status = 'failed'
+         LIMIT 200`
+      )
+      .all(campaignId) as Array<{ subscriber_id: string; email: string; wave_key?: string }>;
+    for (const r of dripRows) {
+      candidates.push({
+        id: String(r.subscriber_id),
+        email: String(r.email).trim().toLowerCase(),
+        waveTag: String(r.wave_key ?? ''),
+      });
+    }
+  }
+
+  if (candidates.length === 0) return [];
+  const subs = listActiveSendableSubscribers('', candidates.map((c) => c.id));
+  const subById = new Map(subs.map((s) => [s.id, s]));
+  return candidates
+    .map((c) => {
+      const sub = subById.get(c.id);
+      if (!sub) return null;
+      return {
+        id: sub.id,
+        email: sub.email,
+        name: sub.name,
+        waveTag: c.waveTag || (sub.tags ?? []).find((t) => t.startsWith('wave-')) || '',
+      };
+    })
+    .filter((x): x is { id: string; email: string; name: string; waveTag: string } => Boolean(x));
+}
+
+export function applyCampaignRetryOutcome(
+  campaignId: string,
+  sentLogs: Array<{
+    campaignId: string;
+    subscriberId: string;
+    recipientEmail: string;
+    resendMessageId: string;
+    provider?: string;
+    waveTag?: string;
+    status: NewsletterSendLogRecord['status'];
+  }>,
+  providersUsed: EmailProviderId[],
+  errors: string[]
+): NewsletterCampaignRecord | null {
+  const existing = db
+    .prepare('SELECT * FROM newsletter_campaigns WHERE id = ?')
+    .get(campaignId) as Record<string, unknown> | undefined;
+  if (!existing) return null;
+
+  const succeededLogs = sentLogs.filter((l) => l.status === 'sent');
+  const succeededSubIds = Array.from(
+    new Set(succeededLogs.map((l) => l.subscriberId).filter(Boolean))
+  );
+
+  if (succeededSubIds.length > 0) {
+    const delStmt = db.prepare(
+      `DELETE FROM newsletter_send_logs WHERE campaign_id = ? AND subscriber_id = ? AND status = 'failed'`
+    );
+    const now = new Date().toISOString();
+    const updDrip = db.prepare(
+      `UPDATE drip_queue_items SET status = 'sent', error_message = '', sent_at = ?, updated_at = ?
+       WHERE subscriber_id = ? AND status = 'failed'
+         AND drip_id IN (SELECT id FROM drip_campaigns WHERE campaign_id = ?)`
+    );
+    for (const sid of succeededSubIds) {
+      delStmt.run(campaignId, sid);
+      updDrip.run(now, now, sid, campaignId);
+    }
+    recordSendLogsAndStats(succeededLogs);
+  }
+
+  const nextSent = Number(existing.sent_count ?? 0) + succeededSubIds.length;
+  const nextFailed = Math.max(0, Number(existing.failed_count ?? 0) - succeededSubIds.length);
+  const nextStatus: NewsletterCampaignRecord['status'] =
+    nextFailed === 0 && nextSent > 0 ? 'sent' : nextSent > 0 ? 'partial' : 'failed';
+  const prevProv = String(existing.provider ?? '');
+  const nextProv =
+    providersUsed.length > 1
+      ? 'multi'
+      : providersUsed.length === 1
+      ? prevProv && prevProv !== providersUsed[0] && prevProv !== 'multi'
+        ? 'multi'
+        : providersUsed[0]
+      : prevProv || 'resend';
+  const nextErr =
+    errors.length > 0
+      ? errors.join('; ').slice(0, 300)
+      : nextFailed === 0
+      ? ''
+      : String(existing.error_summary ?? '');
+
+  db.prepare(
+    `UPDATE newsletter_campaigns
+     SET sent_count = ?, failed_count = ?, status = ?, provider = ?, error_summary = ?
+     WHERE id = ?`
+  ).run(nextSent, nextFailed, nextStatus, nextProv, nextErr, campaignId);
+
+  return getNewsletterCampaignById(campaignId);
 }
 
 function mapDripCampaignRow(row: Record<string, unknown>): DripCampaignRecord {
@@ -2466,6 +2720,54 @@ export function updateDripCampaignConfig(
   ).run(nextWaveSize, nextInterval, nextRoute, now, dripId);
 
   return getDripCampaignById(dripId);
+}
+
+export function requeueFailedDripItems(
+  dripId: string
+): { requeuedCount: number; drip: DripCampaignRecord | null } {
+  const existing = getDripCampaignById(dripId);
+  if (!existing) return { requeuedCount: 0, drip: null };
+  const now = new Date().toISOString();
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const res = db
+      .prepare(
+        `UPDATE drip_queue_items
+         SET status = 'queued', error_message = 'Queued for retry', updated_at = ?
+         WHERE drip_id = ? AND status = 'failed'`
+      )
+      .run(now, dripId);
+    const requeuedCount = Number(res.changes ?? 0);
+    if (requeuedCount > 0) {
+      const countRows = db
+        .prepare('SELECT status, COUNT(*) as cnt FROM drip_queue_items WHERE drip_id = ? GROUP BY status')
+        .all(dripId) as Array<{ status: string; cnt: number }>;
+      const counts = new Map(countRows.map((r) => [String(r.status), Number(r.cnt)]));
+      const queuedCount = (counts.get('queued') ?? 0) + (counts.get('processing') ?? 0);
+      const sentCount = counts.get('sent') ?? 0;
+      const failedCount = counts.get('failed') ?? 0;
+      const skippedCount = counts.get('skipped') ?? 0;
+
+      db.prepare(
+        `UPDATE drip_campaigns
+         SET queued_count = ?, sent_count = ?, failed_count = ?, skipped_count = ?,
+             status = 'scheduled', next_run_at = ?, last_error = '', updated_at = ?
+         WHERE id = ?`
+      ).run(queuedCount, sentCount, failedCount, skippedCount, now, now, dripId);
+
+      if (existing.campaignId) {
+        db.prepare(
+          `UPDATE newsletter_campaigns SET failed_count = ?, status = 'sending' WHERE id = ?`
+        ).run(failedCount, existing.campaignId);
+      }
+    }
+    db.exec('COMMIT');
+    return { requeuedCount, drip: getDripCampaignById(dripId) };
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
 }
 
 // ============================================================================
