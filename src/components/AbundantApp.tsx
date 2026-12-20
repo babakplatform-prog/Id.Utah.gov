@@ -1260,6 +1260,7 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
             resendConfigured={resendConfigured}
             configuredProviders={configuredProviders}
             webhookConfigured={webhookConfigured}
+            d1QuotaExceeded={d1QuotaExceeded}
             adminAlertEmail={alertEmail}
             showStatusMessage={showStatusMessage}
             onRefreshDashboard={fetchAbundantWorkspace}

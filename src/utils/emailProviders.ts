@@ -138,6 +138,97 @@ export function buildMultiProviderQuotaStatus(
   };
 }
 
+export type QuotaThresholdSeverity = 'healthy' | 'warning' | 'critical' | 'exhausted';
+
+export interface DailyQuotaThresholdSummary {
+  route: EmailDispatchRoute;
+  routeLabel: string;
+  dailyLimit: number;
+  usedLast24h: number;
+  remainingLast24h: number;
+  percentUsed: number;
+  alertEmailsLast24h: number;
+  exceedsPlannedDispatch: boolean;
+  plannedDispatchCount: number;
+  severity: QuotaThresholdSeverity;
+  headline: string;
+  guidance: string;
+}
+
+export function evaluateDailyQuotaThreshold(
+  quotaStatus: ResendQuotaStatus | null | undefined,
+  route: EmailDispatchRoute = 'auto',
+  plannedDispatchCount = 0
+): DailyQuotaThresholdSummary {
+  const selectedDetail = route !== 'auto' ? quotaStatus?.providers?.[route] : undefined;
+  const dailyLimit = Math.max(
+    1,
+    selectedDetail ? selectedDetail.dailyLimit : Number(quotaStatus?.dailyLimit ?? 100) || 100
+  );
+  const usedLast24h = Math.max(
+    0,
+    selectedDetail ? selectedDetail.usedLast24h : Number(quotaStatus?.totalLast24h ?? 0) || 0
+  );
+  const remainingLast24h = Math.max(0, dailyLimit - usedLast24h);
+  const percentUsed = Math.min(100, Math.round((usedLast24h / dailyLimit) * 100));
+  const alertEmailsLast24h = Math.max(
+    0,
+    route === 'brevo' || route === 'mailjet'
+      ? 0
+      : Number(quotaStatus?.alertEmailsLast24h ?? 0) || 0
+  );
+  const safePlanned = Math.max(0, Math.floor(Number(plannedDispatchCount) || 0));
+  const exceedsPlannedDispatch = safePlanned > remainingLast24h;
+  const routeLabel =
+    route === 'auto'
+      ? 'Combined 24h Sending Quota'
+      : `${selectedDetail?.label ?? EMAIL_PROVIDER_META[route].label} 24h Quota`;
+
+  let severity: QuotaThresholdSeverity = 'healthy';
+  if (remainingLast24h === 0 || percentUsed >= 100) {
+    severity = 'exhausted';
+  } else if (percentUsed >= 90 || (dailyLimit >= 50 && remainingLast24h <= 15)) {
+    severity = 'critical';
+  } else if (percentUsed >= 75 || exceedsPlannedDispatch) {
+    severity = 'warning';
+  }
+
+  let headline = 'Nominal sending capacity';
+  let guidance = `${remainingLast24h.toLocaleString()} of ${dailyLimit.toLocaleString()} daily sends available across the rolling 24-hour window.`;
+
+  if (severity === 'exhausted') {
+    headline = 'Daily quota exhausted (100% used)';
+    guidance =
+      route !== 'auto'
+        ? `${EMAIL_PROVIDER_META[route].label} hit its ${dailyLimit}/day cap. Switch Sending Route to Auto Overflow or wait for the 24h rollover.`
+        : `All configured capacity (${dailyLimit.toLocaleString()}/day) is used. New dispatches pause cleanly until the 24h window rolls over.`;
+  } else if (severity === 'critical') {
+    headline = `Critical quota threshold (${percentUsed}% used)`;
+    guidance = `Only ${remainingLast24h.toLocaleString()} sends remain before hitting the ${dailyLimit.toLocaleString()}/day cap. Use Automated Batches or reduce wave size to prevent quota lockouts.`;
+  } else if (percentUsed >= 75) {
+    headline = `Approaching daily quota limit (${percentUsed}% used)`;
+    guidance = `${remainingLast24h.toLocaleString()} sends left today. Keep batch pacing conservative or schedule remaining recipients across staggered waves.`;
+  } else if (exceedsPlannedDispatch) {
+    headline = 'Planned batch exceeds remaining 24h headroom';
+    guidance = `Planned dispatch (${safePlanned.toLocaleString()}) exceeds today's ${remainingLast24h.toLocaleString()} remaining slots. Split into Automated Batches or wait for rollover.`;
+  }
+
+  return {
+    route,
+    routeLabel,
+    dailyLimit,
+    usedLast24h,
+    remainingLast24h,
+    percentUsed,
+    alertEmailsLast24h,
+    exceedsPlannedDispatch,
+    plannedDispatchCount: safePlanned,
+    severity,
+    headline,
+    guidance,
+  };
+}
+
 interface PreparedRecipientMessage {
   recipient: EmailRecipientTarget;
   unsubUrl: string;

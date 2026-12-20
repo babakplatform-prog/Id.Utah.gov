@@ -2444,6 +2444,13 @@ async function queryDnsRecords(
   }
 }
 
+app.get('/api/admin/newsletter/quota', (_req, res) => {
+  res.json({
+    resendQuota: getResendUsage24h(),
+    checkedAt: new Date().toISOString(),
+  });
+});
+
 app.post('/api/admin/newsletter/deliverability-check', async (req, res) => {
   const rawDomain = String(req.body?.domain ?? req.body?.fromEmail ?? '').trim();
   const domainCheck = validateEmailDomainName(rawDomain);

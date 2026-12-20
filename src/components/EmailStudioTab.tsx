@@ -32,6 +32,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { AnimatedCounter } from './AnimatedCounter';
+import { DailyQuotaMeter } from './DailyQuotaMeter';
 import { EmailPreviewModal } from './EmailPreviewModal';
 import { EmailWavePlanner } from './EmailWavePlanner';
 import { PreDispatchCheckPanel } from './PreDispatchCheckPanel';
@@ -127,6 +128,7 @@ interface EmailStudioTabProps {
   resendConfigured: boolean;
   configuredProviders?: EmailProviderId[];
   webhookConfigured?: boolean;
+  d1QuotaExceeded?: boolean;
   adminAlertEmail?: string;
   showStatusMessage: (text: string, tone?: 'success' | 'error' | 'info') => void;
   onRefreshDashboard: () => Promise<void>;
@@ -186,6 +188,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
   resendConfigured,
   configuredProviders: configuredProvidersProp,
   webhookConfigured = false,
+  d1QuotaExceeded = false,
   adminAlertEmail = '',
   showStatusMessage,
   onRefreshDashboard,
@@ -427,6 +430,76 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
   const [excludeFlaggedBeforeDispatch, setExcludeFlaggedBeforeDispatch] = useState(true);
   const [serverPreCheckReport, setServerPreCheckReport] = useState<PreDispatchCheckReport | null>(null);
 
+  // Real-time 24h quota meter state & lightweight 30s background polling
+  const [quotaLastSyncedAt, setQuotaLastSyncedAt] = useState<string | null>(() =>
+    resendQuota ? new Date().toISOString() : null
+  );
+  const [isRefreshingQuota, setIsRefreshingQuota] = useState(false);
+
+  useEffect(() => {
+    if (resendQuota) {
+      setQuotaLastSyncedAt(new Date().toISOString());
+    }
+  }, [resendQuota]);
+
+  const refreshLiveQuota = async () => {
+    if (!adminToken || d1QuotaExceeded || isRefreshingQuota) return;
+    setIsRefreshingQuota(true);
+    try {
+      const res = await authedFetch('/api/admin/newsletter/quota');
+      if (!res.ok) return;
+      const { ok, data } = await readApiJson<{
+        resendQuota?: ResendQuotaStatus;
+        checkedAt?: string;
+      }>(res);
+      if (ok && data.resendQuota) {
+        setResendQuota?.(data.resendQuota);
+        setQuotaLastSyncedAt(data.checkedAt || new Date().toISOString());
+      }
+    } catch {
+      // Keep cached quota reading on transient network interruption
+    } finally {
+      setIsRefreshingQuota(false);
+    }
+  };
+
+  useEffect(() => {
+    const quotaViewVisible =
+      activeSection === 'all' ||
+      activeSection === 'compose' ||
+      activeSection === 'deliverability';
+    if (!adminToken || !quotaViewVisible || d1QuotaExceeded) return;
+
+    let active = true;
+    const syncQuota = async () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      try {
+        const res = await authedFetch('/api/admin/newsletter/quota');
+        if (!res.ok || !active) return;
+        const { ok, data } = await readApiJson<{
+          resendQuota?: ResendQuotaStatus;
+          checkedAt?: string;
+        }>(res);
+        if (active && ok && data.resendQuota) {
+          setResendQuota?.(data.resendQuota);
+          setQuotaLastSyncedAt(data.checkedAt || new Date().toISOString());
+        }
+      } catch {
+        // Non-blocking background sync
+      }
+    };
+
+    void syncQuota();
+    const timer = window.setInterval(() => {
+      void syncQuota();
+    }, 30_000);
+
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [adminToken, activeSection, d1QuotaExceeded]);
+
   useEffect(() => {
     let active = true;
     const loadBlacklist = async () => {
@@ -600,14 +673,6 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
   const quotaDailyLimit = selectedProviderDetail
     ? selectedProviderDetail.dailyLimit
     : combinedDailyLimit;
-  const quotaUsed24h = selectedProviderDetail
-    ? selectedProviderDetail.usedLast24h
-    : resendQuota?.totalLast24h ?? 0;
-  const quotaRemaining24h = Math.max(0, quotaDailyLimit - quotaUsed24h);
-  const exceedsDailyFreeQuota =
-    deliveryMode === 'instant'
-      ? effectiveDispatchCount > quotaRemaining24h
-      : dripWaveSize > quotaRemaining24h;
 
   const dripScheduleSummary = useMemo(
     () =>
@@ -2990,89 +3055,27 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
               </div>
             </div>
 
-            {/* Multi-Provider 24h Quota Tracker */}
-            <div
-              className={`rounded-lg border px-3 py-2 text-[11px] space-y-2 ${
-                quotaRemaining24h === 0 || exceedsDailyFreeQuota
-                  ? 'border-amber-300 dark:border-amber-800/70 bg-amber-50/75 dark:bg-amber-950/35 text-amber-950 dark:text-amber-200'
-                  : 'border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50 text-slate-700 dark:text-slate-300'
-              }`}
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                  <span className="font-bold">
-                    {providerRoute === 'auto'
-                      ? 'Combined Daily Quota (24h):'
-                      : `${selectedProviderDetail?.label ?? providerRoute} Daily Quota (24h):`}
-                  </span>
-                  <span className="font-mono font-semibold tabular-nums">
-                    {quotaUsed24h.toLocaleString()} / {quotaDailyLimit} used
-                  </span>
-                  <span className="text-slate-500 dark:text-slate-400">·</span>
-                  <span
-                    className={`font-semibold tabular-nums ${
-                      quotaRemaining24h === 0
-                        ? 'text-red-700 dark:text-red-400'
-                        : 'text-emerald-700 dark:text-emerald-400'
-                    }`}
-                  >
-                    {quotaRemaining24h} remaining today
-                  </span>
-                </div>
-                {exceedsDailyFreeQuota && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      handleApplyAutomationPreset(combinedDailyLimit >= 500 ? 'multi_daily' : 'free_daily');
-                      setShowPacingPanel(true);
-                    }}
-                    className="px-2 py-0.5 rounded bg-[#0F2A44] text-white text-[10.5px] font-semibold hover:bg-[#163b5f] cursor-pointer whitespace-nowrap"
-                  >
-                    {combinedDailyLimit >= 500
-                      ? 'Use 500/Day Multi-Engine'
-                      : 'Switch to Safe 45/Day'}
-                  </button>
-                )}
-              </div>
-
-              {resendQuota?.providers && (
-                <div className="grid grid-cols-3 gap-2">
-                  {(['resend', 'brevo', 'mailjet'] as EmailProviderId[]).map((pid) => {
-                    const p = resendQuota.providers![pid];
-                    return (
-                      <div
-                        key={pid}
-                        className={`rounded border px-2 py-1 text-[10.5px] flex items-center justify-between gap-1 ${
-                          p.configured
-                            ? 'bg-white/90 dark:bg-[#0F1623] border-slate-200 dark:border-slate-700'
-                            : 'bg-slate-100/60 dark:bg-slate-900/40 border-dashed border-slate-300 dark:border-slate-800 text-slate-500 dark:text-slate-500'
-                        }`}
-                      >
-                        <span className="font-semibold truncate">{p.label}</span>
-                        <span className="font-mono tabular-nums shrink-0">
-                          {p.configured ? `${p.usedLast24h}/${p.dailyLimit}` : `0/${p.dailyLimit} off`}
-                        </span>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-
-              {resendQuota && resendQuota.alertEmailsLast24h > 0 && (
-                <p className="text-[10.5px] leading-snug text-amber-800 dark:text-amber-300">
-                  {resendQuota.alertEmailsLast24h} email{resendQuota.alertEmailsLast24h === 1 ? '' : 's'} in the past 24h came from Admin visitor email alerts (counted on Resend). Keep email alerts unchecked in Admin &rarr; Settings (use Browser Push &amp; Sound Alerts instead) to reserve all {quotaDailyLimit} emails/day for campaign sends.
-                </p>
-              )}
-              {quotaRemaining24h === 0 ? (
-                <p className="text-[10.5px] leading-snug font-medium text-red-700 dark:text-red-300">
-                  Daily {quotaDailyLimit}-email quota is full for the selected route. Wait for the 24h window to roll over before launching the next wave.
-                </p>
-              ) : exceedsDailyFreeQuota ? (
-                <p className="text-[10.5px] leading-snug">
-                  This dispatch needs more emails than the <strong>{quotaRemaining24h}</strong> remaining today ({quotaDailyLimit}/day active capacity). Pick a smaller daily batch (e.g., <strong>{combinedDailyLimit >= 500 ? '500/day multi-engine' : '45/day on Resend'}</strong>) or wait for the 24h window to roll over.
-                </p>
-              ) : null}
-            </div>
+            {/* Real-Time Multi-Provider 24h Quota Progress & Threshold Banner */}
+            <DailyQuotaMeter
+              variant="dispatch"
+              quotaStatus={resendQuota}
+              providerRoute={providerRoute}
+              plannedDispatchCount={
+                deliveryMode === 'instant' ? effectiveDispatchCount : dripWaveSize
+              }
+              deliveryMode={deliveryMode}
+              combinedDailyLimit={combinedDailyLimit}
+              lastUpdatedAt={quotaLastSyncedAt}
+              isRefreshing={isRefreshingQuota}
+              d1QuotaExceeded={d1QuotaExceeded}
+              onRefreshQuota={() => void refreshLiveQuota()}
+              onApplySafePreset={() => {
+                handleApplyAutomationPreset(
+                  combinedDailyLimit >= 500 ? 'multi_daily' : 'free_daily'
+                );
+                setShowPacingPanel(true);
+              }}
+            />
 
             {/* Collapsible Sender Identity & Pacing Summary Bar (shown when Advanced unlocked or subdomain needs attention) */}
             {(!cmsSafeMode || !subdomainCheck.ok) && (
@@ -3879,6 +3882,20 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
           {/* DELIVERABILITY & DNS PRE-FLIGHT CHECKER */}
           {showDeliverability && (
           <>
+          <DailyQuotaMeter
+            variant="deliverability"
+            quotaStatus={resendQuota}
+            providerRoute={providerRoute}
+            plannedDispatchCount={
+              deliveryMode === 'instant' ? effectiveDispatchCount : dripWaveSize
+            }
+            deliveryMode={deliveryMode}
+            combinedDailyLimit={combinedDailyLimit}
+            lastUpdatedAt={quotaLastSyncedAt}
+            isRefreshing={isRefreshingQuota}
+            d1QuotaExceeded={d1QuotaExceeded}
+            onRefreshQuota={() => void refreshLiveQuota()}
+          />
           <section className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>

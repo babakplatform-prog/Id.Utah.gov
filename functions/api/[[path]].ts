@@ -3386,6 +3386,15 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
     }
   }
 
+  // GET /api/admin/newsletter/quota (lightweight real-time 24h quota poll)
+  if (method === 'GET' && subPath === 'admin/newsletter/quota') {
+    const resendQuota = await getResendUsage24hD1(db, env);
+    return jsonResponse({
+      resendQuota,
+      checkedAt: new Date().toISOString(),
+    });
+  }
+
   // POST /api/admin/newsletter/deliverability-check
   if (method === 'POST' && subPath === 'admin/newsletter/deliverability-check') {
     const body = await readJsonBody(request);

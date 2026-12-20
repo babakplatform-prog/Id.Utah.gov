@@ -82,6 +82,7 @@ import {
   addSentLogsToQuotaStatus,
   buildMultiProviderQuotaStatus,
   dispatchWithProviderOverflow,
+  evaluateDailyQuotaThreshold,
   fetchWithRateLimitRetry,
   isQuotaErrorText,
   isTransientRateLimitOrUpstreamStatus,
@@ -1279,6 +1280,71 @@ test('addSentLogsToQuotaStatus updates remaining capacity across providers accur
   assert.equal(updated.providers?.resend.remainingLast24h, 0);
   assert.equal(updated.providers?.brevo.remainingLast24h, 289);
 });
+
+test('evaluateDailyQuotaThreshold classifies healthy, 75% warning, 90% critical, 100% exhausted, and route-specific usage', () => {
+  const env = {
+    resendApiKey: 're_1',
+    brevoApiKey: 'br_1',
+    mailjetApiKey: 'mj_pub',
+    mailjetSecretKey: 'mj_sec',
+  };
+
+  // Healthy combined capacity (<75%)
+  const healthyQuota = buildMultiProviderQuotaStatus({ resend: 20, brevo: 100, mailjet: 0 }, 0, env);
+  const healthy = evaluateDailyQuotaThreshold(healthyQuota, 'auto', 50);
+  assert.equal(healthy.severity, 'healthy');
+  assert.equal(healthy.dailyLimit, 600);
+  assert.equal(healthy.usedLast24h, 120);
+  assert.equal(healthy.remainingLast24h, 480);
+  assert.equal(healthy.percentUsed, 20);
+  assert.equal(healthy.exceedsPlannedDispatch, false);
+
+  // Healthy percentage, but planned batch exceeds remaining capacity -> escalates to warning
+  const overPlanned = evaluateDailyQuotaThreshold(healthyQuota, 'auto', 520);
+  assert.equal(overPlanned.severity, 'warning');
+  assert.equal(overPlanned.exceedsPlannedDispatch, true);
+
+  // 75%+ warning threshold (455 / 600 = 76%)
+  const warningQuota = buildMultiProviderQuotaStatus({ resend: 80, brevo: 250, mailjet: 120 }, 5, env);
+  const warning = evaluateDailyQuotaThreshold(warningQuota, 'auto', 45);
+  assert.equal(warning.severity, 'warning');
+  assert.equal(warning.percentUsed, 76);
+  assert.equal(warning.alertEmailsLast24h, 5);
+
+  // 90%+ critical threshold + route-specific Resend check (92 / 100 = 92%, alerts included)
+  const criticalResend = evaluateDailyQuotaThreshold(
+    buildMultiProviderQuotaStatus({ resend: 88, brevo: 10 }, 4, env),
+    'resend',
+    5
+  );
+  assert.equal(criticalResend.severity, 'critical');
+  assert.equal(criticalResend.percentUsed, 92);
+  assert.equal(criticalResend.remainingLast24h, 8);
+  assert.equal(criticalResend.alertEmailsLast24h, 4);
+
+  // Brevo route stays healthy and excludes Resend alert count
+  const brevoSingle = evaluateDailyQuotaThreshold(
+    buildMultiProviderQuotaStatus({ resend: 95, brevo: 60 }, 5, env),
+    'brevo',
+    50
+  );
+  assert.equal(brevoSingle.severity, 'healthy');
+  assert.equal(brevoSingle.dailyLimit, 300);
+  assert.equal(brevoSingle.usedLast24h, 60);
+  assert.equal(brevoSingle.alertEmailsLast24h, 0);
+
+  // 100% exhausted threshold
+  const exhausted = evaluateDailyQuotaThreshold(
+    buildMultiProviderQuotaStatus({ resend: 95, brevo: 300, mailjet: 200 }, 5, env),
+    'auto',
+    10
+  );
+  assert.equal(exhausted.severity, 'exhausted');
+  assert.equal(exhausted.percentUsed, 100);
+  assert.equal(exhausted.remainingLast24h, 0);
+  assert.equal(exhausted.exceedsPlannedDispatch, true);
+});
+
 
 
 
