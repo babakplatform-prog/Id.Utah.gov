@@ -510,6 +510,71 @@ export async function probeEmailProvidersHealth(
           detail: planInfo ? `Account plan: ${planInfo.trim()}` : 'Ready for balanced transactional sends.',
         };
       }
+      if (
+        resp.status === 403 &&
+        (raw.toLowerCase().includes('permission_denied') ||
+          raw.toLowerCase().includes('not authorized for resource'))
+      ) {
+        // Sending-only / scoped Brevo v3 keys authenticate cleanly (not 401) but restrict /v3/account.
+        // Try /v3/senders to read verified sender info; if that is also scope-restricted, report active sending-only key.
+        try {
+          const sendersResp = await fetch('https://api.brevo.com/v3/senders', {
+            method: 'GET',
+            headers: {
+              'api-key': creds.brevoApiKey,
+              Accept: 'application/json',
+            },
+            signal: AbortSignal.timeout(6000),
+          });
+          if (sendersResp.ok) {
+            const sJson = (await sendersResp.json().catch(() => ({}))) as {
+              senders?: Array<{ email?: string; active?: boolean }>;
+            };
+            const list = Array.isArray(sJson.senders) ? sJson.senders : [];
+            const activeSenders = list.filter((s) => s.active !== false);
+            return {
+              id: 'brevo',
+              label: meta.label,
+              configured: true,
+              ok: true,
+              httpStatus: sendersResp.status,
+              dailyLimit: meta.dailyLimit,
+              summary:
+                activeSenders.length > 0
+                  ? `Connected · ${activeSenders.length} active sender${activeSenders.length === 1 ? '' : 's'}`
+                  : 'Connected · Sending-only key active',
+              detail:
+                activeSenders.map((s) => s.email).filter(Boolean).slice(0, 3).join(', ') ||
+                'Key is authenticated and ready for transactional sends.',
+            };
+          }
+          if (sendersResp.status === 401) {
+            return {
+              id: 'brevo',
+              label: meta.label,
+              configured: true,
+              ok: false,
+              httpStatus: 401,
+              dailyLimit: meta.dailyLimit,
+              summary: 'Unauthorized (HTTP 401)',
+              detail: 'Verify BREVO_API_KEY (must be a v3 xkeysib- API key, not SMTP password).',
+            };
+          }
+        } catch {
+          // Fall through to sending-only confirmation below
+        }
+        return {
+          id: 'brevo',
+          label: meta.label,
+          configured: true,
+          ok: true,
+          httpStatus: resp.status,
+          dailyLimit: meta.dailyLimit,
+          summary: 'Connected · Sending-only key active',
+          detail:
+            'Your Brevo API key is valid for sending emails (account summary is restricted by key permissions).',
+        };
+      }
       return {
         id: 'brevo',
         label: meta.label,
@@ -517,7 +582,7 @@ export async function probeEmailProvidersHealth(
         ok: false,
         httpStatus: resp.status,
         dailyLimit: meta.dailyLimit,
-        summary: `Rejected (HTTP ${resp.status})`,
+        summary: resp.status === 401 ? 'Unauthorized (HTTP 401)' : `Rejected (HTTP ${resp.status})`,
         detail: extractApiErrorMessage(raw, 'Verify BREVO_API_KEY (must be a v3 xkeysib- API key, not SMTP password).'),
       };
     } catch (err) {

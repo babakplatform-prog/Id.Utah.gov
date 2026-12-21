@@ -94,6 +94,7 @@ import {
   parseOptionalPrimaryProvider,
   parsePreferredEmailRoute,
   parseRetryAfterMs,
+  probeEmailProvidersHealth,
   sanitizeProviderCredential,
 } from './emailProviders';
 import type {
@@ -1726,6 +1727,35 @@ test('dispatchWithProviderOverflow routes dedicated primaryProvider waves cleanl
     globalThis.fetch = originalFetch;
   }
 });
+
+test('probeEmailProvidersHealth recognizes Brevo 403 permission_denied on /v3/account as an active sending-only key', async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    if (url.includes('api.brevo.com/v3/account') || url.includes('api.brevo.com/v3/senders')) {
+      return new Response(
+        JSON.stringify({
+          code: 'permission_denied',
+          message: 'api key is not authorized for resource "account"',
+        }),
+        { status: 403, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response(JSON.stringify({}), { status: 401 });
+  }) as typeof fetch;
+
+  try {
+    const results = await probeEmailProvidersHealth({ brevoApiKey: 'xkeysib-sending-only-key' });
+    const brevo = results.find((p) => p.id === 'brevo');
+    assert.ok(brevo);
+    assert.equal(brevo.configured, true);
+    assert.equal(brevo.ok, true);
+    assert.ok(brevo.summary.includes('Connected'));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 
 
 

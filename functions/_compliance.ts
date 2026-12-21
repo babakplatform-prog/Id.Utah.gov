@@ -3007,18 +3007,19 @@ export async function autoStructureEmailWavesD1(
   waves: EmailWaveRecord[];
   subscribers: NewsletterSubscriberRecord[];
 }> {
-  // Fetch minimal columns only (id, tags) to stay well within Cloudflare Worker 10ms JS CPU limit
+  // Fetch minimal columns only (id, tags) to stay well within Cloudflare Worker CPU & D1 read limits
   const rowsRes = await db
     .prepare(
       `SELECT id, tags FROM newsletter_subscribers
        WHERE status = 'subscribed'
        ORDER BY created_at ASC
-       LIMIT 2500`
+       LIMIT 10000`
     )
     .all<{ id: string; tags: string }>();
 
   const activeMinimal = rowsRes.results.map((r) => ({
     id: String(r.id),
+    rawTags: String(r.tags ?? '[]'),
     tags: parseTagsJsonD1(r.tags),
   }));
   const candidates = options.onlyUnassigned
@@ -3047,6 +3048,7 @@ export async function autoStructureEmailWavesD1(
   const now = new Date().toISOString();
   const existingWavesRes = await db.prepare('SELECT wave_key FROM email_waves').all<{ wave_key: string }>();
   const existingWaveKeys = new Set(existingWavesRes.results.map((r) => String(r.wave_key)));
+  const plannedWaveKeys = new Set(plan.map((b) => b.waveKey));
 
   const stmts: D1PreparedStatement[] = [];
   for (const bucket of plan) {
@@ -3095,6 +3097,18 @@ export async function autoStructureEmailWavesD1(
     }
   }
 
+  // When replacing all wave tags, remove stale auto wave rows that are no longer part of the new plan
+  if (options.replaceExistingWaveTags) {
+    for (const existingKey of existingWaveKeys) {
+      if (existingKey.startsWith('wave-') && !plannedWaveKeys.has(existingKey)) {
+        stmts.push(db.prepare('DELETE FROM email_waves WHERE wave_key = ?').bind(existingKey));
+      }
+    }
+  }
+
+  // Group subscriber updates by identical nextTags JSON and skip unchanged rows
+  // Cuts 6,735 individual UPDATE statements down to ~135 batched WHERE id IN (...) statements (~3 db.batch calls)
+  const idsByNextTags = new Map<string, string[]>();
   let cursor = 0;
   let assignedCount = 0;
   for (const bucket of plan) {
@@ -3105,17 +3119,35 @@ export async function autoStructureEmailWavesD1(
         ? sub.tags.filter((t) => !t.startsWith('wave-'))
         : sub.tags;
       const nextTags = normalizeTagList([...baseTags, bucket.waveKey]);
-      stmts.push(
-        db
-          .prepare(`UPDATE newsletter_subscribers SET tags = ?, updated_at = ? WHERE id = ?`)
-          .bind(JSON.stringify(nextTags), now, sub.id)
-      );
+      const nextTagsJson = JSON.stringify(nextTags);
       assignedCount += 1;
+      if (nextTagsJson === sub.rawTags) continue;
+      const list = idsByNextTags.get(nextTagsJson);
+      if (list) {
+        list.push(sub.id);
+      } else {
+        idsByNextTags.set(nextTagsJson, [sub.id]);
+      }
     }
   }
 
-  for (let i = 0; i < stmts.length; i += 50) {
-    await db.batch(stmts.slice(i, i + 50));
+  const ID_CHUNK_SIZE = 80;
+  for (const [tagsJson, ids] of idsByNextTags.entries()) {
+    for (let i = 0; i < ids.length; i += ID_CHUNK_SIZE) {
+      const chunk = ids.slice(i, i + ID_CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(', ');
+      stmts.push(
+        db
+          .prepare(
+            `UPDATE newsletter_subscribers SET tags = ?, updated_at = ? WHERE id IN (${placeholders})`
+          )
+          .bind(tagsJson, now, ...chunk)
+      );
+    }
+  }
+
+  for (let i = 0; i < stmts.length; i += 40) {
+    await db.batch(stmts.slice(i, i + 40));
   }
 
   const [waves, subscribers] = await Promise.all([

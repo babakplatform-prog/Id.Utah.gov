@@ -257,8 +257,13 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
     if (routingMode !== 'rotate_per_wave') {
       return selectedWaves.map(() => undefined as EmailProviderId | undefined);
     }
-    return assignWaveRotationProviders(selectedWaves.length, configuredProviders, resendQuota);
-  }, [routingMode, selectedWaves.length, configuredProviders, resendQuota]);
+    const unhealthyIds = new Set(
+      (providerChecks ?? []).filter((p) => p.configured && !p.ok).map((p) => p.id)
+    );
+    const healthyConfigured = configuredProviders.filter((id) => !unhealthyIds.has(id));
+    const pool = healthyConfigured.length > 0 ? healthyConfigured : configuredProviders;
+    return assignWaveRotationProviders(selectedWaves.length, pool, resendQuota);
+  }, [routingMode, selectedWaves.length, configuredProviders, providerChecks, resendQuota]);
 
   const getWavePendingCount = (wave: EmailWaveRecord) => {
     const active = wave.activeCount || 0;
