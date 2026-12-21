@@ -1756,6 +1756,42 @@ test('probeEmailProvidersHealth recognizes Brevo 403 permission_denied on /v3/ac
   }
 });
 
+test('probeEmailProvidersHealth auto-recovers swapped Mailjet API/Secret keys and splits combined key:secret', async () => {
+  const split = normalizeProviderCredentials({
+    mailjetApiKey: 'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4:11223344556677889900aabbccddeeff',
+  });
+  assert.equal(split.mailjetApiKey, 'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4');
+  assert.equal(split.mailjetSecretKey, '11223344556677889900aabbccddeeff');
+
+  const originalFetch = globalThis.fetch;
+  const expectedGoodHeader = `Basic ${btoa('a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4:11223344556677889900aabbccddeeff')}`;
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    const headers = init?.headers as Record<string, string> | undefined;
+    if (headers?.Authorization === expectedGoodHeader) {
+      return new Response(
+        JSON.stringify({ Data: [{ Email: 'alerts@mail.departmentofworkforceservices.com.ng', Status: 'Active' }] }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response(JSON.stringify({ ErrorMessage: 'Unauthorized' }), { status: 401 });
+  }) as typeof fetch;
+
+  try {
+    // Pass keys intentionally SWAPPED:
+    const results = await probeEmailProvidersHealth({
+      mailjetApiKey: '11223344556677889900aabbccddeeff',
+      mailjetSecretKey: 'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4',
+    });
+    const mj = results.find((p) => p.id === 'mailjet');
+    assert.ok(mj);
+    assert.equal(mj.ok, true);
+    assert.ok(mj.summary.includes('auto-matched'));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+
 
 
 

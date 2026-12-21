@@ -76,10 +76,17 @@ export function sanitizeProviderCredential(raw?: string): string {
 }
 
 export function normalizeProviderCredentials(env: EmailProviderConfigMap) {
-  const resendApiKey = sanitizeProviderCredential(env.resendApiKey);
+  const resendApiKey = sanitizeProviderCredential(env.resendApiKey).replace(/^Bearer\s+/i, '');
   const brevoApiKey = sanitizeProviderCredential(env.brevoApiKey);
-  const mailjetApiKey = sanitizeProviderCredential(env.mailjetApiKey);
-  const mailjetSecretKey = sanitizeProviderCredential(env.mailjetSecretKey);
+  let mailjetApiKey = sanitizeProviderCredential(env.mailjetApiKey).replace(/^Basic\s+/i, '');
+  let mailjetSecretKey = sanitizeProviderCredential(env.mailjetSecretKey);
+
+  // If someone pasted "API_KEY:SECRET_KEY" into MAILJET_API_KEY, split it cleanly
+  if (mailjetApiKey.includes(':') && !mailjetSecretKey) {
+    const [pubPart, ...secParts] = mailjetApiKey.split(':');
+    mailjetApiKey = pubPart.trim();
+    mailjetSecretKey = secParts.join(':').trim();
+  }
   return {
     resendApiKey,
     brevoApiKey,
@@ -616,8 +623,8 @@ export async function probeEmailProvidersHealth(
         detail: 'Both MAILJET_API_KEY and MAILJET_SECRET_KEY are required for +200/day.',
       };
     }
-    try {
-      const basicAuth = `Basic ${btoa(`${creds.mailjetApiKey}:${creds.mailjetSecretKey}`)}`;
+    const fetchSenders = async (pubKey: string, secKey: string) => {
+      const basicAuth = `Basic ${btoa(`${pubKey}:${secKey}`)}`;
       const resp = await fetch('https://api.mailjet.com/v3/REST/sender', {
         method: 'GET',
         headers: {
@@ -627,6 +634,28 @@ export async function probeEmailProvidersHealth(
         signal: AbortSignal.timeout(7000),
       });
       const raw = await resp.text().catch(() => '');
+      return { resp, raw };
+    };
+
+    try {
+      let { resp, raw } = await fetchSenders(creds.mailjetApiKey, creds.mailjetSecretKey);
+      let usedSwappedOrder = false;
+
+      // Auto-recover if MAILJET_API_KEY and MAILJET_SECRET_KEY were accidentally swapped
+      if (
+        resp.status === 401 &&
+        creds.mailjetApiKey !== creds.mailjetSecretKey &&
+        creds.mailjetApiKey.length >= 24 &&
+        creds.mailjetSecretKey.length >= 24
+      ) {
+        const swapped = await fetchSenders(creds.mailjetSecretKey, creds.mailjetApiKey);
+        if (swapped.resp.ok) {
+          resp = swapped.resp;
+          raw = swapped.raw;
+          usedSwappedOrder = true;
+        }
+      }
+
       if (resp.ok) {
         const json = (() => {
           try {
@@ -648,14 +677,26 @@ export async function probeEmailProvidersHealth(
           dailyLimit: meta.dailyLimit,
           summary:
             active.length > 0
-              ? `Connected · ${active.length} active sender${active.length === 1 ? '' : 's'}`
-              : `Connected · ${senders.length} sender${senders.length === 1 ? '' : 's'} listed`,
-          detail:
-            active.map((s) => s.Email).filter(Boolean).slice(0, 3).join(', ') ||
-            'Verify your sending domain/address under Mailjet Sender & Domains if needed.',
+              ? `Connected · ${active.length} active sender${active.length === 1 ? '' : 's'}${usedSwappedOrder ? ' (auto-matched)' : ''}`
+              : `Connected · ${senders.length} sender${senders.length === 1 ? '' : 's'} listed${usedSwappedOrder ? ' (auto-matched)' : ''}`,
+          detail: usedSwappedOrder
+            ? 'Connected automatically (your API Key & Secret Key were swapped and matched automatically). Ready for sending.'
+            : active.map((s) => s.Email).filter(Boolean).slice(0, 3).join(', ') ||
+              'Verify your sending domain/address under Mailjet Sender & Domains if needed.',
         };
       }
       const isAuthErr = resp.status === 401 || resp.status === 403;
+      const sameKeyTwice = creds.mailjetApiKey === creds.mailjetSecretKey;
+      const pubLen = creds.mailjetApiKey.length;
+      const secLen = creds.mailjetSecretKey.length;
+      let authHint =
+        'Both keys are 32 chars, but Mailjet rejected this pair. Open Mailjet -> Account Settings -> API Key Management, regenerate/copy a fresh Secret Key into MAILJET_SECRET_KEY in Cloudflare Pages (Production + Preview), and click Retry deployment.';
+      if (sameKeyTwice) {
+        authHint =
+          'The exact same value was pasted into both MAILJET_API_KEY and MAILJET_SECRET_KEY. Paste your Secret Key into MAILJET_SECRET_KEY in Cloudflare Pages and redeploy.';
+      } else if (pubLen !== 32 || secLen !== 32) {
+        authHint = `Key length mismatch (MAILJET_API_KEY: ${pubLen} chars, MAILJET_SECRET_KEY: ${secLen} chars — Mailjet keys are 32 chars each). Re-copy both from Mailjet -> API Key Management into Cloudflare Pages and redeploy.`;
+      }
       return {
         id: 'mailjet',
         label: meta.label,
@@ -667,7 +708,7 @@ export async function probeEmailProvidersHealth(
           ? `Unauthorized (HTTP ${resp.status})`
           : `Rejected (HTTP ${resp.status})`,
         detail: isAuthErr
-          ? 'Open Mailjet -> Account Settings -> API Key Management. Confirm MAILJET_API_KEY is your Primary API Key and MAILJET_SECRET_KEY is your Secret Key (not swapped, no extra quotes). Resend & Brevo automatically cover Mailjet until updated.'
+          ? authHint
           : extractApiErrorMessage(raw, 'Verify both MAILJET_API_KEY and MAILJET_SECRET_KEY.'),
       };
     } catch (err) {
@@ -1399,7 +1440,10 @@ async function dispatchMailjetMessages(
   let providerUnavailable = false;
   const errors: string[] = [];
   const logs: MultiProviderSendLogItem[] = [];
-  const basicAuth = `Basic ${btoa(`${apiKey}:${secretKey}`)}`;
+  let activeBasicAuth = `Basic ${btoa(`${apiKey}:${secretKey}`)}`;
+  let triedSwappedAuth = false;
+  const canTrySwappedAuth =
+    apiKey !== secretKey && apiKey.length >= 24 && secretKey.length >= 24;
   const chunkDelayMs = resolveProviderChunkDelayMs('mailjet', options.delayMs);
   const mailjetQuotaMatcher = (status: number, bodyText: string) =>
     status === 402 ||
@@ -1412,47 +1456,62 @@ async function dispatchMailjetMessages(
         await sleepWithJitter(chunkDelayMs, 50);
       }
       const chunk = messages.slice(i, i + 50);
-      const attemptRes = await fetchWithRateLimitRetry(
-        () =>
-          fetch('https://api.mailjet.com/v3.1/send', {
-            method: 'POST',
-            headers: {
-              Authorization: basicAuth,
-              'Content-Type': 'application/json',
+      const sendChunkPayload = JSON.stringify({
+        Messages: chunk.map((m) => ({
+          From: {
+            Email: m.fromEmail,
+            Name: m.fromName,
+          },
+          ReplyTo: {
+            Email: m.replyTo,
+          },
+          To: [
+            {
+              Email: m.recipient.email,
+              ...(m.recipient.name ? { Name: m.recipient.name } : {}),
             },
-            body: JSON.stringify({
-              Messages: chunk.map((m) => ({
-                From: {
-                  Email: m.fromEmail,
-                  Name: m.fromName,
-                },
-                ReplyTo: {
-                  Email: m.replyTo,
-                },
-                To: [
-                  {
-                    Email: m.recipient.email,
-                    ...(m.recipient.name ? { Name: m.recipient.name } : {}),
-                  },
-                ],
-                Subject: m.resendPayload.subject,
-                TextPart: m.resendPayload.text,
-                HTMLPart: m.resendPayload.html,
-                Headers: {
-                  'List-Unsubscribe': `<${m.unsubUrl}>`,
-                  'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
-                },
-              })),
+          ],
+          Subject: m.resendPayload.subject,
+          TextPart: m.resendPayload.text,
+          HTMLPart: m.resendPayload.html,
+          Headers: {
+            'List-Unsubscribe': `<${m.unsubUrl}>`,
+            'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
+          },
+        })),
+      });
+
+      const runMailjetFetch = (authHeader: string) =>
+        fetchWithRateLimitRetry(
+          () =>
+            fetch('https://api.mailjet.com/v3.1/send', {
+              method: 'POST',
+              headers: {
+                Authorization: authHeader,
+                'Content-Type': 'application/json',
+              },
+              body: sendChunkPayload,
+              signal: AbortSignal.timeout(20000),
             }),
-            signal: AbortSignal.timeout(20000),
-          }),
-        {
-          providerLabel: 'Mailjet',
-          maxRetries: 2,
-          baseDelayMs: 650,
-          extraQuotaMatcher: mailjetQuotaMatcher,
+          {
+            providerLabel: 'Mailjet',
+            maxRetries: 2,
+            baseDelayMs: 650,
+            extraQuotaMatcher: mailjetQuotaMatcher,
+          }
+        );
+
+      let attemptRes = await runMailjetFetch(activeBasicAuth);
+      // Auto-recover on the first chunk if MAILJET_API_KEY and MAILJET_SECRET_KEY were swapped
+      if (attemptRes.resp?.status === 401 && !triedSwappedAuth && canTrySwappedAuth) {
+        triedSwappedAuth = true;
+        const swappedHeader = `Basic ${btoa(`${secretKey}:${apiKey}`)}`;
+        const swappedAttempt = await runMailjetFetch(swappedHeader);
+        if (swappedAttempt.resp?.ok) {
+          activeBasicAuth = swappedHeader;
+          attemptRes = swappedAttempt;
         }
-      );
+      }
 
       if (attemptRes.resp?.ok) {
         const json = (await attemptRes.resp.json().catch(() => ({}))) as {
