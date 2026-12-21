@@ -212,10 +212,14 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
   const [lastRunElapsedMs, setLastRunElapsedMs] = useState<number | null>(null);
   const [deliveryPopup, setDeliveryPopup] = useState<DeliveryPopupSummary | null>(null);
 
-  // Inline mailer health diagnostics
+  // Inline mailer health diagnostics & direct per-provider live delivery tests
   const [checkingKeys, setCheckingKeys] = useState(false);
   const [providerChecks, setProviderChecks] = useState<EmailProviderDiagnosticItem[] | null>(null);
   const [showKeyDetails, setShowKeyDetails] = useState(false);
+  const [testingProviderId, setTestingProviderId] = useState<EmailProviderId | null>(null);
+  const [providerLiveTests, setProviderLiveTests] = useState<
+    Partial<Record<EmailProviderId, { ok: boolean; text: string }>>
+  >({});
 
   useEffect(() => {
     try {
@@ -484,6 +488,79 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
       showStatusMessage('Network error sending standalone test.', 'error');
     } finally {
       setSendingStandaloneTest(false);
+    }
+  };
+
+  const handleSendDirectProviderTest = async (providerId: EmailProviderId) => {
+    const targetEmail = parsedPersonalMonitors.valid[0];
+    if (!targetEmail) {
+      setStep(1);
+      showStatusMessage(
+        `Enter your email in Personal Inbox Monitor below first to run a live ${PROVIDER_LABELS[providerId]} delivery test.`,
+        'info'
+      );
+      return;
+    }
+    setTestingProviderId(providerId);
+    try {
+      const res = await authedFetch('/api/admin/newsletter/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'test',
+          testEmail: targetEmail,
+          fromName: REQUIRED_FROM_NAME,
+          fromEmail: REQUIRED_FROM_EMAIL,
+          replyTo: REQUIRED_REPLY_TO_EMAIL,
+          subject: subject.trim(),
+          previewText: previewText.trim(),
+          bodyText: bodyText.trim(),
+          campaignType,
+          ctaLabel: ctaLabel.trim(),
+          ctaUrl: ctaUrl.trim(),
+          providerRoute: providerId,
+          delayMs: 200,
+        }),
+      });
+      const parsed = await readApiJson<{
+        sentCount?: number;
+        errors?: string[];
+        sampleDeliveries?: Array<{ email: string; provider: EmailProviderId; messageId: string }>;
+        resendQuota?: ResendQuotaStatus;
+        message?: string;
+        error?: string;
+      }>(res);
+      if (parsed.data.resendQuota) {
+        setResendQuota(parsed.data.resendQuota);
+      }
+      if (!parsed.ok || Number(parsed.data.sentCount ?? 0) === 0) {
+        const errText =
+          parsed.data.errors?.[0] ||
+          parsed.data.error ||
+          `${PROVIDER_LABELS[providerId]} rejected the live test send.`;
+        setProviderLiveTests((prev) => ({
+          ...prev,
+          [providerId]: { ok: false, text: errText },
+        }));
+        showStatusMessage(errText, 'error');
+        return;
+      }
+      const msgId = parsed.data.sampleDeliveries?.[0]?.messageId || '';
+      const okText = `Live API accepted → ${targetEmail}${msgId ? ` (ID: ${msgId.slice(0, 18)})` : ''}`;
+      setProviderLiveTests((prev) => ({
+        ...prev,
+        [providerId]: { ok: true, text: okText },
+      }));
+      showStatusMessage(`${PROVIDER_LABELS[providerId]}: ${okText}`, 'success');
+    } catch {
+      const netErr = `Network error running live ${PROVIDER_LABELS[providerId]} test.`;
+      setProviderLiveTests((prev) => ({
+        ...prev,
+        [providerId]: { ok: false, text: netErr },
+      }));
+      showStatusMessage(netErr, 'error');
+    } finally {
+      setTestingProviderId(null);
     }
   };
 
@@ -990,6 +1067,38 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
                   <p className="text-[11.5px] text-[#4B5563] dark:text-slate-300 leading-relaxed">
                     {item.detail}
                   </p>
+                  {item.configured && (
+                    <div className="pt-1.5 space-y-1.5">
+                      <button
+                        type="button"
+                        onClick={() => void handleSendDirectProviderTest(item.id)}
+                        disabled={testingProviderId !== null}
+                        className="inline-flex items-center justify-center gap-1.5 min-h-[34px] px-2.5 rounded-lg border border-[#D1D5DB] dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-[#F8FAFC] dark:hover:bg-slate-800 disabled:opacity-50 text-[11px] font-semibold text-[#111827] dark:text-slate-200 cursor-pointer w-full"
+                      >
+                        {testingProviderId === item.id ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <Send className="w-3 h-3 text-[#2563EB]" />
+                        )}
+                        <span>
+                          {testingProviderId === item.id
+                            ? `Testing ${item.label}…`
+                            : `Send Live ${item.label} Test`}
+                        </span>
+                      </button>
+                      {providerLiveTests[item.id] && (
+                        <div
+                          className={`text-[11px] font-medium leading-snug ${
+                            providerLiveTests[item.id]?.ok
+                              ? 'text-[#15803D] dark:text-emerald-400'
+                              : 'text-[#DC2626] dark:text-red-400'
+                          }`}
+                        >
+                          {providerLiveTests[item.id]?.text}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               ))}
             </div>
