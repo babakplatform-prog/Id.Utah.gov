@@ -3007,21 +3007,29 @@ export async function autoStructureEmailWavesD1(
   waves: EmailWaveRecord[];
   subscribers: NewsletterSubscriberRecord[];
 }> {
-  // Fetch minimal columns only (id, tags) to stay well within Cloudflare Worker CPU & D1 read limits
-  const rowsRes = await db
-    .prepare(
-      `SELECT id, tags FROM newsletter_subscribers
-       WHERE status = 'subscribed'
-       ORDER BY created_at ASC
-       LIMIT 10000`
-    )
-    .all<{ id: string; tags: string }>();
-
-  const activeMinimal = rowsRes.results.map((r) => ({
-    id: String(r.id),
-    rawTags: String(r.tags ?? '[]'),
-    tags: parseTagsJsonD1(r.tags),
-  }));
+  // Fetch minimal columns only (id, tags) in 2,500-row pages so ALL 6,735+ contacts are partitioned cleanly
+  const activeMinimal: Array<{ id: string; rawTags: string; tags: string[] }> = [];
+  const PAGE_SIZE = 2500;
+  for (let offset = 0; offset < 25000; offset += PAGE_SIZE) {
+    const pageRes = await db
+      .prepare(
+        `SELECT id, tags FROM newsletter_subscribers
+         WHERE status = 'subscribed'
+         ORDER BY created_at ASC
+         LIMIT ? OFFSET ?`
+      )
+      .bind(PAGE_SIZE, offset)
+      .all<{ id: string; tags: string }>();
+    if (!pageRes.results.length) break;
+    for (const r of pageRes.results) {
+      activeMinimal.push({
+        id: String(r.id),
+        rawTags: String(r.tags ?? '[]'),
+        tags: parseTagsJsonD1(r.tags),
+      });
+    }
+    if (pageRes.results.length < PAGE_SIZE) break;
+  }
   const candidates = options.onlyUnassigned
     ? activeMinimal.filter((s) => !s.tags.some((t) => t.startsWith('wave-')))
     : activeMinimal;

@@ -46,6 +46,7 @@ import {
   listNewsletterSendLogs,
   listNewsletterSubscribers,
   listNewsletterSubscribersPaginated,
+  listRecentPortalVisits,
   listSubscriberEmailsByIds,
   markAllRecordsExternalSynced,
   markSessionExternalSync,
@@ -1710,6 +1711,7 @@ app.get('/api/admin/newsletter', (req, res) => {
     dripCampaigns: listDripCampaigns(),
     emailWaves: listEmailWaves(),
     emailBlacklist: listEmailBlacklist(),
+    recentPortalVisits: listRecentPortalVisits(72, 250),
     resendConfigured: hasAnyEmailProviderConfigured(providerConfig),
     configuredProviders: getConfiguredEmailProviders(providerConfig),
     webhookConfigured: Boolean(process.env.RESEND_WEBHOOK_SECRET && process.env.RESEND_WEBHOOK_SECRET.trim()),
@@ -1978,8 +1980,13 @@ app.post('/api/admin/newsletter/waves/auto-structure', (req, res) => {
   const body = (req.body ?? {}) as Record<string, unknown>;
   const strategy =
     body.strategy === 'fixed_size' ? 'fixed_size' : 'progressive_warmup';
-  const fixedBatchSize = Math.min(1000, Math.max(10, Math.floor(Number(body.fixedBatchSize ?? 50) || 50)));
-  const includeAlreadyWaved = Boolean(body.includeAlreadyWaved);
+  const fixedBatchSize = Math.min(
+    1000,
+    Math.max(10, Math.floor(Number(body.fixedSize ?? body.fixedBatchSize ?? 50) || 50))
+  );
+  const includeAlreadyWaved = Boolean(
+    body.includeAlreadyWaved || body.replaceExistingWaveTags || body.onlyUnassigned === false
+  );
 
   const result = autoStructureEmailWaves({
     strategy,
@@ -3017,6 +3024,11 @@ app.post('/api/admin/newsletter/send', async (req, res) => {
   const reqBody = (req.body ?? {}) as Record<string, unknown>;
   const excludeFlagged = reqBody.excludeFlagged !== false;
   const skipAlreadySent = reqBody.skipAlreadySent === true;
+  const rawMaxRecipients = Number(reqBody.maxRecipients ?? 0);
+  const maxRecipients =
+    Number.isFinite(rawMaxRecipients) && rawMaxRecipients > 0
+      ? Math.min(500, Math.max(1, Math.floor(rawMaxRecipients)))
+      : 0;
   const primaryProvider = parseOptionalPrimaryProvider(reqBody.primaryProvider);
   const rawMonitorInput = Array.isArray(reqBody.monitorEmails)
     ? reqBody.monitorEmails.map(String).join(', ')
@@ -3082,7 +3094,10 @@ app.post('/api/admin/newsletter/send', async (req, res) => {
       return;
     }
 
-    recipients = filteredSubs.map((s) => ({
+    const cappedSubs =
+      maxRecipients > 0 ? filteredSubs.slice(0, maxRecipients) : filteredSubs;
+
+    recipients = cappedSubs.map((s) => ({
       id: s.id,
       email: s.email,
       name: s.name,

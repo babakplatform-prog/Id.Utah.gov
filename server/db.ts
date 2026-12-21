@@ -3344,6 +3344,33 @@ export function bulkSuppressSubscribers(
   };
 }
 
+export function listRecentPortalVisits(
+  hoursBack = 72,
+  limit = 250
+): Array<{ id: string; eventType: VisitorAlertRecord['eventType']; createdAt: string }> {
+  const safeHours = Math.min(168, Math.max(1, Math.floor(hoursBack)));
+  const safeLimit = Math.min(500, Math.max(1, Math.floor(limit)));
+  const sinceIso = new Date(Date.now() - safeHours * 60 * 60 * 1000).toISOString();
+  const rows = db
+    .prepare(
+      `SELECT id, event_type, created_at
+       FROM visitor_alerts
+       WHERE created_at >= ?
+       ORDER BY created_at DESC
+       LIMIT ?`
+    )
+    .all(sinceIso, safeLimit) as Array<{
+    id: string;
+    event_type: string;
+    created_at: string;
+  }>;
+  return rows.map((row) => ({
+    id: String(row.id),
+    eventType: String(row.event_type) as VisitorAlertRecord['eventType'],
+    createdAt: String(row.created_at),
+  }));
+}
+
 export function getAdminDashboardData(): {
   sessions: ClaimantSessionRecord[];
   verificationLogs: VerificationLogRecord[];

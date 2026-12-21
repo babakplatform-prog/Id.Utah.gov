@@ -38,6 +38,7 @@ import type {
   NewsletterCampaignRecord,
   NewsletterSendLogRecord,
   NewsletterSubscriberRecord,
+  PortalVisitSample,
   RegisteredAccountRecord,
   ResendQuotaStatus,
   SubscriberCountsSummary,
@@ -49,6 +50,7 @@ import {
   type AdminTokenUserClaim,
 } from '../utils/adminAuth';
 import { apiUrl, readApiJson } from '../utils/apiClient';
+import { SENDER_ONLY_MODE_STORAGE_KEY } from '../utils/waveAnalytics';
 import type { WorkspaceTheme } from '../utils/workspaceTheme';
 
 interface AbundantAppProps {
@@ -140,9 +142,25 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
   const [authSubmitting, setAuthSubmitting] = useState(false);
 
   const [activeSection, setActiveSection] = useState<AbundantViewSection>('quick');
+  const [senderOnlyMode, setSenderOnlyMode] = useState<boolean>(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const modeParam = (params.get('mode') || '').trim().toLowerCase();
+      if (modeParam === 'simple' || modeParam === 'sender' || params.get('simple') === '1') {
+        return true;
+      }
+      if (modeParam === 'full' || modeParam === 'admin') {
+        return false;
+      }
+      return window.localStorage.getItem(SENDER_ONLY_MODE_STORAGE_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
+  const [copiedSimpleLink, setCopiedSimpleLink] = useState(false);
   const [feedback, setFeedback] = useState<{
     id: number;
     text: string;
@@ -158,6 +176,7 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
   const [sendLogs, setSendLogs] = useState<NewsletterSendLogRecord[]>([]);
   const [dripCampaigns, setDripCampaigns] = useState<DripCampaignRecord[]>([]);
   const [emailWaves, setEmailWaves] = useState<EmailWaveRecord[]>([]);
+  const [recentPortalVisits, setRecentPortalVisits] = useState<PortalVisitSample[]>([]);
   const [sessions, setSessions] = useState<ClaimantSessionRecord[]>([]);
   const [accounts, setAccounts] = useState<RegisteredAccountRecord[]>([]);
   const [resendConfigured, setResendConfigured] = useState(false);
@@ -165,6 +184,32 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
   const [webhookConfigured, setWebhookConfigured] = useState(false);
   const [d1QuotaExceeded, setD1QuotaExceeded] = useState(false);
   const [alertEmail, setAlertEmail] = useState('');
+
+  // Persist workspace mode & automatically keep Simple Mode active for 'sender' role accounts
+  useEffect(() => {
+    if (currentUser?.role === 'sender') {
+      setSenderOnlyMode(true);
+    }
+  }, [currentUser?.role]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(SENDER_ONLY_MODE_STORAGE_KEY, senderOnlyMode ? '1' : '0');
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [senderOnlyMode]);
+
+  useEffect(() => {
+    if (
+      senderOnlyMode &&
+      activeSection !== 'quick' &&
+      activeSection !== 'waves' &&
+      activeSection !== 'history'
+    ) {
+      setActiveSection('quick');
+    }
+  }, [senderOnlyMode, activeSection]);
 
   const showStatusMessage = useCallback(
     (text: string, tone: 'success' | 'error' | 'info' = 'info') => {
@@ -257,6 +302,7 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
           sendLogs?: NewsletterSendLogRecord[];
           dripCampaigns?: DripCampaignRecord[];
           emailWaves?: EmailWaveRecord[];
+          recentPortalVisits?: PortalVisitSample[];
           resendConfigured?: boolean;
           configuredProviders?: EmailProviderId[];
           webhookConfigured?: boolean;
@@ -271,6 +317,9 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
           setSendLogs(parsed.data.sendLogs ?? []);
           setDripCampaigns(parsed.data.dripCampaigns ?? []);
           setEmailWaves(parsed.data.emailWaves ?? []);
+          if (Array.isArray(parsed.data.recentPortalVisits)) {
+            setRecentPortalVisits(parsed.data.recentPortalVisits);
+          }
           setResendConfigured(Boolean(parsed.data.resendConfigured));
           if (Array.isArray(parsed.data.configuredProviders)) {
             setConfiguredProviders(parsed.data.configuredProviders);
@@ -535,6 +584,38 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
     }
   };
 
+  const handleCopySimpleTeamLink = async () => {
+    const simpleUrl = `${window.location.origin}/sender?mode=simple`;
+    try {
+      await navigator.clipboard.writeText(simpleUrl);
+      setCopiedSimpleLink(true);
+      window.setTimeout(() => setCopiedSimpleLink(false), 2200);
+      showStatusMessage(
+        `Copied Simple Sender team link: ${simpleUrl} (hides technical settings automatically)`,
+        'success'
+      );
+    } catch {
+      showStatusMessage(`Simple Sender team link: ${simpleUrl}`, 'info');
+    }
+  };
+
+  const handleToggleWorkspaceMode = (nextSimple: boolean) => {
+    if (currentUser?.role === 'sender' && !nextSimple) {
+      showStatusMessage('Your account is assigned to Simple Sender Mode.', 'info');
+      return;
+    }
+    setSenderOnlyMode(nextSimple);
+    if (nextSimple) {
+      setActiveSection('quick');
+      showStatusMessage(
+        'Switched to Simple Sender Mode — technical settings are hidden for fast wave sending.',
+        'info'
+      );
+    } else {
+      showStatusMessage('Switched to Full Admin Mode — all mailer & audience tools visible.', 'info');
+    }
+  };
+
   const handleQuickExportCsv = useCallback(async () => {
     const totalKnown = subscriberCounts?.total ?? subscribers.length;
     if (totalKnown === 0 && subscribers.length === 0) {
@@ -611,7 +692,7 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
     );
   }
 
-  const navItems: Array<{
+  const allNavItems: Array<{
     key: AbundantViewSection;
     label: string;
     shortLabel: string;
@@ -619,6 +700,7 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
     tileBg: string;
     iconColor: string;
     count?: number;
+    senderVisible?: boolean;
   }> = [
     {
       key: 'quick',
@@ -627,6 +709,7 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
       icon: Send,
       tileBg: 'bg-[#EBF4FF] dark:bg-blue-950/60',
       iconColor: 'text-[#2563EB] dark:text-blue-400',
+      senderVisible: true,
     },
     {
       key: 'audience',
@@ -636,6 +719,7 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
       tileBg: 'bg-[#FFF5E8] dark:bg-amber-950/60',
       iconColor: 'text-[#D97706] dark:text-amber-400',
       count: activeSubscriberCount,
+      senderVisible: false,
     },
     {
       key: 'waves',
@@ -645,6 +729,7 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
       tileBg: 'bg-[#EAFBF2] dark:bg-emerald-950/60',
       iconColor: 'text-[#16A34A] dark:text-emerald-400',
       count: emailWaves.length,
+      senderVisible: true,
     },
     {
       key: 'history',
@@ -654,6 +739,7 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
       tileBg: 'bg-[#FDEEEF] dark:bg-rose-950/60',
       iconColor: 'text-[#DC2626] dark:text-rose-400',
       count: campaigns.length,
+      senderVisible: true,
     },
     {
       key: 'deliverability',
@@ -662,6 +748,7 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
       icon: ShieldCheck,
       tileBg: 'bg-[#E9F9FA] dark:bg-cyan-950/60',
       iconColor: 'text-[#0891B2] dark:text-cyan-400',
+      senderVisible: false,
     },
     {
       key: 'compose',
@@ -670,8 +757,13 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
       icon: LayoutGrid,
       tileBg: 'bg-[#F1F5F9] dark:bg-slate-800/80',
       iconColor: 'text-[#334155] dark:text-slate-300',
+      senderVisible: false,
     },
   ];
+
+  const navItems = senderOnlyMode
+    ? allNavItems.filter((item) => item.senderVisible)
+    : allNavItems;
 
   const selectSection = (key: AbundantViewSection) => {
     setActiveSection(key);
@@ -770,62 +862,120 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
               );
             })}
 
-            {/* Export CSV App Tile */}
-            <button
-              type="button"
-              onClick={() => {
-                setMobileNavOpen(false);
-                void handleQuickExportCsv();
-              }}
-              className="flex items-center gap-2.5 p-2 rounded-xl text-left hover:bg-[#F8FAFC] dark:hover:bg-slate-900/70 transition-colors cursor-pointer min-h-[52px]"
-            >
-              <div className="w-10 h-10 rounded-xl bg-[#ECFDF5] dark:bg-teal-950/60 flex items-center justify-center shrink-0">
-                <Download className="w-5 h-5 text-[#0D9488] dark:text-teal-400" />
-              </div>
-              <div className="min-w-0 flex-1">
-                <div className="text-xs font-semibold text-[#111827] dark:text-slate-100 truncate">
-                  Export CSV
-                </div>
-                <div className="text-[10.5px] text-[#6B7280] dark:text-slate-400 truncate">
-                  Backup list
-                </div>
-              </div>
-            </button>
+            {/* Export CSV & Admin Portal Tiles (hidden in Simple Sender Mode) */}
+            {!senderOnlyMode && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileNavOpen(false);
+                    void handleQuickExportCsv();
+                  }}
+                  className="flex items-center gap-2.5 p-2 rounded-xl text-left hover:bg-[#F8FAFC] dark:hover:bg-slate-900/70 transition-colors cursor-pointer min-h-[52px]"
+                >
+                  <div className="w-10 h-10 rounded-xl bg-[#ECFDF5] dark:bg-teal-950/60 flex items-center justify-center shrink-0">
+                    <Download className="w-5 h-5 text-[#0D9488] dark:text-teal-400" />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="text-xs font-semibold text-[#111827] dark:text-slate-100 truncate">
+                      Export CSV
+                    </div>
+                    <div className="text-[10.5px] text-[#6B7280] dark:text-slate-400 truncate">
+                      Backup list
+                    </div>
+                  </div>
+                </button>
 
-            {/* Admin Portal App Tile */}
-            <button
-              type="button"
-              onClick={() => {
-                setMobileNavOpen(false);
-                onOpenAdmin();
-              }}
-              className="flex items-center gap-2.5 p-2 rounded-xl text-left hover:bg-[#F8FAFC] dark:hover:bg-slate-900/70 transition-colors cursor-pointer min-h-[52px]"
-            >
-              <div className="w-10 h-10 rounded-xl bg-[#F3E8FF] dark:bg-purple-950/60 flex items-center justify-center shrink-0">
-                <ArrowUpRight className="w-5 h-5 text-[#7C3AED] dark:text-purple-400" />
-              </div>
-              <div className="min-w-0 flex-1">
-                <div className="text-xs font-semibold text-[#111827] dark:text-slate-100 truncate">
-                  Portal
-                </div>
-                <div className="text-[10.5px] text-[#6B7280] dark:text-slate-400 truncate tabular-nums">
-                  {activeVisitorsCount > 0 ? `${activeVisitorsCount} live` : 'Admin logs'}
-                </div>
-              </div>
-            </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileNavOpen(false);
+                    onOpenAdmin();
+                  }}
+                  className="flex items-center gap-2.5 p-2 rounded-xl text-left hover:bg-[#F8FAFC] dark:hover:bg-slate-900/70 transition-colors cursor-pointer min-h-[52px]"
+                >
+                  <div className="w-10 h-10 rounded-xl bg-[#F3E8FF] dark:bg-purple-950/60 flex items-center justify-center shrink-0">
+                    <ArrowUpRight className="w-5 h-5 text-[#7C3AED] dark:text-purple-400" />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="text-xs font-semibold text-[#111827] dark:text-slate-100 truncate">
+                      Portal
+                    </div>
+                    <div className="text-[10.5px] text-[#6B7280] dark:text-slate-400 truncate tabular-nums">
+                      {activeVisitorsCount > 0 ? `${activeVisitorsCount} live` : 'Admin logs'}
+                    </div>
+                  </div>
+                </button>
+              </>
+            )}
           </div>
         </div>
+
+        {/* Workspace Mode Switcher (Simple Sender vs Full Admin) */}
+        {currentUser?.role !== 'sender' && (
+          <div className="pt-4 border-t border-[#E5E7EB] dark:border-slate-800 space-y-2">
+            <div className="text-[11px] font-semibold uppercase tracking-wider text-[#6B7280] dark:text-slate-400">
+              Workspace Mode
+            </div>
+            <div
+              role="group"
+              aria-label="Workspace mode"
+              className="grid grid-cols-2 rounded-xl border border-[#E5E7EB] dark:border-slate-800 bg-[#F8FAFC] dark:bg-slate-900 p-0.5 text-xs"
+            >
+              <button
+                type="button"
+                onClick={() => handleToggleWorkspaceMode(true)}
+                className={`py-2 px-2 rounded-lg font-semibold transition-colors cursor-pointer ${
+                  senderOnlyMode
+                    ? 'bg-white dark:bg-slate-800 text-[#2563EB] dark:text-blue-400 shadow-2xs'
+                    : 'text-[#6B7280] dark:text-slate-400 hover:text-[#111827] dark:hover:text-white'
+                }`}
+              >
+                Simple Sender
+              </button>
+              <button
+                type="button"
+                onClick={() => handleToggleWorkspaceMode(false)}
+                className={`py-2 px-2 rounded-lg font-semibold transition-colors cursor-pointer ${
+                  !senderOnlyMode
+                    ? 'bg-white dark:bg-slate-800 text-[#111827] dark:text-white shadow-2xs'
+                    : 'text-[#6B7280] dark:text-slate-400 hover:text-[#111827] dark:hover:text-white'
+                }`}
+              >
+                Full Admin
+              </button>
+            </div>
+            <p className="text-[11px] text-[#6B7280] dark:text-slate-400 leading-snug">
+              {senderOnlyMode
+                ? 'Technical mailer & audience settings are hidden.'
+                : 'Showing all technical mailer keys, DNS, and CSV tools.'}
+            </p>
+          </div>
+        )}
 
         {/* Clean Bottom Utility Links (inspired by IMG_3741 bottom section) */}
         <div className="pt-4 border-t border-[#E5E7EB] dark:border-slate-800 space-y-1">
           <button
             type="button"
-            onClick={handleCopySenderLink}
-            className="w-full flex items-center gap-3 px-2 py-2.5 rounded-xl text-[13px] font-medium text-[#6D28D9] dark:text-violet-300 hover:bg-[#F8FAFC] dark:hover:bg-slate-900/70 transition-colors cursor-pointer"
+            onClick={handleCopySimpleTeamLink}
+            className="w-full flex items-center gap-3 px-2 py-2.5 rounded-xl text-[13px] font-medium text-[#2563EB] dark:text-blue-400 hover:bg-[#F8FAFC] dark:hover:bg-slate-900/70 transition-colors cursor-pointer"
           >
             <Copy className="w-4 h-4 shrink-0" />
-            <span>{copiedLink ? 'Sender link copied' : 'Copy sender link'}</span>
+            <span>
+              {copiedSimpleLink ? 'Simple team link copied' : 'Copy team link (Simple)'}
+            </span>
           </button>
+
+          {!senderOnlyMode && (
+            <button
+              type="button"
+              onClick={handleCopySenderLink}
+              className="w-full flex items-center gap-3 px-2 py-2.5 rounded-xl text-[13px] font-medium text-[#6D28D9] dark:text-violet-300 hover:bg-[#F8FAFC] dark:hover:bg-slate-900/70 transition-colors cursor-pointer"
+            >
+              <Copy className="w-4 h-4 shrink-0" />
+              <span>{copiedLink ? 'Full admin link copied' : 'Copy full admin link'}</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -935,7 +1085,7 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
                   /
                 </span>
                 <h1 className="text-sm font-medium text-[#6B7280] dark:text-slate-400 truncate hidden sm:block">
-                  {currentMeta.label}
+                  {senderOnlyMode ? `Simple Sender · ${currentMeta.label}` : currentMeta.label}
                 </h1>
               </div>
             </div>
@@ -1060,11 +1210,14 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
               setEmailWaves={setEmailWaves}
               campaigns={campaigns}
               setCampaigns={setCampaigns}
+              recentPortalVisits={recentPortalVisits}
               resendQuota={resendQuota}
               setResendQuota={setResendQuota}
               activeSubscriberCount={activeSubscriberCount}
               resendConfigured={resendConfigured}
               configuredProviders={configuredProviders}
+              soundEnabled={soundEnabled}
+              senderOnlyMode={senderOnlyMode}
               onAudienceRefreshed={(payload) => {
                 if (Array.isArray(payload.waves)) setEmailWaves(payload.waves);
                 if (Array.isArray(payload.subscribers)) setSubscribers(payload.subscribers);
@@ -1118,13 +1271,22 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
         aria-label="Abudant mobile navigation"
         className="lg:hidden fixed bottom-0 inset-x-0 z-40 bg-white/95 dark:bg-[#0D1320]/95 backdrop-blur-md border-t border-[#E5E7EB] dark:border-slate-800 pb-[env(safe-area-inset-bottom)] no-print"
       >
-        <div className="grid grid-cols-5 h-15 px-1">
-          {[
-            { key: 'quick' as const, label: 'Quick', icon: Send },
-            { key: 'audience' as const, label: 'Audience', icon: Users },
-            { key: 'waves' as const, label: 'Waves', icon: Layers },
-            { key: 'history' as const, label: 'Receipts', icon: History },
-          ].map((item) => {
+        <div
+          className={`grid h-15 px-1 ${senderOnlyMode ? 'grid-cols-4' : 'grid-cols-5'}`}
+        >
+          {(senderOnlyMode
+            ? [
+                { key: 'quick' as const, label: 'Quick', icon: Send },
+                { key: 'waves' as const, label: 'Waves', icon: Layers },
+                { key: 'history' as const, label: 'Receipts', icon: History },
+              ]
+            : [
+                { key: 'quick' as const, label: 'Quick', icon: Send },
+                { key: 'audience' as const, label: 'Audience', icon: Users },
+                { key: 'waves' as const, label: 'Waves', icon: Layers },
+                { key: 'history' as const, label: 'Receipts', icon: History },
+              ]
+          ).map((item) => {
             const Icon = item.icon;
             const active = activeSection === item.key;
             return (

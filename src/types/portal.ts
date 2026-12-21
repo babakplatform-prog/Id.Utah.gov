@@ -451,3 +451,10 @@ export interface AdminUserAccount {
   createdAt: string;
   lastLoginAt?: string;
 }
+
+export interface PortalVisitSample {
+  id: string;
+  eventType: VisitorAlertRecord['eventType'];
+  createdAt: string;
+}
+

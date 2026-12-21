@@ -32,6 +32,12 @@ import {
   validateVerificationCode,
 } from './portalLogic';
 import { createBlankBioData } from './demoDirectory';
+import {
+  buildWaveDeliveryScoreboard,
+  computeNextSetReminderState,
+  createDefaultReminderConfig,
+  formatPacingCountdown,
+} from './waveAnalytics';
 import { zipSync, strToU8 } from 'fflate';
 import { parseXlsxBufferToRows } from './xlsxReader';
 import {
@@ -1790,6 +1796,141 @@ test('probeEmailProvidersHealth auto-recovers swapped Mailjet API/Secret keys an
     globalThis.fetch = originalFetch;
   }
 });
+
+test('buildWaveDeliveryScoreboard pairs wave acceptance with portal visits within 3h without double-counting', () => {
+  const nowMs = Date.parse('2026-12-21T18:00:00.000Z');
+  const campaigns = [
+    {
+      id: 'cmp_wave_1',
+      fromName: 'Department of Workforce Services',
+      fromEmail: 'news@mail.departmentofworkforceservices.com.ng',
+      replyTo: 'hello@departmentofworkforceservices.com.ng',
+      subject: 'Benefit Status Update',
+      previewText: '',
+      bodyText: '',
+      physicalAddress: '',
+      audienceTag: 'wave-1',
+      recipientCount: 50,
+      sentCount: 50,
+      failedCount: 0,
+      provider: 'resend',
+      status: 'sent' as const,
+      errorSummary: '',
+      createdAt: '2026-12-21T12:00:00.000Z',
+    },
+    {
+      id: 'cmp_wave_2',
+      fromName: 'Department of Workforce Services',
+      fromEmail: 'news@mail.departmentofworkforceservices.com.ng',
+      replyTo: 'hello@departmentofworkforceservices.com.ng',
+      subject: 'Benefit Status Update',
+      previewText: '',
+      bodyText: '',
+      physicalAddress: '',
+      audienceTag: 'wave-2',
+      recipientCount: 50,
+      sentCount: 48,
+      failedCount: 2,
+      provider: 'brevo',
+      status: 'partial' as const,
+      errorSummary: '',
+      createdAt: '2026-12-21T14:00:00.000Z',
+    },
+  ];
+  const visits = [
+    // 30m after wave-1 -> attributed to wave-1
+    { id: 'v1', eventType: 'page_visit' as const, createdAt: '2026-12-21T12:30:00.000Z' },
+    // 15m after wave-2 (also within 3h of wave-1, must attribute ONLY to most recent wave-2)
+    { id: 'v2', eventType: 'page_visit' as const, createdAt: '2026-12-21T14:15:00.000Z' },
+    { id: 'v3', eventType: 'signin_attempt' as const, createdAt: '2026-12-21T14:20:00.000Z' },
+    // 4h after wave-2 -> outside 3h wave attribution window, still counted in 24h portal visits
+    { id: 'v4', eventType: 'page_visit' as const, createdAt: '2026-12-21T17:55:00.000Z' },
+  ];
+
+  const board = buildWaveDeliveryScoreboard(
+    campaigns,
+    visits,
+    {
+      sentLast24h: 150,
+      alertEmailsLast24h: 2,
+      totalLast24h: 152,
+      dailyLimit: 600,
+    },
+    nowMs
+  );
+
+  assert.equal(board.sentLast24h, 150);
+  assert.equal(board.setsOf150CompletedToday, 1);
+  assert.equal(board.portalVisitsLast24h, 4);
+  assert.equal(board.signInsLast24h, 1);
+  assert.equal(board.rows.length, 2);
+
+  // Newest first: wave-2 then wave-1
+  assert.equal(board.rows[0].waveTag, 'wave-2');
+  assert.equal(board.rows[0].portalVisitsAfterWave, 2);
+  assert.equal(board.rows[0].signInsAfterWave, 1);
+  assert.equal(board.rows[0].providerSummary, 'Brevo');
+
+  assert.equal(board.rows[1].waveTag, 'wave-1');
+  assert.equal(board.rows[1].portalVisitsAfterWave, 1);
+  assert.equal(board.rows[1].signInsAfterWave, 0);
+  assert.equal(board.rows[1].providerSummary, 'Resend');
+});
+
+test('computeNextSetReminderState handles idle, cooling countdown, and ready-to-fire transitions accurately', () => {
+  const idle = computeNextSetReminderState(createDefaultReminderConfig(), Date.now());
+  assert.equal(idle.phase, 'idle');
+  assert.equal(idle.shouldFireAlert, false);
+
+  const nowMs = Date.parse('2026-12-21T15:00:00.000Z');
+  const readyIso = '2026-12-21T16:30:00.000Z';
+  const cooling = computeNextSetReminderState(
+    {
+      nextReadyAtIso: readyIso,
+      cooldownHours: 3,
+      alertEnabled: true,
+      lastSetSentCount: 150,
+      lastSetCompletedAtIso: '2026-12-21T13:30:00.000Z',
+      firedForIso: null,
+    },
+    nowMs
+  );
+  assert.equal(cooling.phase, 'cooling');
+  assert.equal(cooling.countdownLabel, '1h 30m');
+  assert.equal(cooling.progressPercent, 50);
+  assert.equal(cooling.shouldFireAlert, false);
+
+  const readyFirstCheck = computeNextSetReminderState(
+    {
+      nextReadyAtIso: readyIso,
+      cooldownHours: 3,
+      alertEnabled: true,
+      lastSetSentCount: 150,
+      lastSetCompletedAtIso: '2026-12-21T13:30:00.000Z',
+      firedForIso: null,
+    },
+    Date.parse('2026-12-21T16:31:00.000Z')
+  );
+  assert.equal(readyFirstCheck.phase, 'ready');
+  assert.equal(readyFirstCheck.shouldFireAlert, true);
+
+  const readyAfterFired = computeNextSetReminderState(
+    {
+      nextReadyAtIso: readyIso,
+      cooldownHours: 3,
+      alertEnabled: true,
+      lastSetSentCount: 150,
+      lastSetCompletedAtIso: '2026-12-21T13:30:00.000Z',
+      firedForIso: readyIso,
+    },
+    Date.parse('2026-12-21T16:32:00.000Z')
+  );
+  assert.equal(readyAfterFired.phase, 'ready');
+  assert.equal(readyAfterFired.shouldFireAlert, false);
+  assert.equal(formatPacingCountdown(45_000), '45s');
+  assert.equal(formatPacingCountdown(125_000), '2m 05s');
+});
+
 
 
 

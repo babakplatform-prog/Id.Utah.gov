@@ -2625,6 +2625,7 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       dripCampaigns: [],
       emailWaves: [],
       emailBlacklist: [],
+      recentPortalVisits: [],
       ...baseMeta,
       d1QuotaExceeded: true,
     };
@@ -2634,6 +2635,7 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
     try {
       const limitParam = Math.min(500, Math.max(1, Number(url.searchParams.get('limit') || '500')));
       const offsetParam = Math.max(0, Number(url.searchParams.get('offset') || '0'));
+      const visitsSinceIso = new Date(Date.now() - 72 * 60 * 60 * 1000).toISOString();
       const [
         aggregates,
         resendQuota,
@@ -2641,6 +2643,7 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
         sendLogs,
         dripCampaigns,
         emailBlacklist,
+        recentVisitRows,
       ] = await Promise.all([
         getSubscriberAggregatesD1(db),
         getResendUsage24hD1(db, env),
@@ -2648,6 +2651,24 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
         listSendLogsD1(db, 150),
         listDripCampaignsD1(db),
         listEmailBlacklistD1(db, 500),
+        db
+          .prepare(
+            `SELECT id, event_type, created_at
+             FROM visitor_alerts
+             WHERE created_at >= ?
+             ORDER BY created_at DESC
+             LIMIT 250`
+          )
+          .bind(visitsSinceIso)
+          .all<{ id: string; event_type: string; created_at: string }>()
+          .then((r) =>
+            (r.results ?? []).map((row) => ({
+              id: String(row.id),
+              eventType: String(row.event_type),
+              createdAt: String(row.created_at),
+            }))
+          )
+          .catch(() => [] as Array<{ id: string; eventType: string; createdAt: string }>),
       ]);
       const [page, emailWaves] = await Promise.all([
         listSubscribersPaginatedD1(db, limitParam, offsetParam, undefined, aggregates.counts),
@@ -2670,6 +2691,7 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
         dripCampaigns,
         emailWaves,
         emailBlacklist,
+        recentPortalVisits: recentVisitRows,
         ...baseMeta,
       });
     } catch (err) {
@@ -2993,7 +3015,8 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
   if (method === 'POST' && subPath === 'admin/newsletter/waves/auto-structure') {
     const body = await readJsonBody(request);
     const strategy = body.strategy === 'fixed_size' ? 'fixed_size' : 'progressive_warmup';
-    const fixedSize = body.fixedSize !== undefined ? Number(body.fixedSize) : 50;
+    const rawFixed = body.fixedSize ?? body.fixedBatchSize;
+    const fixedSize = rawFixed !== undefined ? Number(rawFixed) : 50;
     const recommendedIntervalMinutes =
       body.recommendedIntervalMinutes !== undefined ? Number(body.recommendedIntervalMinutes) : 45;
     const onlyUnassigned = Boolean(body.onlyUnassigned);
@@ -3019,6 +3042,7 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       wavesCreated: result.wavesCreated,
       subscribersAssigned: result.subscribersAssigned,
       emailWaves: result.waves,
+      waves: result.waves,
       subscribers: result.subscribers,
       subscriberCounts: aggregates.counts,
       tagCounts: aggregates.tagCounts,
@@ -4017,6 +4041,11 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
 
     const excludeFlagged = body.excludeFlagged !== false;
     const skipAlreadySent = body.skipAlreadySent === true;
+    const rawMaxRecipients = Number(body.maxRecipients ?? 0);
+    const maxRecipients =
+      Number.isFinite(rawMaxRecipients) && rawMaxRecipients > 0
+        ? Math.min(500, Math.max(1, Math.floor(rawMaxRecipients)))
+        : 0;
     const primaryProvider = parseOptionalPrimaryProvider(body.primaryProvider);
     const rawMonitorInput = Array.isArray(body.monitorEmails)
       ? body.monitorEmails.map(String).join(', ')
@@ -4087,7 +4116,10 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
         });
       }
 
-      recipients = filteredSubs.map((s) => ({
+      const cappedSubs =
+        maxRecipients > 0 ? filteredSubs.slice(0, maxRecipients) : filteredSubs;
+
+      recipients = cappedSubs.map((s) => ({
         id: s.id,
         email: s.email,
         name: s.name,
