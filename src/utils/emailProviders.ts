@@ -87,6 +87,12 @@ export function normalizeProviderCredentials(env: EmailProviderConfigMap) {
     mailjetApiKey = pubPart.trim();
     mailjetSecretKey = secParts.join(':').trim();
   }
+  const cleanMailjetHex = (val: string) => {
+    const stripped = val.replace(/[\s-]+/g, '');
+    return /^[0-9a-f]{32}$/i.test(stripped) ? stripped : val;
+  };
+  mailjetApiKey = cleanMailjetHex(mailjetApiKey);
+  mailjetSecretKey = cleanMailjetHex(mailjetSecretKey);
   return {
     resendApiKey,
     brevoApiKey,
