@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Activity,
   AlertCircle,
   ArrowUpRight,
   BellOff,
@@ -12,13 +11,10 @@ import {
   Layers,
   LayoutGrid,
   Lock,
-  Mail,
   Menu,
-  Plus,
   RefreshCw,
   Send,
   ShieldCheck,
-  Upload,
   Users,
   Volume2,
   VolumeX,
@@ -26,8 +22,9 @@ import {
 } from 'lucide-react';
 import { AbundantBrandMark, ThemeToggleButton } from './AbundantBrandMark';
 import { EmailStudioTab, type AbundantWorkspaceSection } from './EmailStudioTab';
+import { QuickSenderView } from './QuickSenderView';
 import { OfflineIndicator, PWAInstallButton } from './PWAInstallButton';
-import { buildSubscribersCsv } from '../utils/portalLogic';
+import { buildSubscribersCsv, REQUIRED_FROM_EMAIL } from '../utils/portalLogic';
 import {
   WorkspaceAuthGate,
   type WorkspaceAuthStatus,
@@ -73,39 +70,46 @@ interface AbundantAppProps {
   onTestPushPopup: () => void;
 }
 
+type AbundantViewSection = 'quick' | AbundantWorkspaceSection;
+
 const SECTION_META: Record<
-  AbundantWorkspaceSection,
+  AbundantViewSection,
   { label: string; shortLabel: string; description: string }
 > = {
+  quick: {
+    label: 'Quick Send',
+    shortLabel: 'Quick Send',
+    description: 'Pick a template, choose 1–4 waves (50/wave), and send immediately.',
+  },
   all: {
     label: 'All-in-One Studio',
     shortLabel: 'All-in-One',
     description: 'View audience, composer, waves, deliverability, and logs together on one page.',
   },
   audience: {
-    label: 'Audience & Import',
+    label: 'Audience',
     shortLabel: 'Audience',
-    description: 'Import contacts, deduplicate lists, export filtered CSVs, and manage subscriber status.',
+    description: 'Import CSV contacts, remove duplicates, and manage active subscribers.',
   },
   compose: {
-    label: 'Compose & Send',
-    shortLabel: 'Compose',
-    description: 'Write your email, run the pre-dispatch spam & bounce risk check, preview, and send.',
+    label: 'Advanced Studio',
+    shortLabel: 'Advanced',
+    description: 'Full custom composer with spam check, HTML preview, and drip automation.',
   },
   waves: {
-    label: 'Waves & Automation',
+    label: 'Waves (50/wave)',
     shortLabel: 'Waves',
-    description: 'Permanent wave sectioning and scheduled multi-batch drip queues.',
+    description: 'Split contacts into 50-contact waves and manage batch automation.',
   },
   deliverability: {
-    label: 'Deliverability & DNS',
-    shortLabel: 'Deliverability',
-    description: 'Dedicated subdomain SPF, DKIM, DMARC, and compliance checklist.',
+    label: 'Mailer Keys & DNS',
+    shortLabel: 'Mailers',
+    description: 'Check Resend, Brevo, and Mailjet connections, quotas, and DNS setup.',
   },
   history: {
-    label: 'Campaigns & Logs',
-    shortLabel: 'History',
-    description: 'Sent campaign performance and per-recipient Resend delivery logs.',
+    label: 'Delivery Receipts',
+    shortLabel: 'Receipts',
+    description: 'Sent waves, per-mailer counts, and one-click retry for failed sends.',
   },
 };
 
@@ -135,7 +139,7 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
   const [authError, setAuthError] = useState<string | null>(null);
   const [authSubmitting, setAuthSubmitting] = useState(false);
 
-  const [activeSection, setActiveSection] = useState<AbundantWorkspaceSection>('compose');
+  const [activeSection, setActiveSection] = useState<AbundantViewSection>('quick');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
@@ -582,25 +586,9 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
     );
   }, [authedFetch, subscriberCounts?.total, subscribers, showStatusMessage]);
 
-  const handleJumpToTestSend = useCallback(() => {
-    setActiveSection('compose');
-    window.setTimeout(() => {
-      const testInput = document.getElementById('cmp-test-email') as HTMLInputElement | null;
-      if (testInput) {
-        testInput.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        testInput.focus();
-      }
-    }, 80);
-  }, []);
-
   const activeSubscriberCount = useMemo(
     () => subscriberCounts?.subscribed ?? subscribers.filter((s) => s.status === 'subscribed').length,
     [subscriberCounts, subscribers]
-  );
-
-  const activeDripCount = useMemo(
-    () => dripCampaigns.filter((d) => d.status === 'scheduled' || d.status === 'sending').length,
-    [dripCampaigns]
   );
 
   if (!adminToken) {
@@ -624,282 +612,329 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
   }
 
   const navItems: Array<{
-    key: AbundantWorkspaceSection;
+    key: AbundantViewSection;
     label: string;
     shortLabel: string;
     icon: React.FC<{ className?: string }>;
+    tileBg: string;
+    iconColor: string;
     count?: number;
   }> = [
-    { key: 'compose', label: 'Compose & Send', shortLabel: 'Compose', icon: Send },
+    {
+      key: 'quick',
+      label: 'Quick Send',
+      shortLabel: 'Quick Send',
+      icon: Send,
+      tileBg: 'bg-[#EBF4FF] dark:bg-blue-950/60',
+      iconColor: 'text-[#2563EB] dark:text-blue-400',
+    },
     {
       key: 'audience',
-      label: 'Audience & Import',
+      label: 'Audience',
       shortLabel: 'Audience',
       icon: Users,
+      tileBg: 'bg-[#FFF5E8] dark:bg-amber-950/60',
+      iconColor: 'text-[#D97706] dark:text-amber-400',
       count: activeSubscriberCount,
     },
     {
       key: 'waves',
-      label: 'Waves & Automation',
+      label: 'Waves (50/w)',
       shortLabel: 'Waves',
       icon: Layers,
+      tileBg: 'bg-[#EAFBF2] dark:bg-emerald-950/60',
+      iconColor: 'text-[#16A34A] dark:text-emerald-400',
       count: emailWaves.length,
     },
     {
-      key: 'deliverability',
-      label: 'Deliverability & DNS',
-      shortLabel: 'Deliverability',
-      icon: ShieldCheck,
+      key: 'history',
+      label: 'Receipts',
+      shortLabel: 'Receipts',
+      icon: History,
+      tileBg: 'bg-[#FDEEEF] dark:bg-rose-950/60',
+      iconColor: 'text-[#DC2626] dark:text-rose-400',
+      count: campaigns.length,
     },
     {
-      key: 'history',
-      label: 'Campaigns & Logs',
-      shortLabel: 'History',
-      icon: History,
-      count: campaigns.length,
+      key: 'deliverability',
+      label: 'Mailer Keys',
+      shortLabel: 'Mailers',
+      icon: ShieldCheck,
+      tileBg: 'bg-[#E9F9FA] dark:bg-cyan-950/60',
+      iconColor: 'text-[#0891B2] dark:text-cyan-400',
+    },
+    {
+      key: 'compose',
+      label: 'Advanced',
+      shortLabel: 'Advanced',
+      icon: LayoutGrid,
+      tileBg: 'bg-[#F1F5F9] dark:bg-slate-800/80',
+      iconColor: 'text-[#334155] dark:text-slate-300',
     },
   ];
 
-  const selectSection = (key: AbundantWorkspaceSection) => {
+  const selectSection = (key: AbundantViewSection) => {
     setActiveSection(key);
     setMobileNavOpen(false);
   };
 
   const currentMeta = SECTION_META[activeSection];
+  const displayName = currentUser?.fullName?.trim() || 'Abudant Sender';
+  const displayEmail = currentUser?.email?.trim() || REQUIRED_FROM_EMAIL;
+  const userInitials = displayName
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((part) => part[0]?.toUpperCase() || '')
+    .join('') || 'AB';
 
+  // Webmail-inspired crisp white Apps launcher panel (desktop sidebar + mobile drawer)
   const sidebarContent = (
-    <div className="flex flex-col h-full">
-      {/* Brand */}
-      <div className="h-14 px-4 flex items-center justify-between bg-gradient-to-r from-[#0E44E3] to-[#0931AD] text-white shrink-0">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <AbundantBrandMark size={28} className="ring-1 ring-white/25 rounded-[9px]" />
-          <span className="text-[15px] font-bold tracking-tight text-white whitespace-nowrap">
-            Abudant
-          </span>
+    <div className="flex flex-col h-full bg-white dark:bg-[#0D1320]">
+      {/* Profile Header (inspired by IMG_3741) */}
+      <div className="px-5 pt-5 pb-4 border-b border-[#E5E7EB] dark:border-slate-800 flex items-center justify-between gap-3 shrink-0">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="w-11 h-11 rounded-full bg-[#F3F4F6] dark:bg-slate-800 border border-[#D1D5DB] dark:border-slate-700 flex items-center justify-center text-sm font-bold text-[#374151] dark:text-slate-100 shrink-0">
+            {userInitials}
+          </div>
+          <div className="min-w-0">
+            <div className="text-sm font-bold text-[#111827] dark:text-white truncate">
+              {displayName}
+            </div>
+            <div className="text-xs text-[#6B7280] dark:text-slate-400 truncate">
+              {displayEmail}
+            </div>
+          </div>
         </div>
         <button
           type="button"
           onClick={() => setMobileNavOpen(false)}
-          aria-label="Close navigation menu"
-          className="lg:hidden p-1.5 rounded-lg text-blue-100 hover:bg-white/15 cursor-pointer"
+          aria-label="Close apps menu"
+          className="lg:hidden w-9 h-9 rounded-full bg-[#F3F4F6] dark:bg-slate-800 hover:bg-[#E5E7EB] dark:hover:bg-slate-700 flex items-center justify-center text-[#374151] dark:text-slate-200 cursor-pointer shrink-0"
         >
           <X className="w-4 h-4" />
         </button>
       </div>
 
-      {/* Navigation */}
-      <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-6">
-        <div className="space-y-1">
-          <div className="px-2.5 pb-1.5 text-[11px] font-semibold text-slate-400 dark:text-slate-500">
-            Workspace
+      {/* Apps 2-Column Grid with Soft Pastel Rounded-XL Icon Squares */}
+      <nav className="flex-1 overflow-y-auto px-5 py-5 space-y-6">
+        <div className="space-y-3">
+          <div className="flex items-center justify-between">
+            <h2 className="text-[15px] font-bold text-[#111827] dark:text-white tracking-tight">
+              Apps
+            </h2>
+            <span className="text-[11px] font-medium text-[#6B7280] dark:text-slate-400 tabular-nums">
+              {configuredProviders.length > 0
+                ? `${configuredProviders.length} mailer${configuredProviders.length === 1 ? '' : 's'}`
+                : 'No mailer'}
+            </span>
           </div>
-          {navItems.map((item) => {
-            const Icon = item.icon;
-            const active = activeSection === item.key;
-            return (
-              <button
-                key={item.key}
-                type="button"
-                onClick={() => selectSection(item.key)}
-                className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-[13px] font-medium transition-colors cursor-pointer ${
-                  active
-                    ? 'bg-blue-50 dark:bg-blue-950/60 text-[#0E44E3] dark:text-blue-200 font-semibold'
-                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100/80 dark:hover:bg-slate-800/60 hover:text-slate-900 dark:hover:text-white'
-                }`}
-              >
-                <span className="flex items-center gap-2.5 min-w-0">
-                  <Icon
-                    className={`w-4 h-4 shrink-0 ${
-                      active
-                        ? 'text-[#0E44E3] dark:text-blue-400'
-                        : 'text-slate-400 dark:text-slate-500'
-                    }`}
-                  />
-                  <span className="truncate">{item.label}</span>
-                </span>
-                {item.count !== undefined && (
-                  <span
-                    className={`text-[11px] font-mono tabular-nums shrink-0 ${
-                      active
-                        ? 'text-[#0E44E3] dark:text-blue-300 font-semibold'
-                        : 'text-slate-400 dark:text-slate-500'
-                    }`}
+
+          <div className="grid grid-cols-2 gap-x-2 gap-y-2.5">
+            {navItems.map((item) => {
+              const Icon = item.icon;
+              const active = activeSection === item.key;
+              return (
+                <button
+                  key={item.key}
+                  type="button"
+                  onClick={() => selectSection(item.key)}
+                  className={`flex items-center gap-2.5 p-2 rounded-xl text-left transition-colors cursor-pointer min-h-[52px] ${
+                    active
+                      ? 'bg-[#F3F7FF] dark:bg-blue-950/40 ring-1 ring-[#2563EB]/25'
+                      : 'hover:bg-[#F8FAFC] dark:hover:bg-slate-900/70'
+                  }`}
+                >
+                  <div
+                    className={`w-10 h-10 rounded-xl ${item.tileBg} flex items-center justify-center shrink-0`}
                   >
-                    {item.count.toLocaleString()}
-                  </span>
-                )}
-              </button>
-            );
-          })}
-          <div className="pt-2 mt-2 border-t border-slate-200/70 dark:border-slate-800/70">
+                    <Icon className={`w-5 h-5 ${item.iconColor}`} />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div
+                      className={`text-xs font-semibold truncate ${
+                        active
+                          ? 'text-[#1D4ED8] dark:text-blue-300'
+                          : 'text-[#111827] dark:text-slate-100'
+                      }`}
+                    >
+                      {item.shortLabel}
+                    </div>
+                    {item.count !== undefined && (
+                      <div className="text-[10.5px] font-mono text-[#6B7280] dark:text-slate-400 tabular-nums">
+                        {item.count.toLocaleString()}
+                      </div>
+                    )}
+                  </div>
+                </button>
+              );
+            })}
+
+            {/* Export CSV App Tile */}
             <button
               type="button"
-              onClick={() => selectSection('all')}
-              className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-[12.5px] font-medium transition-colors cursor-pointer ${
-                activeSection === 'all'
-                  ? 'bg-blue-50 dark:bg-blue-950/60 text-[#0E44E3] dark:text-blue-200 font-semibold'
-                  : 'text-slate-500 dark:text-slate-400 hover:bg-slate-100/80 dark:hover:bg-slate-800/60 hover:text-slate-900 dark:hover:text-white'
-              }`}
+              onClick={() => {
+                setMobileNavOpen(false);
+                void handleQuickExportCsv();
+              }}
+              className="flex items-center gap-2.5 p-2 rounded-xl text-left hover:bg-[#F8FAFC] dark:hover:bg-slate-900/70 transition-colors cursor-pointer min-h-[52px]"
             >
-              <span className="flex items-center gap-2.5 min-w-0">
-                <LayoutGrid
-                  className={`w-4 h-4 shrink-0 ${
-                    activeSection === 'all'
-                      ? 'text-[#0E44E3] dark:text-blue-400'
-                      : 'text-slate-400 dark:text-slate-500'
-                  }`}
-                />
-                <span className="truncate">All-in-One View</span>
-              </span>
+              <div className="w-10 h-10 rounded-xl bg-[#ECFDF5] dark:bg-teal-950/60 flex items-center justify-center shrink-0">
+                <Download className="w-5 h-5 text-[#0D9488] dark:text-teal-400" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="text-xs font-semibold text-[#111827] dark:text-slate-100 truncate">
+                  Export CSV
+                </div>
+                <div className="text-[10.5px] text-[#6B7280] dark:text-slate-400 truncate">
+                  Backup list
+                </div>
+              </div>
+            </button>
+
+            {/* Admin Portal App Tile */}
+            <button
+              type="button"
+              onClick={() => {
+                setMobileNavOpen(false);
+                onOpenAdmin();
+              }}
+              className="flex items-center gap-2.5 p-2 rounded-xl text-left hover:bg-[#F8FAFC] dark:hover:bg-slate-900/70 transition-colors cursor-pointer min-h-[52px]"
+            >
+              <div className="w-10 h-10 rounded-xl bg-[#F3E8FF] dark:bg-purple-950/60 flex items-center justify-center shrink-0">
+                <ArrowUpRight className="w-5 h-5 text-[#7C3AED] dark:text-purple-400" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="text-xs font-semibold text-[#111827] dark:text-slate-100 truncate">
+                  Portal
+                </div>
+                <div className="text-[10.5px] text-[#6B7280] dark:text-slate-400 truncate tabular-nums">
+                  {activeVisitorsCount > 0 ? `${activeVisitorsCount} live` : 'Admin logs'}
+                </div>
+              </div>
             </button>
           </div>
         </div>
 
-        {/* Live Telemetry Summary */}
-        <div className="px-2.5 pt-4 border-t border-slate-200/80 dark:border-slate-800/80 space-y-2.5">
-          <div className="text-[11px] font-semibold text-slate-400 dark:text-slate-500">
-            Delivery Pulse
-          </div>
-          <div className="space-y-1.5 text-xs">
-            <div className="flex items-center justify-between">
-              <span className="text-slate-500 dark:text-slate-400">Active Audience</span>
-              <span className="font-mono font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
-                {activeSubscriberCount.toLocaleString()}
-              </span>
-            </div>
-            <div className="flex items-center justify-between">
-              <span className="text-slate-500 dark:text-slate-400">Active Automations</span>
-              <span className="font-mono font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
-                {activeDripCount}
-              </span>
-            </div>
-            <div className="flex items-center justify-between">
-              <span className="text-slate-500 dark:text-slate-400">Live Visitors (3m)</span>
-              <span className="font-mono font-semibold text-[#10B981] tabular-nums">
-                {activeVisitorsCount}
-              </span>
-            </div>
-            <div className="flex items-center justify-between">
-              <span className="text-slate-500 dark:text-slate-400">Email Engine</span>
-              <span
-                className={`font-medium ${
-                  resendConfigured
-                    ? 'text-emerald-600 dark:text-emerald-400'
-                    : 'text-amber-600 dark:text-amber-400'
-                }`}
-              >
-                {resendConfigured
-                  ? configuredProviders.length > 1
-                    ? `${configuredProviders.length} Active`
-                    : 'Connected'
-                  : 'Setup Needed'}
-              </span>
-            </div>
-          </div>
+        {/* Clean Bottom Utility Links (inspired by IMG_3741 bottom section) */}
+        <div className="pt-4 border-t border-[#E5E7EB] dark:border-slate-800 space-y-1">
+          <button
+            type="button"
+            onClick={handleCopySenderLink}
+            className="w-full flex items-center gap-3 px-2 py-2.5 rounded-xl text-[13px] font-medium text-[#6D28D9] dark:text-violet-300 hover:bg-[#F8FAFC] dark:hover:bg-slate-900/70 transition-colors cursor-pointer"
+          >
+            <Copy className="w-4 h-4 shrink-0" />
+            <span>{copiedLink ? 'Sender link copied' : 'Copy sender link'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={async () => {
+              const res = await onTogglePushAlerts();
+              showStatusMessage(res.message, res.tone);
+            }}
+            className="w-full flex items-center gap-3 px-2 py-2.5 rounded-xl text-[13px] font-medium text-[#6D28D9] dark:text-violet-300 hover:bg-[#F8FAFC] dark:hover:bg-slate-900/70 transition-colors cursor-pointer"
+          >
+            {pushEnabled ? (
+              <BellRing className="w-4 h-4 shrink-0" />
+            ) : (
+              <BellOff className="w-4 h-4 shrink-0" />
+            )}
+            <span>{pushEnabled ? 'Push alerts active' : 'Enable push alerts'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onToggleSound}
+            className="w-full flex items-center gap-3 px-2 py-2.5 rounded-xl text-[13px] font-medium text-[#6D28D9] dark:text-violet-300 hover:bg-[#F8FAFC] dark:hover:bg-slate-900/70 transition-colors cursor-pointer"
+          >
+            {soundEnabled ? (
+              <Volume2 className="w-4 h-4 shrink-0" />
+            ) : (
+              <VolumeX className="w-4 h-4 shrink-0" />
+            )}
+            <span>{soundEnabled ? 'Sound alerts on' : 'Sound alerts muted'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onTestPushPopup}
+            className="w-full flex items-center gap-3 px-2 py-2.5 rounded-xl text-[13px] font-medium text-[#6D28D9] dark:text-violet-300 hover:bg-[#F8FAFC] dark:hover:bg-slate-900/70 transition-colors cursor-pointer"
+          >
+            <BellRing className="w-4 h-4 shrink-0" />
+            <span>Test notification popup</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setMobileNavOpen(false);
+              handleLock();
+            }}
+            className="w-full flex items-center gap-3 px-2 py-2.5 rounded-xl text-[13px] font-medium text-[#6D28D9] dark:text-violet-300 hover:bg-[#F8FAFC] dark:hover:bg-slate-900/70 transition-colors cursor-pointer"
+          >
+            <Lock className="w-4 h-4 shrink-0" />
+            <span>Lock workspace</span>
+          </button>
+        </div>
+
+        <div className="pt-2">
+          <PWAInstallButton variant="sidebar" />
         </div>
       </nav>
-
-      {/* Bottom App Switcher & PWA Install */}
-      <div className="p-3 border-t border-slate-200/80 dark:border-slate-800/80 space-y-2 shrink-0">
-        <PWAInstallButton variant="sidebar" />
-        {currentUser && (
-          <div className="px-2.5 py-1.5 rounded-xl bg-slate-50 dark:bg-slate-900/70 border border-slate-200/70 dark:border-slate-800/80">
-            <div className="text-[11.5px] font-semibold text-slate-800 dark:text-slate-100 truncate">
-              {currentUser.fullName || currentUser.email}
-            </div>
-            <div className="text-[10.5px] text-slate-500 dark:text-slate-400 truncate capitalize">
-              {currentUser.role} · {currentUser.email}
-            </div>
-          </div>
-        )}
-        <button
-          type="button"
-          onClick={handleCopySenderLink}
-          className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100/80 dark:bg-slate-800/70 hover:bg-slate-200/70 dark:hover:bg-slate-800 transition-colors cursor-pointer"
-        >
-          <span className="inline-flex items-center gap-2 truncate">
-            <Copy className="w-3.5 h-3.5 text-[#0E44E3] dark:text-blue-400 shrink-0" />
-            <span>{copiedLink ? 'Abudant Link Copied' : 'Copy Abudant Link'}</span>
-          </span>
-        </button>
-
-        <button
-          type="button"
-          onClick={onOpenAdmin}
-          className="w-full flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B101B] hover:border-[#0E44E3]/40 dark:hover:border-blue-700 transition-colors cursor-pointer text-left"
-        >
-          <div className="min-w-0">
-            <div className="text-xs font-semibold text-slate-900 dark:text-white truncate">
-              UTAH Admin Console
-            </div>
-            <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-              Live traffic &amp; database logs
-            </div>
-          </div>
-          <ArrowUpRight className="w-4 h-4 text-[#0E44E3] dark:text-blue-400 shrink-0" />
-        </button>
-      </div>
     </div>
   );
 
-  const greetingName = currentUser?.fullName?.split(' ')[0] || currentUser?.email?.split('@')[0] || 'Admin';
-  const setupTasksCompleted = [
-    resendConfigured,
-    activeSubscriberCount > 0,
-    emailWaves.length > 0,
-    campaigns.length > 0,
-    pushEnabled,
-  ].filter(Boolean).length;
-
   return (
-    <div className="min-h-screen overflow-x-hidden bg-[#F4F6FB] dark:bg-[#090D16] text-slate-900 dark:text-slate-100 font-admin-display flex transition-colors duration-200">
-      {/* Desktop Persistent Sidebar */}
-      <aside className="hidden lg:flex lg:flex-col lg:w-64 lg:fixed lg:inset-y-0 lg:left-0 bg-white dark:bg-[#0D1320] border-r border-slate-200/90 dark:border-slate-800/80 z-30 no-print">
+    <div className="min-h-screen overflow-x-hidden bg-[#F8FAFC] dark:bg-[#090D16] text-[#111827] dark:text-slate-100 font-admin-display flex transition-colors duration-200">
+      {/* Desktop Persistent Clean Sidebar */}
+      <aside className="hidden lg:flex lg:flex-col lg:w-72 lg:fixed lg:inset-y-0 lg:left-0 bg-white dark:bg-[#0D1320] border-r border-[#E5E7EB] dark:border-slate-800 z-30 no-print">
         {sidebarContent}
       </aside>
 
-      {/* Mobile Slide-Over Drawer */}
+      {/* Mobile Clean Webmail-Style Apps Drawer */}
       {mobileNavOpen && (
         <div
           className="fixed inset-0 z-50 lg:hidden flex no-print"
           role="dialog"
           aria-modal="true"
-          aria-label="Abudant navigation"
+          aria-label="Abudant Apps menu"
         >
           <div
-            className="fixed inset-0 bg-slate-950/60 backdrop-blur-[2px]"
+            className="fixed inset-0 bg-slate-950/50 backdrop-blur-[2px]"
             onClick={() => setMobileNavOpen(false)}
           />
-          <aside className="relative w-72 max-w-[85vw] bg-white dark:bg-[#0D1320] border-r border-slate-200 dark:border-slate-800 h-full shadow-2xl">
+          <aside className="relative w-[340px] max-w-[92vw] bg-white dark:bg-[#0D1320] border-r border-[#E5E7EB] dark:border-slate-800 h-full shadow-2xl">
             {sidebarContent}
           </aside>
         </div>
       )}
 
       {/* Main Content Area */}
-      <div className="flex-1 lg:pl-64 flex flex-col min-w-0">
+      <div className="flex-1 lg:pl-72 flex flex-col min-w-0">
         <OfflineIndicator />
-        {/* Cobalt Blue Top App Bar */}
-        <header className="sticky top-0 z-20 h-14 bg-gradient-to-r from-[#134DF0] via-[#0E44E3] to-[#0931AD] text-white shadow-sm no-print">
+
+        {/* Clean Crisp White Top App Bar */}
+        <header className="sticky top-0 z-20 h-14 bg-white/95 dark:bg-[#0D1320]/95 backdrop-blur-md border-b border-[#E5E7EB] dark:border-slate-800 no-print">
           <div className="h-full px-3.5 sm:px-6 flex items-center justify-between gap-2 sm:gap-4">
             <div className="flex items-center gap-2.5 min-w-0">
               <button
                 type="button"
                 onClick={() => setMobileNavOpen(true)}
-                aria-label="Open navigation menu"
-                className="lg:hidden inline-flex items-center justify-center w-9 h-9 rounded-xl bg-white/15 hover:bg-white/25 text-white cursor-pointer shrink-0"
+                aria-label="Open apps menu"
+                className="lg:hidden inline-flex items-center justify-center w-10 h-10 rounded-xl border border-[#E5E7EB] dark:border-slate-800 bg-[#F8FAFC] dark:bg-slate-900 hover:bg-[#F1F5F9] text-[#111827] dark:text-slate-100 cursor-pointer shrink-0"
               >
                 <Menu className="w-4 h-4" />
               </button>
-              <div className="flex items-center gap-2 text-xs sm:text-[13px] min-w-0">
-                <AbundantBrandMark size={24} className="lg:hidden ring-1 ring-white/30 rounded-md" />
-                <span className="font-bold text-white whitespace-nowrap shrink-0">
+              <div className="flex items-center gap-2 min-w-0">
+                <AbundantBrandMark size={26} className="rounded-lg shrink-0" />
+                <span className="font-bold text-sm text-[#111827] dark:text-white whitespace-nowrap shrink-0">
                   Abudant
                 </span>
-                <span className="text-blue-200/70 hidden sm:inline" aria-hidden="true">
+                <span className="text-[#D1D5DB] dark:text-slate-700 hidden sm:inline" aria-hidden="true">
                   /
                 </span>
-                <h1 className="font-medium text-blue-100 truncate hidden sm:block">
+                <h1 className="text-sm font-medium text-[#6B7280] dark:text-slate-400 truncate hidden sm:block">
                   {currentMeta.label}
                 </h1>
               </div>
@@ -910,64 +945,10 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
 
               <button
                 type="button"
-                onClick={onToggleSound}
-                aria-label={soundEnabled ? 'Mute visitor alert sound' : 'Enable visitor alert sound'}
-                title={soundEnabled ? 'Visitor sound alerts on' : 'Visitor sound alerts muted'}
-                className={`inline-flex items-center justify-center w-9 h-9 rounded-full border transition-colors cursor-pointer ${
-                  soundEnabled
-                    ? 'border-white/30 bg-white/15 text-white hover:bg-white/25'
-                    : 'border-white/15 bg-black/15 text-blue-200 hover:bg-white/15'
-                }`}
-              >
-                {soundEnabled ? (
-                  <Volume2 className="w-3.5 h-3.5 shrink-0" />
-                ) : (
-                  <VolumeX className="w-3.5 h-3.5 shrink-0" />
-                )}
-              </button>
-
-              <button
-                type="button"
-                onClick={async () => {
-                  const res = await onTogglePushAlerts();
-                  showStatusMessage(res.message, res.tone);
-                }}
-                title={
-                  pushEnabled
-                    ? 'Live visitor & session push pop-ups are active on this device'
-                    : 'Enable device push alerts for live visitor sessions'
-                }
-                className={`inline-flex items-center gap-1.5 h-9 px-2.5 sm:px-3 rounded-full border text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
-                  pushEnabled
-                    ? 'border-emerald-300/60 bg-emerald-500 text-white hover:bg-emerald-400'
-                    : 'border-white/30 bg-white/15 text-white hover:bg-white/25'
-                }`}
-              >
-                {pushEnabled ? (
-                  <BellRing className="w-3.5 h-3.5 shrink-0" />
-                ) : (
-                  <BellOff className="w-3.5 h-3.5 shrink-0" />
-                )}
-                <span className="hidden md:inline">
-                  {pushEnabled ? 'Push On' : 'Push Alerts'}
-                </span>
-              </button>
-
-              <button
-                type="button"
-                onClick={onTestPushPopup}
-                title="Test live push popup & audio chime"
-                className="hidden sm:inline-flex items-center gap-1.5 h-9 px-3 rounded-full border border-white/25 bg-white/10 hover:bg-white/20 text-xs font-semibold text-white transition-colors cursor-pointer whitespace-nowrap"
-              >
-                <span>Test Alert</span>
-              </button>
-
-              <button
-                type="button"
                 onClick={() => void fetchAbundantWorkspace()}
                 disabled={refreshing}
-                aria-label="Refresh centralized database"
-                className="inline-flex items-center gap-1.5 h-9 px-2.5 rounded-full border border-white/25 bg-white/10 hover:bg-white/20 text-xs font-medium text-white transition-colors cursor-pointer whitespace-nowrap"
+                aria-label="Sync database"
+                className="inline-flex items-center gap-1.5 h-9 px-3 rounded-xl border border-[#E5E7EB] dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-[#F8FAFC] dark:hover:bg-slate-800 text-xs font-semibold text-[#374151] dark:text-slate-200 transition-colors cursor-pointer whitespace-nowrap"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
                 <span className="hidden sm:inline">Sync</span>
@@ -978,7 +959,7 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
               <button
                 type="button"
                 onClick={handleLock}
-                className="inline-flex items-center gap-1.5 h-9 px-3 rounded-full bg-white text-[#0E44E3] text-xs font-bold hover:bg-blue-50 transition-colors cursor-pointer whitespace-nowrap shadow-xs"
+                className="inline-flex items-center gap-1.5 h-9 px-3 rounded-xl border border-[#E5E7EB] dark:border-slate-800 bg-[#F8FAFC] dark:bg-slate-900 hover:bg-[#F1F5F9] dark:hover:bg-slate-800 text-xs font-semibold text-[#111827] dark:text-slate-100 transition-colors cursor-pointer whitespace-nowrap"
               >
                 <Lock className="w-3.5 h-3.5" />
                 <span className="hidden sm:inline">Lock</span>
@@ -988,196 +969,56 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
         </header>
 
         {/* Workspace Viewport */}
-        <main className="flex-1 w-full max-w-[1440px] mx-auto px-3.5 sm:px-6 pt-4 pb-24 lg:py-6 space-y-5">
+        <main className="flex-1 w-full max-w-[1280px] mx-auto px-3.5 sm:px-6 pt-4 pb-24 lg:py-6 space-y-4">
           {d1QuotaExceeded && (
             <div className="rounded-2xl border border-amber-300/80 dark:border-amber-700/70 bg-amber-50/90 dark:bg-amber-950/35 px-4 py-3 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2.5 no-print">
               <AlertCircle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
               <div className="space-y-0.5 leading-relaxed">
-                <div className="font-semibold">D1-Lite Test Mode Active</div>
+                <div className="font-semibold">D1 Daily Read Limit Reached</div>
                 <p>
-                  Cloudflare D1 reached its daily read limit (automatically resets at midnight UTC).
-                  You can still edit email copy, run spam &amp; deliverability checks, and send live{' '}
-                  <strong>Resend inbox tests</strong> right now — database-backed audience lists and campaign history will resume automatically once D1 resets.
+                  Cloudflare D1 resets at midnight UTC. You can still send live inbox tests right
+                  now; database-backed waves will resume automatically after reset.
                 </p>
               </div>
             </div>
           )}
 
-          {/* Cobalt Blue Hero Greeting & Quick-Action Card (inspired by screenshot) */}
-          <section className="relative overflow-hidden rounded-3xl bg-gradient-to-br from-[#134DF0] via-[#0E44E3] to-[#0931AD] text-white p-5 sm:p-6 shadow-md no-print">
-            <div
-              className="pointer-events-none absolute -right-12 -top-12 w-56 h-56 rounded-full bg-white/10 blur-2xl"
-              aria-hidden="true"
-            />
-            <div className="relative flex flex-col md:flex-row md:items-center justify-between gap-4">
-              <div className="space-y-2 min-w-0">
-                <div className="inline-flex items-center gap-2 rounded-full bg-white/15 border border-white/20 px-3 py-1 text-xs font-semibold">
-                  <span className="w-2 h-2 rounded-full bg-[#F5A623]" />
-                  <span className="tabular-nums">
-                    {activeSubscriberCount.toLocaleString()} Active · {emailWaves.length} Waves ·{' '}
-                    {activeVisitorsCount > 0
-                      ? `${activeVisitorsCount} Live on Site`
-                      : `${campaigns.length} Sent`}
-                  </span>
-                </div>
-                <h2 className="text-xl sm:text-2xl font-bold tracking-tight">
-                  Hello {greetingName}, {currentMeta.label}
-                </h2>
-                <p className="text-xs sm:text-[13px] text-blue-100 max-w-2xl leading-relaxed">
-                  {currentMeta.description}
-                </p>
-                {/* Emerald progress bar like "Finish setting up" */}
-                <div className="pt-1 max-w-xs space-y-1">
-                  <div className="flex items-center justify-between text-[11px] text-blue-100/90 font-medium">
-                    <span>Studio Readiness</span>
-                    <span className="tabular-nums">{setupTasksCompleted} of 5 active</span>
-                  </div>
-                  <div className="h-1.5 rounded-full bg-white/20 overflow-hidden">
-                    <div
-                      className="h-full rounded-full bg-[#10B981] transition-all duration-300"
-                      style={{ width: `${Math.max(20, (setupTasksCompleted / 5) * 100)}%` }}
-                    />
-                  </div>
-                </div>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          {/* Simple Horizontal Section Switcher */}
+          <div
+            className="flex items-center gap-1.5 overflow-x-auto pb-1 no-print"
+            role="tablist"
+            aria-label="Abudant workspace views"
+          >
+            {navItems.map((item) => {
+              const Icon = item.icon;
+              const active = activeSection === item.key;
+              return (
                 <button
+                  key={item.key}
                   type="button"
-                  onClick={() => selectSection('compose')}
-                  className="inline-flex items-center justify-center gap-1.5 h-10 px-5 rounded-full bg-[#F5A623] hover:bg-[#E59614] text-slate-950 text-xs sm:text-[13px] font-bold shadow-sm transition-colors cursor-pointer whitespace-nowrap"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => selectSection(item.key)}
+                  className={`inline-flex items-center gap-1.5 min-h-[38px] px-3.5 rounded-xl text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer border ${
+                    active
+                      ? 'bg-[#111827] dark:bg-white text-white dark:text-[#111827] border-[#111827] dark:border-white'
+                      : 'bg-white dark:bg-[#0F1623] text-[#4B5563] dark:text-slate-300 border-[#E5E7EB] dark:border-slate-800 hover:bg-[#F8FAFC] dark:hover:bg-slate-900'
+                  }`}
                 >
-                  <Send className="w-3.5 h-3.5" />
-                  <span>Quick Compose</span>
+                  <Icon className="w-3.5 h-3.5 shrink-0" />
+                  <span>{item.shortLabel}</span>
+                  {item.count !== undefined && (
+                    <span
+                      className={`text-[11px] font-mono tabular-nums ${
+                        active ? 'opacity-80' : 'text-[#9CA3AF] dark:text-slate-500'
+                      }`}
+                    >
+                      {item.count.toLocaleString()}
+                    </span>
+                  )}
                 </button>
-                <button
-                  type="button"
-                  onClick={() => selectSection('waves')}
-                  className="inline-flex items-center justify-center gap-1.5 h-10 px-5 rounded-full bg-white hover:bg-blue-50 text-[#0E44E3] text-xs sm:text-[13px] font-bold shadow-sm transition-colors cursor-pointer whitespace-nowrap"
-                >
-                  <Layers className="w-3.5 h-3.5" />
-                  <span>View Waves</span>
-                </button>
-                <PWAInstallButton variant="hero" />
-              </div>
-            </div>
-          </section>
-
-          {/* 1-Tap Quick Section Tabs + Quick Admin CMS Workflow Strip */}
-          <div className="space-y-3 pb-1">
-            <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 no-print" role="tablist" aria-label="Abudant workspace sections">
-              {navItems.map((item) => {
-                const Icon = item.icon;
-                const active = activeSection === item.key;
-                return (
-                  <button
-                    key={item.key}
-                    type="button"
-                    role="tab"
-                    aria-selected={active}
-                    onClick={() => selectSection(item.key)}
-                    className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer border ${
-                      active
-                        ? 'bg-[#0E44E3] text-white border-[#0E44E3] shadow-xs'
-                        : 'bg-white dark:bg-[#0F1623] text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-800 hover:border-[#0E44E3]/40'
-                    }`}
-                  >
-                    <Icon className="w-3.5 h-3.5 shrink-0" />
-                    <span>{item.shortLabel}</span>
-                    {item.count !== undefined && (
-                      <span
-                        className={`text-[10.5px] font-mono tabular-nums ${
-                          active ? 'text-blue-100' : 'text-slate-400 dark:text-slate-500'
-                        }`}
-                      >
-                        {item.count.toLocaleString()}
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
-            </div>
-
-            {/* Quick Admin CMS Workflow Strip */}
-            <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 no-print">
-              <div className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-[#0F1623] px-3.5 py-2.5 flex items-center justify-between gap-2 shadow-2xs">
-                <div className="min-w-0">
-                  <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
-                    01. Audience CSV
-                  </div>
-                  <div className="text-xs font-bold text-slate-900 dark:text-slate-100 tabular-nums truncate">
-                    {activeSubscriberCount.toLocaleString()} active
-                  </div>
-                </div>
-                <div className="flex items-center gap-1 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => selectSection('audience')}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold bg-blue-50 dark:bg-blue-950/60 text-[#0E44E3] dark:text-blue-300 hover:bg-blue-100 transition-colors cursor-pointer whitespace-nowrap"
-                  >
-                    <Upload className="w-3 h-3 shrink-0" />
-                    <span>Import</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleQuickExportCsv}
-                    title="Export all subscribers as CSV"
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-semibold border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/70 transition-colors cursor-pointer whitespace-nowrap"
-                  >
-                    <Download className="w-3 h-3 shrink-0" />
-                    <span>CSV</span>
-                  </button>
-                </div>
-              </div>
-
-              <button
-                type="button"
-                onClick={() => selectSection('compose')}
-                className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-[#0F1623] hover:border-[#0E44E3]/40 px-3.5 py-2.5 flex items-center justify-between gap-2 text-left transition-colors cursor-pointer shadow-2xs"
-              >
-                <div className="min-w-0">
-                  <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
-                    02. Content &amp; Hygiene
-                  </div>
-                  <div className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
-                    Auto-bounce shield on
-                  </div>
-                </div>
-                <ShieldCheck className="w-4 h-4 text-[#10B981] shrink-0" />
-              </button>
-
-              <button
-                type="button"
-                onClick={handleJumpToTestSend}
-                className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-[#0F1623] hover:border-[#0E44E3]/40 px-3.5 py-2.5 flex items-center justify-between gap-2 text-left transition-colors cursor-pointer shadow-2xs"
-              >
-                <div className="min-w-0">
-                  <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
-                    03. Inbox Test
-                  </div>
-                  <div className="text-xs font-bold text-slate-900 dark:text-slate-100 truncate">
-                    Send test (1–5 emails)
-                  </div>
-                </div>
-                <Mail className="w-4 h-4 text-[#0E44E3] dark:text-blue-400 shrink-0" />
-              </button>
-
-              <button
-                type="button"
-                onClick={() => selectSection('history')}
-                className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-[#0F1623] hover:border-[#0E44E3]/40 px-3.5 py-2.5 flex items-center justify-between gap-2 text-left transition-colors cursor-pointer shadow-2xs"
-              >
-                <div className="min-w-0">
-                  <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
-                    04. Delivery Log
-                  </div>
-                  <div className="text-xs font-bold text-slate-900 dark:text-slate-100 tabular-nums truncate">
-                    {campaigns.length} sent · {resendConfigured ? 'Ready' : 'Check API key'}
-                  </div>
-                </div>
-                <Activity className="w-4 h-4 text-[#F5A623] shrink-0" />
-              </button>
-            </div>
+              );
+            })}
           </div>
 
           {feedback && (
@@ -1190,107 +1031,99 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
                   ? 'dispatch-banner-enter bg-red-50 dark:bg-red-950/50 border-red-200 dark:border-red-900/70 text-red-900 dark:text-red-200'
                   : feedback.tone === 'success'
                   ? 'dispatch-success-banner bg-emerald-50 dark:bg-emerald-950/50 border-emerald-300/90 dark:border-emerald-800/80 text-emerald-950 dark:text-emerald-100'
-                  : 'dispatch-banner-enter bg-slate-100 dark:bg-slate-800/80 border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200'
+                  : 'dispatch-banner-enter bg-white dark:bg-slate-900 border-[#E5E7EB] dark:border-slate-700 text-[#111827] dark:text-slate-200'
               }`}
             >
-              <div className="flex items-center gap-3 min-w-0">
-                {feedback.tone === 'success' ? (
-                  <span
-                    className="relative inline-flex items-center justify-center w-7 h-7 shrink-0"
-                    aria-hidden="true"
-                  >
-                    <span className="dispatch-pulse-ring absolute inset-0 rounded-full bg-emerald-400/50 dark:bg-emerald-500/40 pointer-events-none" />
-                    <span className="dispatch-check-badge relative inline-flex items-center justify-center w-7 h-7 rounded-full bg-emerald-600 dark:bg-emerald-500 text-white shadow-xs">
-                      <svg
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        className="w-4 h-4"
-                        stroke="currentColor"
-                        strokeWidth={2.75}
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                      >
-                        <path className="dispatch-check-path" d="M5 13l4.5 4.5L19 7.5" />
-                      </svg>
-                    </span>
-                  </span>
-                ) : feedback.tone === 'error' ? (
-                  <AlertCircle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0" aria-hidden="true" />
+              <div className="flex items-center gap-2.5 min-w-0">
+                {feedback.tone === 'error' ? (
+                  <AlertCircle className="w-4 h-4 text-[#DC2626] dark:text-red-400 shrink-0" />
                 ) : (
-                  <Info className="w-4 h-4 text-slate-500 dark:text-slate-400 shrink-0" aria-hidden="true" />
+                  <Info className="w-4 h-4 text-[#16A34A] dark:text-emerald-400 shrink-0" />
                 )}
                 <span className="font-medium leading-snug">{feedback.text}</span>
               </div>
               <button
                 type="button"
                 onClick={() => setFeedback(null)}
-                className="text-[11.5px] font-semibold underline shrink-0 cursor-pointer whitespace-nowrap"
+                className="text-xs font-semibold underline shrink-0 cursor-pointer whitespace-nowrap"
               >
                 Dismiss
               </button>
             </div>
           )}
 
-          {/* Core Abundant Engine */}
-          <EmailStudioTab
-            adminToken={adminToken}
-            onUnauthorized={() =>
-              lockSession('Session locked or expired. Enter your workspace access code.')
-            }
-            onCopySenderLink={handleCopySenderLink}
-            activeSection={activeSection}
-            onRequestSectionChange={setActiveSection}
-            subscribers={subscribers}
-            setSubscribers={setSubscribers}
-            subscriberCounts={subscriberCounts}
-            setSubscriberCounts={setSubscriberCounts}
-            tagCounts={tagCounts}
-            setTagCounts={setTagCounts}
-            resendQuota={resendQuota}
-            setResendQuota={setResendQuota}
-            campaigns={campaigns}
-            setCampaigns={setCampaigns}
-            dripCampaigns={dripCampaigns}
-            setDripCampaigns={setDripCampaigns}
-            emailWaves={emailWaves}
-            setEmailWaves={setEmailWaves}
-            sendLogs={sendLogs}
-            sessions={sessions}
-            accounts={accounts}
-            resendConfigured={resendConfigured}
-            configuredProviders={configuredProviders}
-            webhookConfigured={webhookConfigured}
-            d1QuotaExceeded={d1QuotaExceeded}
-            adminAlertEmail={alertEmail}
-            showStatusMessage={showStatusMessage}
-            onRefreshDashboard={fetchAbundantWorkspace}
-          />
+          {/* Default Simple Non-Developer Quick Sender OR Full Studio Tabs */}
+          {activeSection === 'quick' ? (
+            <QuickSenderView
+              authedFetch={authedFetch}
+              emailWaves={emailWaves}
+              setEmailWaves={setEmailWaves}
+              campaigns={campaigns}
+              setCampaigns={setCampaigns}
+              resendQuota={resendQuota}
+              setResendQuota={setResendQuota}
+              activeSubscriberCount={activeSubscriberCount}
+              resendConfigured={resendConfigured}
+              configuredProviders={configuredProviders}
+              onAudienceRefreshed={(payload) => {
+                if (Array.isArray(payload.waves)) setEmailWaves(payload.waves);
+                if (Array.isArray(payload.subscribers)) setSubscribers(payload.subscribers);
+                if (payload.subscriberCounts) setSubscriberCounts(payload.subscriberCounts);
+                if (Array.isArray(payload.tagCounts)) setTagCounts(payload.tagCounts);
+              }}
+              onRefreshWorkspace={() => fetchAbundantWorkspace(false)}
+              onOpenSection={(target) => selectSection(target)}
+              showStatusMessage={showStatusMessage}
+            />
+          ) : (
+            <EmailStudioTab
+              adminToken={adminToken}
+              onUnauthorized={() =>
+                lockSession('Session locked or expired. Enter your workspace access code.')
+              }
+              onCopySenderLink={handleCopySenderLink}
+              activeSection={activeSection}
+              onRequestSectionChange={(sec) => setActiveSection(sec)}
+              subscribers={subscribers}
+              setSubscribers={setSubscribers}
+              subscriberCounts={subscriberCounts}
+              setSubscriberCounts={setSubscriberCounts}
+              tagCounts={tagCounts}
+              setTagCounts={setTagCounts}
+              resendQuota={resendQuota}
+              setResendQuota={setResendQuota}
+              campaigns={campaigns}
+              setCampaigns={setCampaigns}
+              dripCampaigns={dripCampaigns}
+              setDripCampaigns={setDripCampaigns}
+              emailWaves={emailWaves}
+              setEmailWaves={setEmailWaves}
+              sendLogs={sendLogs}
+              sessions={sessions}
+              accounts={accounts}
+              resendConfigured={resendConfigured}
+              configuredProviders={configuredProviders}
+              webhookConfigured={webhookConfigured}
+              d1QuotaExceeded={d1QuotaExceeded}
+              adminAlertEmail={alertEmail}
+              showStatusMessage={showStatusMessage}
+              onRefreshDashboard={fetchAbundantWorkspace}
+            />
+          )}
         </main>
       </div>
 
-      {/* Mobile Cobalt Floating + Action Button */}
-      {activeSection !== 'compose' && (
-        <button
-          type="button"
-          onClick={() => selectSection('compose')}
-          aria-label="Quick Compose Email"
-          className="lg:hidden fixed right-4 bottom-20 z-30 w-12 h-12 rounded-full bg-[#0E44E3] hover:bg-[#0931AD] text-white shadow-lg flex items-center justify-center transition-transform active:scale-95 cursor-pointer no-print"
-        >
-          <Plus className="w-5 h-5" />
-        </button>
-      )}
-
-      {/* Mobile Sticky Bottom App Navigation Bar */}
+      {/* Mobile Sticky Bottom Tab Bar (Compact <= 15% combined viewport height) */}
       <nav
-        aria-label="Abudant mobile bottom navigation"
-        className="lg:hidden fixed bottom-0 inset-x-0 z-40 bg-white/95 dark:bg-[#0D1320]/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 pb-[env(safe-area-inset-bottom)] no-print"
+        aria-label="Abudant mobile navigation"
+        className="lg:hidden fixed bottom-0 inset-x-0 z-40 bg-white/95 dark:bg-[#0D1320]/95 backdrop-blur-md border-t border-[#E5E7EB] dark:border-slate-800 pb-[env(safe-area-inset-bottom)] no-print"
       >
-        <div className="grid grid-cols-5 h-16 px-1">
+        <div className="grid grid-cols-5 h-15 px-1">
           {[
-            { key: 'compose' as const, label: 'Compose', icon: Send },
+            { key: 'quick' as const, label: 'Quick', icon: Send },
             { key: 'audience' as const, label: 'Audience', icon: Users },
             { key: 'waves' as const, label: 'Waves', icon: Layers },
-            { key: 'history' as const, label: 'Logs', icon: History },
+            { key: 'history' as const, label: 'Receipts', icon: History },
           ].map((item) => {
             const Icon = item.icon;
             const active = activeSection === item.key;
@@ -1299,10 +1132,10 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
                 key={item.key}
                 type="button"
                 onClick={() => selectSection(item.key)}
-                className={`flex flex-col items-center justify-center gap-1 text-[11px] font-semibold transition-colors cursor-pointer ${
+                className={`flex flex-col items-center justify-center gap-0.5 text-[10.5px] font-semibold transition-colors cursor-pointer min-h-[44px] ${
                   active
-                    ? 'text-[#0E44E3] dark:text-blue-400'
-                    : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                    ? 'text-[#2563EB] dark:text-blue-400'
+                    : 'text-[#6B7280] dark:text-slate-400 hover:text-[#111827] dark:hover:text-slate-200'
                 }`}
               >
                 <Icon className={`w-4 h-4 ${active ? 'stroke-[2.4]' : ''}`} />
@@ -1312,11 +1145,11 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
           })}
           <button
             type="button"
-            onClick={onOpenAdmin}
-            className="flex flex-col items-center justify-center gap-1 text-[11px] font-semibold text-slate-500 dark:text-slate-400 hover:text-[#0E44E3] dark:hover:text-blue-400 transition-colors cursor-pointer"
+            onClick={() => setMobileNavOpen(true)}
+            className="flex flex-col items-center justify-center gap-0.5 text-[10.5px] font-semibold text-[#6B7280] dark:text-slate-400 hover:text-[#2563EB] dark:hover:text-blue-400 transition-colors cursor-pointer min-h-[44px]"
           >
-            <ShieldCheck className="w-4 h-4" />
-            <span className="truncate">Admin</span>
+            <LayoutGrid className="w-4 h-4" />
+            <span className="truncate">Apps</span>
           </button>
         </div>
       </nav>

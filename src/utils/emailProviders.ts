@@ -41,9 +41,12 @@ export interface ProviderBatchDispatchResult {
   sentCount: number;
   failedCount: number;
   dailyQuotaExceeded?: boolean;
+  authFailed?: boolean;
+  providerUnavailable?: boolean;
   errors: string[];
   logs: MultiProviderSendLogItem[];
   providersUsed: EmailProviderId[];
+  providerCounts?: Partial<Record<EmailProviderId, number>>;
 }
 
 export const EMAIL_PROVIDER_ORDER: EmailProviderId[] = ['resend', 'brevo', 'mailjet'];
@@ -57,11 +60,26 @@ export const EMAIL_PROVIDER_META: Record<
   mailjet: { id: 'mailjet', label: 'Mailjet', dailyLimit: 200 },
 };
 
+export function sanitizeProviderCredential(raw?: string): string {
+  let cleaned = String(raw ?? '')
+    .replace(/[\r\n\t\u200B-\u200D\uFEFF]/g, '')
+    .trim();
+  if (
+    cleaned.length >= 2 &&
+    ((cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+      (cleaned.startsWith("'") && cleaned.endsWith("'")) ||
+      (cleaned.startsWith('`') && cleaned.endsWith('`')))
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  return cleaned;
+}
+
 export function normalizeProviderCredentials(env: EmailProviderConfigMap) {
-  const resendApiKey = (env.resendApiKey || '').trim();
-  const brevoApiKey = (env.brevoApiKey || '').trim();
-  const mailjetApiKey = (env.mailjetApiKey || '').trim();
-  const mailjetSecretKey = (env.mailjetSecretKey || '').trim();
+  const resendApiKey = sanitizeProviderCredential(env.resendApiKey);
+  const brevoApiKey = sanitizeProviderCredential(env.brevoApiKey);
+  const mailjetApiKey = sanitizeProviderCredential(env.mailjetApiKey);
+  const mailjetSecretKey = sanitizeProviderCredential(env.mailjetSecretKey);
   return {
     resendApiKey,
     brevoApiKey,
@@ -94,6 +112,57 @@ export function parsePreferredEmailRoute(raw: unknown): EmailDispatchRoute {
     return cleaned;
   }
   return 'auto';
+}
+
+export function parseOptionalPrimaryProvider(raw: unknown): EmailProviderId | undefined {
+  const cleaned = String(raw ?? '').trim().toLowerCase();
+  if (cleaned === 'resend' || cleaned === 'brevo' || cleaned === 'mailjet') {
+    return cleaned;
+  }
+  return undefined;
+}
+
+export const WAVE_ROTATION_ORDER: EmailProviderId[] = ['resend', 'mailjet', 'brevo'];
+
+/**
+ * Assigns a dedicated primary mailer per wave in the preferred Resend -> Mailjet -> Brevo
+ * sequence (cycling across healthy configured providers with remaining 24h headroom).
+ */
+export function assignWaveRotationProviders(
+  waveCount: number,
+  configuredProviders: EmailProviderId[],
+  quotaStatus?: ResendQuotaStatus | null
+): Array<EmailProviderId | undefined> {
+  const ordered = WAVE_ROTATION_ORDER.filter((id) => configuredProviders.includes(id));
+  if (ordered.length === 0 || waveCount <= 0) {
+    return Array.from({ length: Math.max(0, waveCount) }, () => undefined);
+  }
+  const simRemaining: Record<EmailProviderId, number> = {
+    resend: quotaStatus?.providers?.resend?.remainingLast24h ?? EMAIL_PROVIDER_META.resend.dailyLimit,
+    mailjet: quotaStatus?.providers?.mailjet?.remainingLast24h ?? EMAIL_PROVIDER_META.mailjet.dailyLimit,
+    brevo: quotaStatus?.providers?.brevo?.remainingLast24h ?? EMAIL_PROVIDER_META.brevo.dailyLimit,
+  };
+
+  const result: Array<EmailProviderId | undefined> = [];
+  let cursor = 0;
+  for (let i = 0; i < waveCount; i++) {
+    let chosen: EmailProviderId | undefined;
+    let chosenIdx = cursor;
+    for (let offset = 0; offset < ordered.length; offset++) {
+      const idx = (cursor + offset) % ordered.length;
+      const candidate = ordered[idx];
+      if (simRemaining[candidate] > 0) {
+        chosen = candidate;
+        chosenIdx = idx;
+        simRemaining[candidate] = Math.max(0, simRemaining[candidate] - 50);
+        break;
+      }
+    }
+    const assigned = chosen ?? ordered[cursor % ordered.length];
+    result.push(assigned);
+    cursor = (chosen ? chosenIdx + 1 : cursor + 1) % ordered.length;
+  }
+  return result;
 }
 
 export function buildMultiProviderQuotaStatus(
@@ -521,6 +590,7 @@ export async function probeEmailProvidersHealth(
             'Verify your sending domain/address under Mailjet Sender & Domains if needed.',
         };
       }
+      const isAuthErr = resp.status === 401 || resp.status === 403;
       return {
         id: 'mailjet',
         label: meta.label,
@@ -528,8 +598,12 @@ export async function probeEmailProvidersHealth(
         ok: false,
         httpStatus: resp.status,
         dailyLimit: meta.dailyLimit,
-        summary: `Rejected (HTTP ${resp.status})`,
-        detail: extractApiErrorMessage(raw, 'Verify both MAILJET_API_KEY and MAILJET_SECRET_KEY.'),
+        summary: isAuthErr
+          ? `Unauthorized (HTTP ${resp.status})`
+          : `Rejected (HTTP ${resp.status})`,
+        detail: isAuthErr
+          ? 'Open Mailjet -> Account Settings -> API Key Management. Confirm MAILJET_API_KEY is your Primary API Key and MAILJET_SECRET_KEY is your Secret Key (not swapped, no extra quotes). Resend & Brevo automatically cover Mailjet until updated.'
+          : extractApiErrorMessage(raw, 'Verify both MAILJET_API_KEY and MAILJET_SECRET_KEY.'),
       };
     } catch (err) {
       return {
@@ -866,6 +940,8 @@ async function dispatchResendMessages(
   let sentCount = 0;
   let failedCount = 0;
   let dailyQuotaExceeded = false;
+  let authFailed = false;
+  let providerUnavailable = false;
   const errors: string[] = [];
   const logs: MultiProviderSendLogItem[] = [];
   const chunkDelayMs = resolveProviderChunkDelayMs('resend', options.delayMs);
@@ -901,10 +977,13 @@ async function dispatchResendMessages(
         });
       } else {
         failedCount = 1;
+        const status = attemptRes.resp?.status ?? 0;
         if (attemptRes.isDailyQuota) {
           dailyQuotaExceeded = true;
           errors.push('Resend daily quota (100/24h) reached.');
         } else {
+          if (status === 401 || status === 403) authFailed = true;
+          else if (!attemptRes.resp || status >= 500) providerUnavailable = true;
           const statusLabel = attemptRes.resp ? `HTTP ${attemptRes.resp.status}: ` : '';
           errors.push(`Resend ${statusLabel}${attemptRes.errorMessage}`);
         }
@@ -956,9 +1035,16 @@ async function dispatchResendMessages(
             });
           });
         } else {
-          if (attemptRes.isDailyQuota) {
-            dailyQuotaExceeded = true;
-            errors.push('Resend daily quota (100/24h) reached.');
+          const status = attemptRes.resp?.status ?? 0;
+          const isAuth = status === 401 || status === 403;
+          if (attemptRes.isDailyQuota || isAuth) {
+            if (attemptRes.isDailyQuota) {
+              dailyQuotaExceeded = true;
+              errors.push('Resend daily quota (100/24h) reached.');
+            } else {
+              authFailed = true;
+              errors.push(`Resend HTTP ${status}: ${attemptRes.errorMessage}`);
+            }
             const remaining = messages.slice(i);
             failedCount += remaining.length;
             remaining.forEach((m) => {
@@ -974,6 +1060,7 @@ async function dispatchResendMessages(
             });
             break;
           }
+          if (!attemptRes.resp || status >= 500) providerUnavailable = true;
           failedCount += chunk.length;
           const statusLabel = attemptRes.resp ? `HTTP ${attemptRes.resp.status}: ` : '';
           errors.push(`Resend batch ${statusLabel}${attemptRes.errorMessage}`);
@@ -992,6 +1079,7 @@ async function dispatchResendMessages(
       }
     }
   } catch (err) {
+    providerUnavailable = true;
     failedCount = messages.length - sentCount;
     errors.push(err instanceof Error ? err.message : 'Network error contacting Resend.');
   }
@@ -1000,9 +1088,12 @@ async function dispatchResendMessages(
     sentCount,
     failedCount,
     dailyQuotaExceeded,
+    authFailed,
+    providerUnavailable,
     errors,
     logs,
     providersUsed: sentCount > 0 ? ['resend'] : [],
+    providerCounts: sentCount > 0 ? { resend: sentCount } : {},
   };
 }
 
@@ -1014,6 +1105,8 @@ async function dispatchBrevoMessages(
   let sentCount = 0;
   let failedCount = 0;
   let dailyQuotaExceeded = false;
+  let authFailed = false;
+  let providerUnavailable = false;
   const errors: string[] = [];
   const logs: MultiProviderSendLogItem[] = [];
   const chunkDelayMs = resolveProviderChunkDelayMs('brevo', options.delayMs);
@@ -1074,10 +1167,13 @@ async function dispatchBrevoMessages(
         });
       } else {
         failedCount = 1;
+        const status = attemptRes.resp?.status ?? 0;
         if (attemptRes.isDailyQuota) {
           dailyQuotaExceeded = true;
           errors.push('Brevo daily quota (300/day) reached.');
         } else {
+          if (status === 401 || status === 403) authFailed = true;
+          else if (!attemptRes.resp || status >= 500) providerUnavailable = true;
           const statusLabel = attemptRes.resp ? `HTTP ${attemptRes.resp.status}: ` : '';
           errors.push(`Brevo ${statusLabel}${attemptRes.errorMessage}`);
         }
@@ -1163,9 +1259,16 @@ async function dispatchBrevoMessages(
             });
           });
         } else {
-          if (attemptRes.isDailyQuota) {
-            dailyQuotaExceeded = true;
-            errors.push('Brevo daily quota (300/day) reached.');
+          const status = attemptRes.resp?.status ?? 0;
+          const isAuth = status === 401 || status === 403;
+          if (attemptRes.isDailyQuota || isAuth) {
+            if (attemptRes.isDailyQuota) {
+              dailyQuotaExceeded = true;
+              errors.push('Brevo daily quota (300/day) reached.');
+            } else {
+              authFailed = true;
+              errors.push(`Brevo HTTP ${status}: ${attemptRes.errorMessage}`);
+            }
             const remaining = messages.slice(i);
             failedCount += remaining.length;
             remaining.forEach((m) => {
@@ -1181,6 +1284,7 @@ async function dispatchBrevoMessages(
             });
             break;
           }
+          if (!attemptRes.resp || status >= 500) providerUnavailable = true;
           failedCount += chunk.length;
           const statusLabel = attemptRes.resp ? `HTTP ${attemptRes.resp.status}: ` : '';
           errors.push(`Brevo batch ${statusLabel}${attemptRes.errorMessage}`);
@@ -1199,6 +1303,7 @@ async function dispatchBrevoMessages(
       }
     }
   } catch (err) {
+    providerUnavailable = true;
     failedCount = messages.length - sentCount;
     errors.push(err instanceof Error ? err.message : 'Network error contacting Brevo.');
   }
@@ -1207,9 +1312,12 @@ async function dispatchBrevoMessages(
     sentCount,
     failedCount,
     dailyQuotaExceeded,
+    authFailed,
+    providerUnavailable,
     errors,
     logs,
     providersUsed: sentCount > 0 ? ['brevo'] : [],
+    providerCounts: sentCount > 0 ? { brevo: sentCount } : {},
   };
 }
 
@@ -1222,6 +1330,8 @@ async function dispatchMailjetMessages(
   let sentCount = 0;
   let failedCount = 0;
   let dailyQuotaExceeded = false;
+  let authFailed = false;
+  let providerUnavailable = false;
   const errors: string[] = [];
   const logs: MultiProviderSendLogItem[] = [];
   const basicAuth = `Basic ${btoa(`${apiKey}:${secretKey}`)}`;
@@ -1347,9 +1457,18 @@ async function dispatchMailjetMessages(
         }
       }
 
-      if (attemptRes.isDailyQuota) {
-        dailyQuotaExceeded = true;
-        errors.push('Mailjet daily quota (200/day) reached.');
+      const status = attemptRes.resp?.status ?? 0;
+      const isAuth = status === 401 || status === 403;
+      if (attemptRes.isDailyQuota || isAuth) {
+        if (attemptRes.isDailyQuota) {
+          dailyQuotaExceeded = true;
+          errors.push('Mailjet daily quota (200/day) reached.');
+        } else {
+          authFailed = true;
+          errors.push(
+            `Mailjet HTTP ${status}: API key authentication failed (verify MAILJET_API_KEY & MAILJET_SECRET_KEY).`
+          );
+        }
         const remaining = messages.slice(i);
         failedCount += remaining.length;
         remaining.forEach((m) => {
@@ -1366,6 +1485,7 @@ async function dispatchMailjetMessages(
         break;
       }
 
+      if (!attemptRes.resp || status >= 500) providerUnavailable = true;
       failedCount += chunk.length;
       const statusLabel = attemptRes.resp ? `HTTP ${attemptRes.resp.status}: ` : '';
       errors.push(`Mailjet ${statusLabel}${attemptRes.errorMessage}`);
@@ -1382,6 +1502,7 @@ async function dispatchMailjetMessages(
       });
     }
   } catch (err) {
+    providerUnavailable = true;
     failedCount = messages.length - sentCount;
     errors.push(err instanceof Error ? err.message : 'Network error contacting Mailjet.');
   }
@@ -1390,9 +1511,12 @@ async function dispatchMailjetMessages(
     sentCount,
     failedCount,
     dailyQuotaExceeded,
+    authFailed,
+    providerUnavailable,
     errors,
     logs,
     providersUsed: sentCount > 0 ? ['mailjet'] : [],
+    providerCounts: sentCount > 0 ? { mailjet: sentCount } : {},
   };
 }
 
@@ -1420,6 +1544,7 @@ export async function dispatchWithProviderOverflow(options: {
   env: EmailProviderConfigMap;
   quotaStatus: ResendQuotaStatus;
   preferredRoute?: EmailDispatchRoute;
+  primaryProvider?: EmailProviderId;
   unsubSecret: string;
   campaignId: string;
   recipients: EmailRecipientTarget[];
@@ -1535,6 +1660,9 @@ export async function dispatchWithProviderOverflow(options: {
   const finalLogsBySubscriber = new Map<string, MultiProviderSendLogItem>();
   const aggregatedErrors: string[] = [];
   const providersUsedSet = new Set<EmailProviderId>();
+  const providerCounts: Partial<Record<EmailProviderId, number>> = {};
+  const disabledProviders = new Set<EmailProviderId>();
+  let anyProviderHitQuota = false;
   let totalSent = 0;
 
   const runAllocationSlice = async (
@@ -1550,12 +1678,26 @@ export async function dispatchWithProviderOverflow(options: {
 
     if (res.sentCount > 0) {
       providersUsedSet.add(provider);
+      providerCounts[provider] = (providerCounts[provider] ?? 0) + res.sentCount;
       totalSent += res.sentCount;
       const prevRem = remainingQuotaMap.get(provider) ?? 0;
       remainingQuotaMap.set(provider, Math.max(0, prevRem - res.sentCount));
     }
+
+    const shouldFailoverAllUnsent = Boolean(
+      res.dailyQuotaExceeded ||
+        res.authFailed ||
+        res.providerUnavailable ||
+        (res.sentCount === 0 && res.failedCount === batchForProvider.length)
+    );
+
     if (res.dailyQuotaExceeded) {
+      anyProviderHitQuota = true;
       remainingQuotaMap.set(provider, 0);
+      disabledProviders.add(provider);
+    } else if (res.authFailed || res.providerUnavailable || shouldFailoverAllUnsent) {
+      remainingQuotaMap.set(provider, 0);
+      disabledProviders.add(provider);
     }
 
     for (const err of res.errors) {
@@ -1569,7 +1711,7 @@ export async function dispatchWithProviderOverflow(options: {
       const log = res.logs[idx];
       if (log && log.status === 'sent') {
         finalLogsBySubscriber.set(`${m.recipient.id}:${m.recipient.email}`, log);
-      } else if (res.dailyQuotaExceeded) {
+      } else if (shouldFailoverAllUnsent) {
         overflowed.push(m);
       } else if (log) {
         finalLogsBySubscriber.set(`${m.recipient.id}:${m.recipient.email}`, log);
@@ -1577,35 +1719,82 @@ export async function dispatchWithProviderOverflow(options: {
     });
 
     if (overflowed.length > 0) {
-      pendingQueue.unshift(...overflowed);
+      pendingQueue.push(...overflowed);
     }
   };
 
-  // Phase 1: Proportional balanced distribution across ALL configured mailers with remaining headroom
-  const remainingObj: Partial<Record<EmailProviderId, number>> = {};
-  for (const id of configured) {
-    remainingObj[id] = remainingQuotaMap.get(id) ?? 0;
-  }
-  const balancedPlan = allocateProviderBatchCounts(pendingQueue.length, remainingObj, configured);
-  for (const slice of balancedPlan) {
-    if (pendingQueue.length === 0) break;
-    const batchForProvider = pendingQueue.splice(0, slice.count);
-    await runAllocationSlice(slice.provider, batchForProvider);
+  // Phase 1: Dedicated primaryProvider (e.g. Wave 1 -> Resend, Wave 2 -> Mailjet, Wave 3 -> Brevo) OR proportional parallel split
+  const dedicatedPrimary =
+    options.primaryProvider && configured.includes(options.primaryProvider)
+      ? options.primaryProvider
+      : undefined;
+
+  if (dedicatedPrimary) {
+    const primaryCap = remainingQuotaMap.get(dedicatedPrimary) ?? 0;
+    if (primaryCap > 0 && pendingQueue.length > 0) {
+      const batchForPrimary = pendingQueue.splice(0, primaryCap);
+      await runAllocationSlice(dedicatedPrimary, batchForPrimary);
+    }
+  } else {
+    const remainingObj: Partial<Record<EmailProviderId, number>> = {};
+    for (const id of configured) {
+      remainingObj[id] = remainingQuotaMap.get(id) ?? 0;
+    }
+    const balancedPlan = allocateProviderBatchCounts(pendingQueue.length, remainingObj, configured);
+    const phase1Tasks = balancedPlan
+      .map((slice) => ({
+        provider: slice.provider,
+        batch: pendingQueue.splice(0, slice.count),
+      }))
+      .filter((task) => task.batch.length > 0);
+
+    if (phase1Tasks.length > 0) {
+      await Promise.all(phase1Tasks.map((task) => runAllocationSlice(task.provider, task.batch)));
+    }
   }
 
-  // Phase 2: Sequential overflow recovery if any provider returned mid-batch 429 quota while others still have headroom
-  for (const provider of configured) {
-    if (pendingQueue.length === 0) break;
-    const capacity = remainingQuotaMap.get(provider) ?? 0;
-    if (capacity <= 0) continue;
-    const batchForProvider = pendingQueue.splice(0, capacity);
-    await runAllocationSlice(provider, batchForProvider);
+  // Phase 2: Fast failover recovery across remaining healthy providers (handles Mailjet 401, mid-batch 429, or 5xx seamlessly)
+  for (let round = 0; round < configured.length && pendingQueue.length > 0; round++) {
+    const healthyRemaining: Partial<Record<EmailProviderId, number>> = {};
+    let healthyTotal = 0;
+    for (const id of configured) {
+      if (disabledProviders.has(id)) continue;
+      const cap = remainingQuotaMap.get(id) ?? 0;
+      if (cap > 0) {
+        healthyRemaining[id] = cap;
+        healthyTotal += cap;
+      }
+    }
+    if (healthyTotal <= 0) break;
+
+    const recoveryPlan = allocateProviderBatchCounts(
+      pendingQueue.length,
+      healthyRemaining,
+      configured.filter((id) => !disabledProviders.has(id))
+    );
+    const recoveryTasks = recoveryPlan
+      .map((slice) => ({
+        provider: slice.provider,
+        batch: pendingQueue.splice(0, slice.count),
+      }))
+      .filter((task) => task.batch.length > 0);
+
+    if (recoveryTasks.length === 0) break;
+    await Promise.all(recoveryTasks.map((task) => runAllocationSlice(task.provider, task.batch)));
   }
 
-  // Any remaining items in pendingQueue mean all configured providers are out of quota
+  // Any remaining items in pendingQueue mean no healthy providers with remaining capacity could accept them
   let dailyQuotaExceeded = false;
   if (pendingQueue.length > 0) {
-    dailyQuotaExceeded = true;
+    const remainingHealthyCapacity = configured.reduce(
+      (sum, id) => sum + (disabledProviders.has(id) ? 0 : remainingQuotaMap.get(id) ?? 0),
+      0
+    );
+    dailyQuotaExceeded = anyProviderHitQuota || remainingHealthyCapacity <= 0;
+    // Only mark as quota exceeded if at least one provider wasn't purely auth-rejected
+    if (!anyProviderHitQuota && disabledProviders.size === configured.length && totalSent === 0) {
+      dailyQuotaExceeded = false;
+    }
     const fallbackProvider = configured[configured.length - 1];
     for (const m of pendingQueue) {
       finalLogsBySubscriber.set(`${m.recipient.id}:${m.recipient.email}`, {
@@ -1618,11 +1807,13 @@ export async function dispatchWithProviderOverflow(options: {
         waveTag: m.recipient.waveTag || options.waveTag || '',
       });
     }
-    const summaryQuotaMsg = `Combined daily quota reached across ${configured
-      .map((id) => `${EMAIL_PROVIDER_META[id].label} (${EMAIL_PROVIDER_META[id].dailyLimit}/d)`)
-      .join(' + ')}. Remaining recipients paused cleanly.`;
-    if (!aggregatedErrors.some((e) => e.toLowerCase().includes('combined daily quota'))) {
-      aggregatedErrors.push(summaryQuotaMsg);
+    if (dailyQuotaExceeded) {
+      const summaryQuotaMsg = `Combined daily quota reached across ${configured
+        .map((id) => `${EMAIL_PROVIDER_META[id].label} (${EMAIL_PROVIDER_META[id].dailyLimit}/d)`)
+        .join(' + ')}. Remaining recipients paused cleanly.`;
+      if (!aggregatedErrors.some((e) => e.toLowerCase().includes('combined daily quota'))) {
+        aggregatedErrors.push(summaryQuotaMsg);
+      }
     }
   }
 
@@ -1637,5 +1828,6 @@ export async function dispatchWithProviderOverflow(options: {
     errors: aggregatedErrors,
     logs: orderedLogs,
     providersUsed: Array.from(providersUsedSet),
+    providerCounts,
   };
 }

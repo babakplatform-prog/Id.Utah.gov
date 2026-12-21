@@ -1,0 +1,2028 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowLeft,
+  ArrowRight,
+  Bell,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Eye,
+  FileText,
+  KeyRound,
+  Layers,
+  Loader2,
+  Mail,
+  RefreshCw,
+  RotateCcw,
+  Send,
+  ShieldAlert,
+  ShieldCheck,
+  Sparkles,
+  Users,
+  Wand2,
+  X,
+  XCircle,
+} from 'lucide-react';
+import type {
+  EmailProviderDiagnosticItem,
+  EmailProviderId,
+  EmailWaveRecord,
+  NewsletterCampaignRecord,
+  NewsletterSubscriberRecord,
+  ResendQuotaStatus,
+  SubscriberCountsSummary,
+  SubscriberTagCount,
+} from '../types/portal';
+import {
+  EMAIL_COMPOSER_TEMPLATES,
+  parseTestSeedEmails,
+  REQUIRED_FROM_EMAIL,
+  REQUIRED_FROM_NAME,
+  REQUIRED_REPLY_TO_EMAIL,
+} from '../utils/portalLogic';
+import {
+  assignWaveRotationProviders,
+  evaluateDailyQuotaThreshold,
+} from '../utils/emailProviders';
+import { readApiJson } from '../utils/apiClient';
+
+interface QuickSenderViewProps {
+  authedFetch: (path: string, init?: RequestInit) => Promise<Response>;
+  emailWaves: EmailWaveRecord[];
+  setEmailWaves: React.Dispatch<React.SetStateAction<EmailWaveRecord[]>>;
+  campaigns: NewsletterCampaignRecord[];
+  setCampaigns: React.Dispatch<React.SetStateAction<NewsletterCampaignRecord[]>>;
+  resendQuota: ResendQuotaStatus | null;
+  setResendQuota: React.Dispatch<React.SetStateAction<ResendQuotaStatus | null>>;
+  activeSubscriberCount: number;
+  resendConfigured: boolean;
+  configuredProviders: EmailProviderId[];
+  onAudienceRefreshed: (payload: {
+    waves?: EmailWaveRecord[];
+    subscribers?: NewsletterSubscriberRecord[];
+    subscriberCounts?: SubscriberCountsSummary;
+    tagCounts?: SubscriberTagCount[];
+  }) => void;
+  onRefreshWorkspace: () => Promise<void>;
+  onOpenSection: (section: 'audience' | 'waves' | 'history' | 'deliverability' | 'compose') => void;
+  showStatusMessage: (text: string, tone?: 'success' | 'error' | 'info') => void;
+}
+
+type QuickStep = 1 | 2 | 3;
+type MailerRoutingMode = 'rotate_per_wave' | 'balanced_all';
+
+interface MonitorDeliveryItem {
+  email: string;
+  provider: EmailProviderId;
+  messageId: string;
+  status: string;
+}
+
+interface WaveDeliveryReceipt {
+  waveKey: string;
+  waveLabel: string;
+  assignedMailer?: EmailProviderId;
+  expectedCount: number;
+  status: 'queued' | 'sending' | 'delivered' | 'skipped_duplicate' | 'partial' | 'failed';
+  sentCount: number;
+  failedCount: number;
+  alreadySentSkipped: number;
+  durationMs: number;
+  providersUsed: EmailProviderId[];
+  providerCounts: Partial<Record<EmailProviderId, number>>;
+  errors: string[];
+  monitorDeliveries: MonitorDeliveryItem[];
+  sampleDeliveries: Array<{ email: string; provider: EmailProviderId; messageId: string }>;
+  campaignId?: string;
+  dailyQuotaExceeded?: boolean;
+  message?: string;
+}
+
+interface DeliveryPopupSummary {
+  totalSent: number;
+  totalFailed: number;
+  totalDuplicatesSkipped: number;
+  wavesCompleted: number;
+  elapsedMs: number;
+  providerCounts: Partial<Record<EmailProviderId, number>>;
+  monitorDeliveries: MonitorDeliveryItem[];
+  hadFailover: boolean;
+}
+
+const MAX_CONSECUTIVE_WAVES = 4;
+const PERSONAL_MONITOR_STORAGE_KEY = 'abudant_personal_monitors_v1';
+
+const TEMPLATE_VISUALS: Record<
+  string,
+  {
+    icon: React.ComponentType<{ className?: string }>;
+    tileBg: string;
+    iconColor: string;
+  }
+> = {
+  benefit_status_update: {
+    icon: Mail,
+    tileBg: 'bg-[#EBF4FF] dark:bg-blue-950/60',
+    iconColor: 'text-[#2563EB] dark:text-blue-400',
+  },
+  identity_verification_request: {
+    icon: ShieldCheck,
+    tileBg: 'bg-[#EAFBF2] dark:bg-emerald-950/60',
+    iconColor: 'text-[#16A34A] dark:text-emerald-400',
+  },
+  verification_code_reminder: {
+    icon: KeyRound,
+    tileBg: 'bg-[#FFF5E8] dark:bg-amber-950/60',
+    iconColor: 'text-[#D97706] dark:text-amber-400',
+  },
+  account_security_alert: {
+    icon: ShieldAlert,
+    tileBg: 'bg-[#FDEEEF] dark:bg-rose-950/60',
+    iconColor: 'text-[#DC2626] dark:text-rose-400',
+  },
+  portal_service_alert: {
+    icon: Bell,
+    tileBg: 'bg-[#E9F9FA] dark:bg-cyan-950/60',
+    iconColor: 'text-[#0891B2] dark:text-cyan-400',
+  },
+};
+
+const PROVIDER_LABELS: Record<EmailProviderId, string> = {
+  resend: 'Resend',
+  brevo: 'Brevo',
+  mailjet: 'Mailjet',
+};
+
+function readSavedMonitors(): string {
+  try {
+    return window.localStorage.getItem(PERSONAL_MONITOR_STORAGE_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
+  authedFetch,
+  emailWaves,
+  setEmailWaves,
+  campaigns,
+  setCampaigns,
+  resendQuota,
+  setResendQuota,
+  activeSubscriberCount,
+  resendConfigured,
+  configuredProviders,
+  onAudienceRefreshed,
+  onRefreshWorkspace,
+  onOpenSection,
+  showStatusMessage,
+}) => {
+  const defaultTemplate = EMAIL_COMPOSER_TEMPLATES[0];
+  const [step, setStep] = useState<QuickStep>(1);
+
+  // Step 1: Template, message & personal inbox monitor emails (saved in localStorage)
+  const [selectedTemplateId, setSelectedTemplateId] = useState<string>(defaultTemplate.id);
+  const [subject, setSubject] = useState<string>(defaultTemplate.subject);
+  const [previewText, setPreviewText] = useState<string>(defaultTemplate.previewText);
+  const [bodyText, setBodyText] = useState<string>(defaultTemplate.bodyText);
+  const [ctaLabel, setCtaLabel] = useState<string>(defaultTemplate.ctaLabel);
+  const [ctaUrl, setCtaUrl] = useState<string>(defaultTemplate.ctaUrl);
+  const [campaignType, setCampaignType] = useState<'newsletter' | 'promotion'>(
+    defaultTemplate.campaignType
+  );
+  const [showMessageEditor, setShowMessageEditor] = useState(false);
+
+  // 1-3 personal inbox monitor emails included live inside every real wave
+  const [personalMonitorInput, setPersonalMonitorInput] = useState<string>(readSavedMonitors);
+  const [sendingStandaloneTest, setSendingStandaloneTest] = useState(false);
+
+  // Step 2: Wave selection, mailer rotation mode & duplicate-send isolation
+  const [selectedWaveKeys, setSelectedWaveKeys] = useState<string[]>([]);
+  const [routingMode, setRoutingMode] = useState<MailerRoutingMode>('rotate_per_wave');
+  const [skipAlreadySent, setSkipAlreadySent] = useState<boolean>(true);
+  const [splittingWaves, setSplittingWaves] = useState(false);
+  const [confirmResplit, setConfirmResplit] = useState(false);
+
+  // Step 3: Dispatch, Live Delivery Confirmation Receipts & Success Pop-Up Modal
+  const [isDispatching, setIsDispatching] = useState(false);
+  const [receipts, setReceipts] = useState<WaveDeliveryReceipt[]>([]);
+  const [retryingCampaignId, setRetryingCampaignId] = useState<string | null>(null);
+  const [lastRunElapsedMs, setLastRunElapsedMs] = useState<number | null>(null);
+  const [deliveryPopup, setDeliveryPopup] = useState<DeliveryPopupSummary | null>(null);
+
+  // Inline mailer health diagnostics
+  const [checkingKeys, setCheckingKeys] = useState(false);
+  const [providerChecks, setProviderChecks] = useState<EmailProviderDiagnosticItem[] | null>(null);
+  const [showKeyDetails, setShowKeyDetails] = useState(false);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(PERSONAL_MONITOR_STORAGE_KEY, personalMonitorInput);
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [personalMonitorInput]);
+
+  const parsedPersonalMonitors = useMemo(() => {
+    if (!personalMonitorInput.trim()) return { valid: [] as string[], invalid: [] as string[] };
+    const parsed = parseTestSeedEmails(personalMonitorInput);
+    return {
+      valid: parsed.valid.slice(0, 3),
+      invalid: parsed.invalid,
+    };
+  }, [personalMonitorInput]);
+
+  const selectedTemplate = useMemo(
+    () => EMAIL_COMPOSER_TEMPLATES.find((t) => t.id === selectedTemplateId) ?? defaultTemplate,
+    [selectedTemplateId, defaultTemplate]
+  );
+
+  // Keep selectedWaveKeys pruned if waves list changes
+  useEffect(() => {
+    const validSet = new Set(emailWaves.map((w) => w.waveKey));
+    setSelectedWaveKeys((prev) => prev.filter((k) => validSet.has(k)));
+  }, [emailWaves]);
+
+  const selectedWaves = useMemo(() => {
+    const byKey = new Map(emailWaves.map((w) => [w.waveKey, w]));
+    return selectedWaveKeys
+      .map((k) => byKey.get(k))
+      .filter((w): w is EmailWaveRecord => Boolean(w));
+  }, [emailWaves, selectedWaveKeys]);
+
+  // Compute exact per-wave mailer assignment (Resend -> Mailjet -> Brevo)
+  const waveAssignedProviders = useMemo(() => {
+    if (routingMode !== 'rotate_per_wave') {
+      return selectedWaves.map(() => undefined as EmailProviderId | undefined);
+    }
+    return assignWaveRotationProviders(selectedWaves.length, configuredProviders, resendQuota);
+  }, [routingMode, selectedWaves.length, configuredProviders, resendQuota]);
+
+  const getWavePendingCount = (wave: EmailWaveRecord) => {
+    const active = wave.activeCount || 0;
+    if (!skipAlreadySent) return active;
+    const sent = wave.sentCount || 0;
+    return Math.max(0, active - sent);
+  };
+
+  const totalSelectedContacts = useMemo(
+    () =>
+      selectedWaves.reduce((sum, w) => sum + getWavePendingCount(w), 0) +
+      (selectedWaves.length > 0 ? parsedPersonalMonitors.valid.length * selectedWaves.length : 0),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [selectedWaves, skipAlreadySent, parsedPersonalMonitors.valid.length]
+  );
+
+  const totalSelectedSubscribersOnly = useMemo(
+    () => selectedWaves.reduce((sum, w) => sum + getWavePendingCount(w), 0),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [selectedWaves, skipAlreadySent]
+  );
+
+  const quotaSummary = useMemo(
+    () => evaluateDailyQuotaThreshold(resendQuota, 'auto', totalSelectedContacts),
+    [resendQuota, totalSelectedContacts]
+  );
+
+  const failedProviderChecks = useMemo(
+    () => (providerChecks ?? []).filter((p) => p.configured && !p.ok),
+    [providerChecks]
+  );
+
+  const handleSelectTemplate = (templateId: string) => {
+    const tpl = EMAIL_COMPOSER_TEMPLATES.find((t) => t.id === templateId);
+    if (!tpl) return;
+    setSelectedTemplateId(tpl.id);
+    setSubject(tpl.subject);
+    setPreviewText(tpl.previewText);
+    setBodyText(tpl.bodyText);
+    setCtaLabel(tpl.ctaLabel);
+    setCtaUrl(tpl.ctaUrl);
+    setCampaignType(tpl.campaignType);
+  };
+
+  const toggleWaveKey = (waveKey: string) => {
+    if (isDispatching) return;
+    setSelectedWaveKeys((prev) => {
+      if (prev.includes(waveKey)) {
+        return prev.filter((k) => k !== waveKey);
+      }
+      if (prev.length >= MAX_CONSECUTIVE_WAVES) {
+        showStatusMessage(
+          `You can launch up to ${MAX_CONSECUTIVE_WAVES} waves in a row (${MAX_CONSECUTIVE_WAVES * 50} emails). Uncheck one to swap.`,
+          'info'
+        );
+        return prev;
+      }
+      return [...prev, waveKey];
+    });
+  };
+
+  const handleSelectNextWaves = (count = 3) => {
+    if (isDispatching) return;
+    const unsentWaves = emailWaves.filter((w) => {
+      const active = w.activeCount || 0;
+      const sent = w.sentCount || 0;
+      return active > 0 && Math.max(0, active - sent) > 0;
+    });
+    const pool =
+      unsentWaves.length > 0
+        ? unsentWaves
+        : skipAlreadySent
+        ? []
+        : emailWaves.filter((w) => (w.activeCount || 0) > 0);
+    const nextKeys = pool.slice(0, Math.min(count, MAX_CONSECUTIVE_WAVES)).map((w) => w.waveKey);
+    setSelectedWaveKeys(nextKeys);
+    if (nextKeys.length === 0) {
+      showStatusMessage(
+        emailWaves.length === 0
+          ? 'No waves found yet. Click "Split Audience into 50 / Wave" first.'
+          : 'All existing waves have already been sent (isolated to prevent duplicates).',
+        'info'
+      );
+    }
+  };
+
+  const handleSplitInto50PerWave = async () => {
+    if (splittingWaves) return;
+    if (emailWaves.length > 0 && !confirmResplit) {
+      setConfirmResplit(true);
+      return;
+    }
+    setConfirmResplit(false);
+    setSplittingWaves(true);
+    try {
+      const res = await authedFetch('/api/admin/newsletter/waves/auto-structure', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          strategy: 'fixed_size',
+          fixedSize: 50,
+          recommendedIntervalMinutes: 15,
+          onlyUnassigned: false,
+          replaceExistingWaveTags: true,
+        }),
+      });
+      const parsed = await readApiJson<{
+        waves?: EmailWaveRecord[];
+        subscribers?: NewsletterSubscriberRecord[];
+        subscriberCounts?: SubscriberCountsSummary;
+        tagCounts?: SubscriberTagCount[];
+        message?: string;
+        error?: string;
+      }>(res);
+      if (!parsed.ok) {
+        showStatusMessage(parsed.data.error || 'Could not split audience into 50/wave.', 'error');
+        return;
+      }
+      if (Array.isArray(parsed.data.waves)) {
+        setEmailWaves(parsed.data.waves);
+        const firstThreeUnsent = parsed.data.waves
+          .filter((w) => Math.max(0, (w.activeCount || 0) - (w.sentCount || 0)) > 0)
+          .slice(0, 3)
+          .map((w) => w.waveKey);
+        setSelectedWaveKeys(firstThreeUnsent);
+      }
+      onAudienceRefreshed({
+        waves: parsed.data.waves,
+        subscribers: parsed.data.subscribers,
+        subscriberCounts: parsed.data.subscriberCounts,
+        tagCounts: parsed.data.tagCounts,
+      });
+      showStatusMessage(
+        parsed.data.message || 'Audience split into clean 50-contact waves.',
+        'success'
+      );
+    } catch {
+      showStatusMessage('Network error while splitting audience into 50/wave.', 'error');
+    } finally {
+      setSplittingWaves(false);
+    }
+  };
+
+  const handleCheckProviderKeys = async () => {
+    setCheckingKeys(true);
+    setShowKeyDetails(true);
+    try {
+      const res = await authedFetch('/api/admin/newsletter/providers/check', {
+        method: 'POST',
+      });
+      const parsed = await readApiJson<{
+        providers?: EmailProviderDiagnosticItem[];
+        error?: string;
+      }>(res);
+      if (!parsed.ok) {
+        showStatusMessage(parsed.data.error || 'Could not check mailer keys.', 'error');
+        return;
+      }
+      const list = Array.isArray(parsed.data.providers) ? parsed.data.providers : [];
+      setProviderChecks(list);
+      const okCount = list.filter((p) => p.configured && p.ok).length;
+      const failList = list.filter((p) => p.configured && !p.ok);
+      if (failList.length === 0 && okCount > 0) {
+        showStatusMessage(`All ${okCount} configured mailers are verified and ready.`, 'success');
+      } else if (okCount > 0) {
+        showStatusMessage(
+          `${okCount} mailer${okCount === 1 ? '' : 's'} ready. ${failList
+            .map((f) => f.label)
+            .join(', ')} needs key check (healthy mailers cover automatically).`,
+          'info'
+        );
+      } else {
+        showStatusMessage('No verified mailers responded. Check your API keys.', 'error');
+      }
+    } catch {
+      showStatusMessage('Network error while checking mailer keys.', 'error');
+    } finally {
+      setCheckingKeys(false);
+    }
+  };
+
+  const handleSendOptionalStandaloneTest = async () => {
+    if (parsedPersonalMonitors.valid.length === 0) {
+      showStatusMessage('Enter 1 to 3 of your personal emails first.', 'error');
+      return;
+    }
+    setSendingStandaloneTest(true);
+    try {
+      const res = await authedFetch('/api/admin/newsletter/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'test',
+          testEmail: parsedPersonalMonitors.valid.join(', '),
+          fromName: REQUIRED_FROM_NAME,
+          fromEmail: REQUIRED_FROM_EMAIL,
+          replyTo: REQUIRED_REPLY_TO_EMAIL,
+          subject: subject.trim(),
+          previewText: previewText.trim(),
+          bodyText: bodyText.trim(),
+          campaignType,
+          ctaLabel: ctaLabel.trim(),
+          ctaUrl: ctaUrl.trim(),
+          providerRoute: 'auto',
+          delayMs: 200,
+        }),
+      });
+      const parsed = await readApiJson<{ message?: string; error?: string }>(res);
+      if (!parsed.ok) {
+        showStatusMessage(parsed.data.error || 'Standalone test failed.', 'error');
+        return;
+      }
+      showStatusMessage(
+        parsed.data.message || `Test sent to ${parsedPersonalMonitors.valid.join(', ')}.`,
+        'success'
+      );
+    } catch {
+      showStatusMessage('Network error sending standalone test.', 'error');
+    } finally {
+      setSendingStandaloneTest(false);
+    }
+  };
+
+  const handleLaunchConsecutiveWaves = async () => {
+    if (isDispatching || selectedWaves.length === 0) return;
+    if (!subject.trim() || !bodyText.trim()) {
+      showStatusMessage('Subject line and email message are required before sending.', 'error');
+      setStep(1);
+      return;
+    }
+    if (parsedPersonalMonitors.invalid.length > 0) {
+      showStatusMessage(
+        `Fix invalid personal inbox monitor email: ${parsedPersonalMonitors.invalid[0]}`,
+        'error'
+      );
+      setStep(1);
+      return;
+    }
+
+    setIsDispatching(true);
+    setLastRunElapsedMs(null);
+    setDeliveryPopup(null);
+    const runStart = performance.now();
+
+    const initialReceipts: WaveDeliveryReceipt[] = selectedWaves.map((w, idx) => ({
+      waveKey: w.waveKey,
+      waveLabel: w.label || w.waveKey,
+      assignedMailer: waveAssignedProviders[idx],
+      expectedCount: getWavePendingCount(w) + parsedPersonalMonitors.valid.length,
+      status: 'queued',
+      sentCount: 0,
+      failedCount: 0,
+      alreadySentSkipped: 0,
+      durationMs: 0,
+      providersUsed: [],
+      providerCounts: {},
+      errors: [],
+      monitorDeliveries: [],
+      sampleDeliveries: [],
+    }));
+    setReceipts(initialReceipts);
+
+    let totalSentAll = 0;
+    let totalFailedAll = 0;
+    let totalDuplicatesSkippedAll = 0;
+    let wavesCompleted = 0;
+    let hadFailover = false;
+    let stoppedForQuota = false;
+    const aggregateProviderCounts: Partial<Record<EmailProviderId, number>> = {};
+    const aggregateMonitorDeliveries: MonitorDeliveryItem[] = [];
+
+    for (let idx = 0; idx < selectedWaves.length; idx++) {
+      const wave = selectedWaves[idx];
+      const assignedPrimary = waveAssignedProviders[idx];
+
+      if (stoppedForQuota) {
+        setReceipts((prev) =>
+          prev.map((r, i) =>
+            i === idx
+              ? {
+                  ...r,
+                  status: 'failed',
+                  message: 'Paused cleanly because combined 24h daily quota was reached.',
+                  dailyQuotaExceeded: true,
+                }
+              : r
+          )
+        );
+        continue;
+      }
+
+      setReceipts((prev) =>
+        prev.map((r, i) => (i === idx ? { ...r, status: 'sending' } : r))
+      );
+
+      const waveStart = performance.now();
+      try {
+        const res = await authedFetch('/api/admin/newsletter/send', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            mode: 'broadcast',
+            audienceTag: wave.waveKey,
+            fromName: REQUIRED_FROM_NAME,
+            fromEmail: REQUIRED_FROM_EMAIL,
+            replyTo: REQUIRED_REPLY_TO_EMAIL,
+            subject: subject.trim(),
+            previewText: previewText.trim(),
+            bodyText: bodyText.trim(),
+            campaignType,
+            ctaLabel: ctaLabel.trim(),
+            ctaUrl: ctaUrl.trim(),
+            providerRoute: 'auto',
+            primaryProvider: assignedPrimary,
+            skipAlreadySent,
+            monitorEmails: parsedPersonalMonitors.valid,
+            excludeFlagged: true,
+            delayMs: 200,
+          }),
+        });
+        const elapsed = Math.round(performance.now() - waveStart);
+        const parsed = await readApiJson<{
+          sentCount?: number;
+          failedCount?: number;
+          recipientCount?: number;
+          alreadySentSkipped?: number;
+          skippedAllAlreadySent?: boolean;
+          dailyQuotaExceeded?: boolean;
+          providersUsed?: EmailProviderId[];
+          providerCounts?: Partial<Record<EmailProviderId, number>>;
+          errors?: string[];
+          monitorDeliveries?: MonitorDeliveryItem[];
+          sampleDeliveries?: Array<{ email: string; provider: EmailProviderId; messageId: string }>;
+          resendQuota?: ResendQuotaStatus;
+          campaign?: NewsletterCampaignRecord | null;
+          message?: string;
+          error?: string;
+        }>(res);
+
+        if (parsed.data.resendQuota) {
+          setResendQuota(parsed.data.resendQuota);
+        }
+        if (parsed.data.campaign) {
+          const savedCmp = parsed.data.campaign;
+          setCampaigns((prev) => [savedCmp, ...prev.filter((c) => c.id !== savedCmp.id)]);
+        }
+
+        if (!parsed.ok) {
+          const isQuota = Boolean(parsed.data.dailyQuotaExceeded) || res.status === 429;
+          if (isQuota) stoppedForQuota = true;
+          totalFailedAll += getWavePendingCount(wave);
+          setReceipts((prev) =>
+            prev.map((r, i) =>
+              i === idx
+                ? {
+                    ...r,
+                    status: 'failed',
+                    durationMs: elapsed,
+                    dailyQuotaExceeded: isQuota,
+                    errors: [parsed.data.error || `HTTP ${res.status} dispatch failure`],
+                    message: parsed.data.error || 'Wave could not be dispatched.',
+                    campaignId: parsed.data.campaign?.id,
+                  }
+                : r
+            )
+          );
+          continue;
+        }
+
+        const dupSkipped = Number(parsed.data.alreadySentSkipped ?? 0);
+        totalDuplicatesSkippedAll += dupSkipped;
+
+        if (parsed.data.skippedAllAlreadySent) {
+          wavesCompleted += 1;
+          setReceipts((prev) =>
+            prev.map((r, i) =>
+              i === idx
+                ? {
+                    ...r,
+                    status: 'skipped_duplicate',
+                    expectedCount: 0,
+                    sentCount: 0,
+                    failedCount: 0,
+                    alreadySentSkipped: dupSkipped,
+                    durationMs: elapsed,
+                    message: parsed.data.message || `All ${dupSkipped} contacts already sent (0 duplicates).`,
+                  }
+                : r
+            )
+          );
+          continue;
+        }
+
+        const sent = Number(parsed.data.sentCount ?? 0);
+        const failed = Number(parsed.data.failedCount ?? 0);
+        const expected = Number(parsed.data.recipientCount ?? sent + failed);
+        const isQuota = Boolean(parsed.data.dailyQuotaExceeded);
+        if (isQuota) stoppedForQuota = true;
+
+        totalSentAll += sent;
+        totalFailedAll += failed;
+        if (sent > 0) wavesCompleted += 1;
+
+        const countsObj = parsed.data.providerCounts ?? {};
+        for (const [provKey, countVal] of Object.entries(countsObj)) {
+          const id = provKey as EmailProviderId;
+          aggregateProviderCounts[id] =
+            (aggregateProviderCounts[id] ?? 0) + Number(countVal || 0);
+        }
+
+        const waveMonitors = Array.isArray(parsed.data.monitorDeliveries)
+          ? parsed.data.monitorDeliveries
+          : [];
+        waveMonitors.forEach((m) => {
+          if (m.status === 'sent' && !aggregateMonitorDeliveries.some((x) => x.email === m.email && x.provider === m.provider)) {
+            aggregateMonitorDeliveries.push(m);
+          }
+        });
+
+        const waveErrors = Array.isArray(parsed.data.errors) ? parsed.data.errors : [];
+        if (sent > 0 && failed === 0 && waveErrors.length > 0) {
+          hadFailover = true;
+        }
+
+        const nextStatus: WaveDeliveryReceipt['status'] =
+          sent > 0 && failed === 0 ? 'delivered' : sent > 0 ? 'partial' : 'failed';
+
+        setReceipts((prev) =>
+          prev.map((r, i) =>
+            i === idx
+              ? {
+                  ...r,
+                  expectedCount: expected,
+                  status: nextStatus,
+                  sentCount: sent,
+                  failedCount: failed,
+                  alreadySentSkipped: dupSkipped,
+                  durationMs: elapsed,
+                  providersUsed: Array.isArray(parsed.data.providersUsed)
+                    ? parsed.data.providersUsed
+                    : [],
+                  providerCounts: countsObj,
+                  errors: waveErrors,
+                  monitorDeliveries: waveMonitors,
+                  sampleDeliveries: Array.isArray(parsed.data.sampleDeliveries)
+                    ? parsed.data.sampleDeliveries
+                    : [],
+                  campaignId: parsed.data.campaign?.id,
+                  dailyQuotaExceeded: isQuota,
+                  message: parsed.data.message,
+                }
+              : r
+          )
+        );
+      } catch {
+        const elapsed = Math.round(performance.now() - waveStart);
+        totalFailedAll += getWavePendingCount(wave);
+        setReceipts((prev) =>
+          prev.map((r, i) =>
+            i === idx
+              ? {
+                  ...r,
+                  status: 'failed',
+                  durationMs: elapsed,
+                  errors: ['Network error while contacting server.'],
+                  message: 'Network error while dispatching wave.',
+                }
+              : r
+          )
+        );
+      }
+    }
+
+    const totalElapsed = Math.round(performance.now() - runStart);
+    setLastRunElapsedMs(totalElapsed);
+    setIsDispatching(false);
+
+    if (totalSentAll > 0) {
+      setDeliveryPopup({
+        totalSent: totalSentAll,
+        totalFailed: totalFailedAll,
+        totalDuplicatesSkipped: totalDuplicatesSkippedAll,
+        wavesCompleted,
+        elapsedMs: totalElapsed,
+        providerCounts: aggregateProviderCounts,
+        monitorDeliveries: aggregateMonitorDeliveries,
+        hadFailover,
+      });
+    }
+
+    if (totalSentAll > 0 && totalFailedAll === 0) {
+      showStatusMessage(
+        `Delivered! ${totalSentAll.toLocaleString()} emails accepted across ${wavesCompleted} wave${
+          wavesCompleted === 1 ? '' : 's'
+        } in ${(totalElapsed / 1000).toFixed(1)}s${
+          totalDuplicatesSkippedAll > 0
+            ? ` (${totalDuplicatesSkippedAll} duplicates isolated)`
+            : ''
+        }.`,
+        'success'
+      );
+    } else if (totalSentAll === 0 && totalDuplicatesSkippedAll > 0) {
+      showStatusMessage(
+        `Duplicate shield worked: all ${totalDuplicatesSkippedAll} contacts were already sent earlier, so 0 duplicate emails were sent.`,
+        'info'
+      );
+    } else if (totalSentAll > 0) {
+      showStatusMessage(
+        `${totalSentAll.toLocaleString()} emails accepted, ${totalFailedAll.toLocaleString()} not sent${
+          stoppedForQuota ? ' (daily quota reached)' : ''
+        }.`,
+        'info'
+      );
+    } else {
+      showStatusMessage(
+        stoppedForQuota
+          ? 'Daily sending quota reached across active mailers. Try again after the 24h rollover.'
+          : 'No emails could be dispatched. Click "Check Mailers" above to verify credentials.',
+        'error'
+      );
+    }
+
+    void onRefreshWorkspace();
+  };
+
+  const handleRetryReceiptCampaign = async (campaignId: string, waveKey: string) => {
+    setRetryingCampaignId(campaignId);
+    try {
+      const res = await authedFetch(
+        `/api/admin/newsletter/campaigns/${encodeURIComponent(campaignId)}/retry-failed`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ providerRoute: 'auto' }),
+        }
+      );
+      const parsed = await readApiJson<{
+        sentCount?: number;
+        failedCount?: number;
+        providerCounts?: Partial<Record<EmailProviderId, number>>;
+        providersUsed?: EmailProviderId[];
+        resendQuota?: ResendQuotaStatus;
+        campaigns?: NewsletterCampaignRecord[];
+        message?: string;
+        error?: string;
+      }>(res);
+      if (!parsed.ok) {
+        showStatusMessage(parsed.data.error || 'Retry failed.', 'error');
+        return;
+      }
+      if (parsed.data.resendQuota) setResendQuota(parsed.data.resendQuota);
+      if (Array.isArray(parsed.data.campaigns)) setCampaigns(parsed.data.campaigns);
+      const recovered = Number(parsed.data.sentCount ?? 0);
+      const stillFailed = Number(parsed.data.failedCount ?? 0);
+      setReceipts((prev) =>
+        prev.map((r) => {
+          if (r.waveKey !== waveKey) return r;
+          const mergedCounts: Partial<Record<EmailProviderId, number>> = { ...r.providerCounts };
+          for (const [k, v] of Object.entries(parsed.data.providerCounts ?? {})) {
+            const id = k as EmailProviderId;
+            mergedCounts[id] = (mergedCounts[id] ?? 0) + Number(v || 0);
+          }
+          return {
+            ...r,
+            sentCount: r.sentCount + recovered,
+            failedCount: stillFailed,
+            status: stillFailed === 0 ? 'delivered' : 'partial',
+            providerCounts: mergedCounts,
+            message: parsed.data.message || r.message,
+          };
+        })
+      );
+      showStatusMessage(parsed.data.message || `Recovered ${recovered} failed emails.`, 'success');
+    } catch {
+      showStatusMessage('Network error retrying failed recipients.', 'error');
+    } finally {
+      setRetryingCampaignId(null);
+    }
+  };
+
+  const formatProviderBreakdown = (counts: Partial<Record<EmailProviderId, number>>) => {
+    const entries = (Object.entries(counts) as Array<[EmailProviderId, number]>).filter(
+      ([, count]) => Number(count) > 0
+    );
+    if (entries.length === 0) return 'No mailer accepted';
+    return entries.map(([id, count]) => `${PROVIDER_LABELS[id]}: ${count}`).join(' · ');
+  };
+
+  const totalReceiptsSent = receipts.reduce((sum, r) => sum + r.sentCount, 0);
+  const totalReceiptsFailed = receipts.reduce((sum, r) => sum + r.failedCount, 0);
+  const totalReceiptsDuplicatesSkipped = receipts.reduce(
+    (sum, r) => sum + r.alreadySentSkipped,
+    0
+  );
+
+  return (
+    <div className="space-y-5">
+      {/* Top Simple Status Bar: Today's 600/day Capacity + 1-Click Mailer Check */}
+      <section className="rounded-2xl bg-white dark:bg-[#0F1623] border border-[#E5E7EB] dark:border-slate-800 p-4 sm:p-5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-3.5 min-w-0">
+            <div className="w-11 h-11 rounded-xl bg-[#EBF4FF] dark:bg-blue-950/60 flex items-center justify-center shrink-0">
+              <Send className="w-5 h-5 text-[#2563EB] dark:text-blue-400" />
+            </div>
+            <div className="min-w-0">
+              <h2 className="text-base sm:text-lg font-bold text-[#111827] dark:text-white tracking-tight">
+                Quick Wave Sender (50 / Wave)
+              </h2>
+              <p className="text-xs sm:text-[13px] text-[#6B7280] dark:text-slate-400">
+                Rotate Resend → Mailjet → Brevo (150 in a row), zero duplicates, live inbox check.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <div className="px-3 py-2 rounded-xl bg-[#F8FAFC] dark:bg-slate-900 border border-[#E5E7EB] dark:border-slate-800 text-xs">
+              <span className="text-[#6B7280] dark:text-slate-400">Today left: </span>
+              <span
+                className={`font-bold font-mono tabular-nums ${
+                  quotaSummary.severity === 'exhausted'
+                    ? 'text-[#DC2626] dark:text-red-400'
+                    : quotaSummary.severity === 'critical' || quotaSummary.severity === 'warning'
+                    ? 'text-[#D97706] dark:text-amber-400'
+                    : 'text-[#16A34A] dark:text-emerald-400'
+                }`}
+              >
+                {quotaSummary.remainingLast24h.toLocaleString()} / {quotaSummary.dailyLimit.toLocaleString()}
+              </span>
+            </div>
+
+            <button
+              type="button"
+              onClick={handleCheckProviderKeys}
+              disabled={checkingKeys}
+              className="inline-flex items-center gap-1.5 min-h-[40px] px-3.5 rounded-xl border border-[#E5E7EB] dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-[#F8FAFC] dark:hover:bg-slate-800 text-xs font-semibold text-[#111827] dark:text-slate-200 transition-colors cursor-pointer whitespace-nowrap"
+            >
+              {checkingKeys ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#2563EB]" />
+              ) : (
+                <KeyRound className="w-3.5 h-3.5 text-[#2563EB] dark:text-blue-400" />
+              )}
+              <span>{checkingKeys ? 'Checking…' : 'Check Mailers'}</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Quota Progress Track */}
+        <div className="mt-4 space-y-1.5">
+          <div className="h-2 w-full rounded-full bg-[#F1F5F9] dark:bg-slate-800 overflow-hidden">
+            <div
+              className={`h-full rounded-full transition-all duration-300 ${
+                quotaSummary.severity === 'exhausted'
+                  ? 'bg-[#DC2626]'
+                  : quotaSummary.severity === 'critical'
+                  ? 'bg-[#EA580C]'
+                  : quotaSummary.severity === 'warning'
+                  ? 'bg-[#D97706]'
+                  : 'bg-[#16A34A]'
+              }`}
+              style={{ width: `${Math.max(2, quotaSummary.percentUsed)}%` }}
+            />
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-[#6B7280] dark:text-slate-400">
+            <span className="tabular-nums">
+              Active mailers:{' '}
+              {configuredProviders.length > 0
+                ? configuredProviders
+                    .map((id) => {
+                      const rem = resendQuota?.providers?.[id]?.remainingLast24h;
+                      return rem !== undefined
+                        ? `${PROVIDER_LABELS[id]} (${rem} left)`
+                        : PROVIDER_LABELS[id];
+                    })
+                    .join(' · ')
+                : 'None connected'}
+            </span>
+            <span className="tabular-nums">
+              {activeSubscriberCount.toLocaleString()} active contacts · {emailWaves.length} waves
+            </span>
+          </div>
+        </div>
+
+        {/* Inline Provider Key Diagnostics Result */}
+        {showKeyDetails && providerChecks && (
+          <div className="mt-4 pt-4 border-t border-[#E5E7EB] dark:border-slate-800 space-y-2.5">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold text-[#111827] dark:text-white">
+                Live Mailer Connection Check
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowKeyDetails(false)}
+                className="text-xs font-medium text-[#6B7280] hover:text-[#111827] dark:text-slate-400 dark:hover:text-white cursor-pointer"
+              >
+                Hide
+              </button>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+              {providerChecks.map((item) => (
+                <div
+                  key={item.id}
+                  className={`rounded-xl border p-3 text-xs space-y-1 ${
+                    !item.configured
+                      ? 'border-[#E5E7EB] dark:border-slate-800 bg-[#F8FAFC] dark:bg-slate-900/50'
+                      : item.ok
+                      ? 'border-emerald-200 dark:border-emerald-900/70 bg-emerald-50/60 dark:bg-emerald-950/30'
+                      : 'border-amber-200 dark:border-amber-900/70 bg-amber-50/70 dark:bg-amber-950/30'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-[#111827] dark:text-white">{item.label}</span>
+                    <span
+                      className={`font-semibold ${
+                        !item.configured
+                          ? 'text-[#6B7280] dark:text-slate-400'
+                          : item.ok
+                          ? 'text-[#16A34A] dark:text-emerald-400'
+                          : 'text-[#D97706] dark:text-amber-400'
+                      }`}
+                    >
+                      {item.summary}
+                    </span>
+                  </div>
+                  <p className="text-[11.5px] text-[#4B5563] dark:text-slate-300 leading-relaxed">
+                    {item.detail}
+                  </p>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* Clean 3-Step Navigation Bar */}
+      <nav aria-label="Quick send steps" className="grid grid-cols-3 gap-2 sm:gap-3">
+        {[
+          {
+            num: 1 as QuickStep,
+            title: '1. Template & Monitors',
+            sub:
+              parsedPersonalMonitors.valid.length > 0
+                ? `${selectedTemplate.label} · +${parsedPersonalMonitors.valid.length} inbox`
+                : selectedTemplate.label,
+          },
+          {
+            num: 2 as QuickStep,
+            title: '2. Choose Waves',
+            sub:
+              selectedWaves.length > 0
+                ? `${selectedWaves.length} wave${selectedWaves.length === 1 ? '' : 's'} · ${totalSelectedSubscribersOnly} unsent`
+                : 'Pick 1–4 waves (50/w)',
+          },
+          {
+            num: 3 as QuickStep,
+            title: '3. Review & Send',
+            sub:
+              receipts.length > 0
+                ? `${totalReceiptsSent} accepted`
+                : 'Immediate dispatch',
+          },
+        ].map((item) => {
+          const active = step === item.num;
+          const completed =
+            (item.num === 1 && step > 1) ||
+            (item.num === 2 && step > 2 && selectedWaves.length > 0);
+          return (
+            <button
+              key={item.num}
+              type="button"
+              onClick={() => !isDispatching && setStep(item.num)}
+              className={`min-h-[56px] rounded-2xl border px-3 sm:px-4 py-2.5 text-left transition-colors cursor-pointer ${
+                active
+                  ? 'border-[#2563EB] bg-white dark:bg-[#0F1623] ring-1 ring-[#2563EB]/20'
+                  : 'border-[#E5E7EB] dark:border-slate-800 bg-white/80 dark:bg-[#0F1623]/70 hover:border-slate-300 dark:hover:border-slate-700'
+              }`}
+            >
+              <div className="flex items-center gap-1.5">
+                {completed && (
+                  <CheckCircle2 className="w-3.5 h-3.5 text-[#16A34A] dark:text-emerald-400 shrink-0" />
+                )}
+                <span
+                  className={`text-xs sm:text-[13px] font-bold truncate ${
+                    active
+                      ? 'text-[#2563EB] dark:text-blue-400'
+                      : 'text-[#111827] dark:text-slate-100'
+                  }`}
+                >
+                  {item.title}
+                </span>
+              </div>
+              <div className="text-[11px] text-[#6B7280] dark:text-slate-400 truncate mt-0.5 tabular-nums">
+                {item.sub}
+              </div>
+            </button>
+          );
+        })}
+      </nav>
+
+      {/* ==================================================================== */}
+      {/* STEP 1: CHOOSE TEMPLATE + PERSONAL INBOX MONITORS                    */}
+      {/* ==================================================================== */}
+      {step === 1 && (
+        <section className="rounded-2xl bg-white dark:bg-[#0F1623] border border-[#E5E7EB] dark:border-slate-800 p-4 sm:p-6 space-y-5">
+          <div>
+            <h3 className="text-base font-bold text-[#111827] dark:text-white">
+              Step 1 — Pick an Email Template
+            </h3>
+            <p className="text-xs sm:text-[13px] text-[#6B7280] dark:text-slate-400 mt-0.5">
+              Tap a ready-made email below. No separate test send is required before real sending.
+            </p>
+          </div>
+
+          {/* 2-Column Clean Pastel Icon Square Cards */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            {EMAIL_COMPOSER_TEMPLATES.map((tpl) => {
+              const visual = TEMPLATE_VISUALS[tpl.id] ?? {
+                icon: FileText,
+                tileBg: 'bg-slate-100 dark:bg-slate-800',
+                iconColor: 'text-slate-700 dark:text-slate-300',
+              };
+              const Icon = visual.icon;
+              const isSelected = selectedTemplateId === tpl.id;
+              return (
+                <button
+                  key={tpl.id}
+                  type="button"
+                  onClick={() => handleSelectTemplate(tpl.id)}
+                  className={`flex items-start gap-3.5 p-3.5 sm:p-4 rounded-2xl border text-left transition-all cursor-pointer min-h-[76px] ${
+                    isSelected
+                      ? 'border-[#2563EB] bg-[#F8FBFF] dark:bg-blue-950/25 ring-1 ring-[#2563EB]/20'
+                      : 'border-[#E5E7EB] dark:border-slate-800 bg-white dark:bg-[#0F1623] hover:bg-[#F8FAFC] dark:hover:bg-slate-900/60'
+                  }`}
+                >
+                  <div
+                    className={`w-11 h-11 rounded-xl ${visual.tileBg} flex items-center justify-center shrink-0`}
+                  >
+                    <Icon className={`w-5 h-5 ${visual.iconColor}`} />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-sm font-bold text-[#111827] dark:text-white leading-snug">
+                        {tpl.label}
+                      </span>
+                      {isSelected && (
+                        <CheckCircle2 className="w-4 h-4 text-[#2563EB] dark:text-blue-400 shrink-0" />
+                      )}
+                    </div>
+                    <p className="text-xs text-[#6B7280] dark:text-slate-400 mt-0.5 line-clamp-2 leading-relaxed">
+                      {tpl.description}
+                    </p>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Personal Inbox Monitor (1-3 Personal Emails Included Automatically in Every Live Wave) */}
+          <div className="rounded-2xl border border-emerald-200/80 dark:border-emerald-900/60 bg-[#F4FBF7] dark:bg-emerald-950/20 p-4 space-y-2.5">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-[#EAFBF2] dark:bg-emerald-950/70 flex items-center justify-center shrink-0">
+                <Eye className="w-5 h-5 text-[#16A34A] dark:text-emerald-400" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="text-sm font-bold text-[#111827] dark:text-white">
+                  Personal Inbox Monitor (1–3 of Your Own Emails)
+                </div>
+                <p className="text-xs text-[#4B5563] dark:text-slate-300 leading-relaxed mt-0.5">
+                  Add up to 3 emails you personally access (e.g. Gmail, Yahoo, Outlook). They are
+                  automatically included inside every real wave you send—so you get real proof it
+                  landed in Primary Inbox (not Spam) and can click through to trigger your Admin
+                  visitor alert.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+              <input
+                type="text"
+                value={personalMonitorInput}
+                onChange={(e) => setPersonalMonitorInput(e.target.value)}
+                placeholder="e.g. you@gmail.com, second@yahoo.com, third@outlook.com"
+                className="flex-1 min-h-[44px] px-3.5 rounded-xl border border-[#D1D5DB] dark:border-slate-700 bg-white dark:bg-slate-900 text-sm text-[#111827] dark:text-white placeholder:text-[#9CA3AF] focus:outline-none focus:border-[#16A34A]"
+              />
+              <button
+                type="button"
+                onClick={handleSendOptionalStandaloneTest}
+                disabled={sendingStandaloneTest || parsedPersonalMonitors.valid.length === 0}
+                title="Optional: you do not need to send a test before real sending"
+                className="inline-flex items-center justify-center gap-1.5 min-h-[44px] px-4 rounded-xl border border-[#D1D5DB] dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-[#F8FAFC] dark:hover:bg-slate-800 disabled:opacity-45 text-xs font-semibold text-[#374151] dark:text-slate-200 cursor-pointer whitespace-nowrap"
+              >
+                {sendingStandaloneTest ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Mail className="w-3.5 h-3.5 text-[#16A34A]" />
+                )}
+                <span>{sendingStandaloneTest ? 'Sending…' : 'Optional Quick Test'}</span>
+              </button>
+            </div>
+
+            {parsedPersonalMonitors.invalid.length > 0 ? (
+              <p className="text-xs font-medium text-[#DC2626] dark:text-red-400">
+                Check email format: {parsedPersonalMonitors.invalid[0]}
+              </p>
+            ) : parsedPersonalMonitors.valid.length > 0 ? (
+              <p className="text-xs font-medium text-[#15803D] dark:text-emerald-400">
+                Active ({parsedPersonalMonitors.valid.length}/3):{' '}
+                {parsedPersonalMonitors.valid.join(', ')} — saved on this device &amp; included live
+                in every wave.
+              </p>
+            ) : (
+              <p className="text-[11.5px] text-[#6B7280] dark:text-slate-400">
+                Optional — leave blank if you only want to send to wave contacts.
+              </p>
+            )}
+          </div>
+
+          {/* Clean Subject Preview + Optional Edit Toggle */}
+          <div className="border-t border-[#E5E7EB] dark:border-slate-800 pt-4 space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="text-[11px] font-semibold text-[#6B7280] dark:text-slate-400">
+                  Selected Subject Line
+                </div>
+                <div className="text-sm font-semibold text-[#111827] dark:text-white truncate">
+                  {subject}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowMessageEditor((v) => !v)}
+                className="inline-flex items-center gap-1.5 min-h-[40px] px-3.5 rounded-xl border border-[#E5E7EB] dark:border-slate-700 text-xs font-semibold text-[#374151] dark:text-slate-200 hover:bg-[#F8FAFC] dark:hover:bg-slate-800 cursor-pointer self-start sm:self-auto whitespace-nowrap"
+              >
+                {showMessageEditor ? (
+                  <>
+                    <ChevronUp className="w-4 h-4" />
+                    <span>Hide Editor</span>
+                  </>
+                ) : (
+                  <>
+                    <ChevronDown className="w-4 h-4" />
+                    <span>Edit Subject or Message</span>
+                  </>
+                )}
+              </button>
+            </div>
+
+            {showMessageEditor && (
+              <div className="space-y-3 pt-2">
+                <div>
+                  <label className="block text-xs font-semibold text-[#374151] dark:text-slate-300 mb-1">
+                    Email Subject
+                  </label>
+                  <input
+                    type="text"
+                    value={subject}
+                    onChange={(e) => setSubject(e.target.value)}
+                    className="w-full min-h-[44px] px-3.5 rounded-xl border border-[#D1D5DB] dark:border-slate-700 bg-white dark:bg-slate-900 text-sm text-[#111827] dark:text-white focus:outline-none focus:border-[#2563EB]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-[#374151] dark:text-slate-300 mb-1">
+                    Email Message
+                  </label>
+                  <textarea
+                    rows={6}
+                    value={bodyText}
+                    onChange={(e) => setBodyText(e.target.value)}
+                    className="w-full p-3.5 rounded-xl border border-[#D1D5DB] dark:border-slate-700 bg-white dark:bg-slate-900 text-sm text-[#111827] dark:text-white focus:outline-none focus:border-[#2563EB] leading-relaxed"
+                  />
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-[#374151] dark:text-slate-300 mb-1">
+                      Button Text
+                    </label>
+                    <input
+                      type="text"
+                      value={ctaLabel}
+                      onChange={(e) => setCtaLabel(e.target.value)}
+                      className="w-full min-h-[44px] px-3.5 rounded-xl border border-[#D1D5DB] dark:border-slate-700 bg-white dark:bg-slate-900 text-sm text-[#111827] dark:text-white focus:outline-none focus:border-[#2563EB]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-[#374151] dark:text-slate-300 mb-1">
+                      Button Link
+                    </label>
+                    <input
+                      type="url"
+                      value={ctaUrl}
+                      onChange={(e) => setCtaUrl(e.target.value)}
+                      className="w-full min-h-[44px] px-3.5 rounded-xl border border-[#D1D5DB] dark:border-slate-700 bg-white dark:bg-slate-900 text-sm text-[#111827] dark:text-white focus:outline-none focus:border-[#2563EB]"
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="pt-2 flex items-center justify-end">
+            <button
+              type="button"
+              onClick={() => {
+                if (parsedPersonalMonitors.invalid.length > 0) {
+                  showStatusMessage(
+                    `Please fix invalid email: ${parsedPersonalMonitors.invalid[0]}`,
+                    'error'
+                  );
+                  return;
+                }
+                if (selectedWaveKeys.length === 0 && emailWaves.length > 0) {
+                  handleSelectNextWaves(3);
+                }
+                setStep(2);
+              }}
+              className="inline-flex items-center justify-center gap-2 min-h-[48px] px-6 rounded-xl bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-sm font-bold transition-colors cursor-pointer w-full sm:w-auto"
+            >
+              <span>Next: Choose Waves</span>
+              <ArrowRight className="w-4 h-4" />
+            </button>
+          </div>
+        </section>
+      )}
+
+      {/* ==================================================================== */}
+      {/* STEP 2: CHOOSE WAVES (50/WAVE · ROTATE MAILERS · ZERO DUPLICATES)    */}
+      {/* ==================================================================== */}
+      {step === 2 && (
+        <section className="rounded-2xl bg-white dark:bg-[#0F1623] border border-[#E5E7EB] dark:border-slate-800 p-4 sm:p-6 space-y-5">
+          <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+            <div>
+              <h3 className="text-base font-bold text-[#111827] dark:text-white">
+                Step 2 — Choose Waves (50 per Wave · Send 150 in a Row)
+              </h3>
+              <p className="text-xs sm:text-[13px] text-[#6B7280] dark:text-slate-400 mt-0.5">
+                Pick 1 to {MAX_CONSECUTIVE_WAVES} unsent waves. Previously emailed contacts are
+                isolated automatically.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={handleSplitInto50PerWave}
+                disabled={splittingWaves || activeSubscriberCount === 0}
+                className="inline-flex items-center gap-1.5 min-h-[42px] px-3.5 rounded-xl bg-[#EAFBF2] dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-[#15803D] dark:text-emerald-300 hover:bg-emerald-100/70 dark:hover:bg-emerald-900/50 disabled:opacity-50 text-xs font-bold cursor-pointer whitespace-nowrap"
+              >
+                {splittingWaves ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Wand2 className="w-3.5 h-3.5" />
+                )}
+                <span>
+                  {splittingWaves
+                    ? 'Splitting…'
+                    : confirmResplit
+                    ? 'Confirm: Split All into 50/Wave'
+                    : 'Split Audience into 50 / Wave'}
+                </span>
+              </button>
+
+              {emailWaves.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => handleSelectNextWaves(3)}
+                  className="inline-flex items-center gap-1.5 min-h-[42px] px-3.5 rounded-xl border border-[#E5E7EB] dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-[#F8FAFC] dark:hover:bg-slate-800 text-xs font-semibold text-[#111827] dark:text-slate-200 cursor-pointer whitespace-nowrap"
+                >
+                  <Sparkles className="w-3.5 h-3.5 text-[#2563EB]" />
+                  <span>Select Next 3 Unsent (150)</span>
+                </button>
+              )}
+
+              {selectedWaveKeys.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedWaveKeys([])}
+                  className="inline-flex items-center min-h-[42px] px-3 rounded-xl text-xs font-semibold text-[#6B7280] hover:text-[#111827] dark:text-slate-400 dark:hover:text-white cursor-pointer"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+          </div>
+
+          {confirmResplit && (
+            <div className="rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 p-3 text-xs text-amber-900 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2">
+              <span>
+                This organizes all {activeSubscriberCount.toLocaleString()} active contacts into
+                clean 50-contact waves while preserving every contact’s already-sent status.
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleSplitInto50PerWave}
+                  className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold cursor-pointer"
+                >
+                  Yes, Split into 50s
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmResplit(false)}
+                  className="px-3 py-1.5 rounded-lg border border-amber-300 dark:border-amber-700 font-semibold cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Mailer Rotation & Duplicate Isolation Controls */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 rounded-2xl border border-[#E5E7EB] dark:border-slate-800 bg-[#F8FAFC] dark:bg-slate-900/50 p-3.5">
+            <div className="space-y-2">
+              <div className="text-xs font-bold text-[#111827] dark:text-white">
+                Mailer Assignment per Wave
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setRoutingMode('rotate_per_wave')}
+                  className={`min-h-[42px] px-3 py-2 rounded-xl border text-left text-xs font-semibold transition-colors cursor-pointer ${
+                    routingMode === 'rotate_per_wave'
+                      ? 'border-[#2563EB] bg-white dark:bg-slate-900 text-[#2563EB] dark:text-blue-400'
+                      : 'border-[#E5E7EB] dark:border-slate-800 bg-transparent text-[#4B5563] dark:text-slate-300'
+                  }`}
+                >
+                  <div>Rotate Mailers</div>
+                  <div className="text-[10.5px] font-normal opacity-80">
+                    Resend → Mailjet → Brevo
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRoutingMode('balanced_all')}
+                  className={`min-h-[42px] px-3 py-2 rounded-xl border text-left text-xs font-semibold transition-colors cursor-pointer ${
+                    routingMode === 'balanced_all'
+                      ? 'border-[#2563EB] bg-white dark:bg-slate-900 text-[#2563EB] dark:text-blue-400'
+                      : 'border-[#E5E7EB] dark:border-slate-800 bg-transparent text-[#4B5563] dark:text-slate-300'
+                  }`}
+                >
+                  <div>Balanced Mix</div>
+                  <div className="text-[10.5px] font-normal opacity-80">
+                    Split every wave across all 3
+                  </div>
+                </button>
+              </div>
+            </div>
+
+            <div className="flex items-center">
+              <label className="flex items-start gap-3 cursor-pointer p-2 rounded-xl hover:bg-white/80 dark:hover:bg-slate-900/80 w-full">
+                <input
+                  type="checkbox"
+                  checked={skipAlreadySent}
+                  onChange={(e) => setSkipAlreadySent(e.target.checked)}
+                  className="mt-0.5 w-4 h-4 rounded accent-[#16A34A] cursor-pointer shrink-0"
+                />
+                <div className="space-y-0.5">
+                  <div className="text-xs font-bold text-[#111827] dark:text-white">
+                    Isolate already-sent contacts (Zero Duplicates)
+                  </div>
+                  <p className="text-[11.5px] text-[#6B7280] dark:text-slate-400 leading-snug">
+                    Automatically skips anyone already emailed in previous waves so no person gets
+                    the email twice.
+                  </p>
+                </div>
+              </label>
+            </div>
+          </div>
+
+          {/* Waves Selection Grid */}
+          {emailWaves.length === 0 ? (
+            <div className="rounded-2xl border border-dashed border-[#D1D5DB] dark:border-slate-700 p-8 text-center space-y-3">
+              <div className="w-12 h-12 rounded-2xl bg-[#EBF4FF] dark:bg-blue-950/60 flex items-center justify-center mx-auto">
+                <Layers className="w-6 h-6 text-[#2563EB] dark:text-blue-400" />
+              </div>
+              <div className="space-y-1">
+                <div className="text-sm font-bold text-[#111827] dark:text-white">
+                  No waves created yet
+                </div>
+                <p className="text-xs text-[#6B7280] dark:text-slate-400 max-w-md mx-auto">
+                  {activeSubscriberCount > 0
+                    ? `You have ${activeSubscriberCount.toLocaleString()} active contacts ready. Click "Split Audience into 50 / Wave" above.`
+                    : 'Import your email contacts first, then split them into 50-contact waves.'}
+                </p>
+              </div>
+              {activeSubscriberCount === 0 && (
+                <button
+                  type="button"
+                  onClick={() => onOpenSection('audience')}
+                  className="inline-flex items-center gap-1.5 min-h-[44px] px-5 rounded-xl bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-bold cursor-pointer"
+                >
+                  <Users className="w-4 h-4" />
+                  <span>Go to Audience &amp; Import CSV</span>
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 max-h-[420px] overflow-y-auto pr-1">
+              {emailWaves.map((wave) => {
+                const isSelected = selectedWaveKeys.includes(wave.waveKey);
+                const selectIndex = selectedWaveKeys.indexOf(wave.waveKey);
+                const assignedMailer =
+                  isSelected && routingMode === 'rotate_per_wave'
+                    ? waveAssignedProviders[selectIndex]
+                    : undefined;
+                const activeCount = wave.activeCount || 0;
+                const sentCount = wave.sentCount || 0;
+                const unsentCount = Math.max(0, activeCount - sentCount);
+                const fullySentIsolated = skipAlreadySent && activeCount > 0 && unsentCount === 0;
+                const displayCount = skipAlreadySent ? unsentCount : activeCount;
+
+                return (
+                  <button
+                    key={wave.waveKey}
+                    type="button"
+                    disabled={activeCount === 0 || fullySentIsolated}
+                    onClick={() => toggleWaveKey(wave.waveKey)}
+                    className={`flex items-center gap-3 p-3.5 rounded-2xl border text-left transition-all cursor-pointer min-h-[72px] disabled:opacity-55 disabled:cursor-not-allowed ${
+                      isSelected
+                        ? 'border-[#2563EB] bg-[#F8FBFF] dark:bg-blue-950/30 ring-1 ring-[#2563EB]/20'
+                        : 'border-[#E5E7EB] dark:border-slate-800 bg-white dark:bg-[#0F1623] hover:bg-[#F8FAFC] dark:hover:bg-slate-900/60'
+                    }`}
+                  >
+                    <div
+                      className={`w-7 h-7 rounded-lg flex items-center justify-center text-xs font-bold shrink-0 border ${
+                        isSelected
+                          ? 'bg-[#2563EB] border-[#2563EB] text-white'
+                          : fullySentIsolated
+                          ? 'bg-[#EAFBF2] dark:bg-emerald-950/50 border-emerald-300 dark:border-emerald-800 text-[#16A34A]'
+                          : 'bg-[#F8FAFC] dark:bg-slate-900 border-[#D1D5DB] dark:border-slate-700 text-transparent'
+                      }`}
+                    >
+                      {isSelected ? selectIndex + 1 : <Check className="w-3.5 h-3.5" />}
+                    </div>
+
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-sm font-bold text-[#111827] dark:text-white truncate">
+                          {wave.label || wave.waveKey}
+                        </span>
+                        <span className="text-xs font-mono font-bold text-[#111827] dark:text-slate-200 tabular-nums shrink-0">
+                          {displayCount.toLocaleString()}
+                        </span>
+                      </div>
+                      <div className="text-[11.5px] text-[#6B7280] dark:text-slate-400 truncate mt-0.5 tabular-nums">
+                        {assignedMailer ? (
+                          <span className="text-[#2563EB] dark:text-blue-400 font-semibold">
+                            Assigned: {PROVIDER_LABELS[assignedMailer]} (auto-failover)
+                          </span>
+                        ) : fullySentIsolated ? (
+                          <span className="text-[#16A34A] dark:text-emerald-400 font-medium">
+                            All {activeCount} sent · Isolated (no dupes)
+                          </span>
+                        ) : sentCount > 0 ? (
+                          <span>
+                            {unsentCount} unsent · {sentCount} already isolated
+                          </span>
+                        ) : (
+                          'Ready to send'
+                        )}
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Selection Footer */}
+          <div className="pt-3 border-t border-[#E5E7EB] dark:border-slate-800 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
+            <button
+              type="button"
+              onClick={() => setStep(1)}
+              className="inline-flex items-center justify-center gap-1.5 min-h-[44px] px-4 rounded-xl border border-[#E5E7EB] dark:border-slate-700 text-xs font-semibold text-[#374151] dark:text-slate-200 hover:bg-[#F8FAFC] dark:hover:bg-slate-800 cursor-pointer"
+            >
+              <ArrowLeft className="w-4 h-4" />
+              <span>Back to Templates</span>
+            </button>
+
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
+              <div className="text-xs text-[#4B5563] dark:text-slate-300 text-center sm:text-right tabular-nums">
+                Selected:{' '}
+                <strong className="text-[#111827] dark:text-white">
+                  {selectedWaves.length} wave{selectedWaves.length === 1 ? '' : 's'} (
+                  {totalSelectedSubscribersOnly.toLocaleString()} unsent
+                  {parsedPersonalMonitors.valid.length > 0
+                    ? ` + ${parsedPersonalMonitors.valid.length} inbox check/wave`
+                    : ''}
+                  )
+                </strong>
+              </div>
+              <button
+                type="button"
+                disabled={selectedWaves.length === 0}
+                onClick={() => {
+                  setReceipts([]);
+                  setStep(3);
+                }}
+                className="inline-flex items-center justify-center gap-2 min-h-[48px] px-6 rounded-xl bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-45 text-white text-sm font-bold transition-colors cursor-pointer"
+              >
+                <span>Next: Review &amp; Send</span>
+                <ArrowRight className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+        </section>
+      )}
+
+      {/* ==================================================================== */}
+      {/* STEP 3: REVIEW, FAST SEND & LIVE DELIVERY CONFIRMATION RECEIPTS      */}
+      {/* ==================================================================== */}
+      {step === 3 && (
+        <div className="space-y-4">
+          <section className="rounded-2xl bg-white dark:bg-[#0F1623] border border-[#E5E7EB] dark:border-slate-800 p-4 sm:p-6 space-y-5">
+            <div>
+              <h3 className="text-base font-bold text-[#111827] dark:text-white">
+                Step 3 — Review &amp; Send Immediately
+              </h3>
+              <p className="text-xs sm:text-[13px] text-[#6B7280] dark:text-slate-400 mt-0.5">
+                Each wave dispatches immediately via its assigned mailer with instant failover if
+                any mailer is unavailable.
+              </p>
+            </div>
+
+            {/* Clean Hairline Summary Rows */}
+            <div className="divide-y divide-[#E5E7EB] dark:divide-slate-800 border-y border-[#E5E7EB] dark:border-slate-800 text-sm">
+              <div className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+                <span className="text-xs font-medium text-[#6B7280] dark:text-slate-400">
+                  Template &amp; Subject
+                </span>
+                <span className="font-semibold text-[#111827] dark:text-white sm:text-right truncate max-w-xl">
+                  {selectedTemplate.label} — “{subject}”
+                </span>
+              </div>
+
+              <div className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+                <span className="text-xs font-medium text-[#6B7280] dark:text-slate-400">
+                  Wave &amp; Mailer Sequence ({selectedWaves.length})
+                </span>
+                <span className="font-semibold text-[#111827] dark:text-white sm:text-right tabular-nums">
+                  {selectedWaves
+                    .map((w, i) => {
+                      const prov = waveAssignedProviders[i];
+                      const cnt = getWavePendingCount(w);
+                      return `${w.label || w.waveKey} (${cnt})${
+                        prov ? ` → ${PROVIDER_LABELS[prov]}` : ''
+                      }`;
+                    })
+                    .join(' · ')}
+                </span>
+              </div>
+
+              <div className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+                <span className="text-xs font-medium text-[#6B7280] dark:text-slate-400">
+                  Duplicate Protection
+                </span>
+                <span className="text-xs sm:text-sm font-semibold text-[#16A34A] dark:text-emerald-400 sm:text-right">
+                  {skipAlreadySent
+                    ? 'Active — previously emailed contacts are isolated automatically'
+                    : 'Off — will send to all active wave contacts'}
+                </span>
+              </div>
+
+              <div className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+                <span className="text-xs font-medium text-[#6B7280] dark:text-slate-400">
+                  Personal Inbox Monitors
+                </span>
+                <span className="text-xs sm:text-sm font-medium text-[#111827] dark:text-slate-200 sm:text-right">
+                  {parsedPersonalMonitors.valid.length > 0
+                    ? `${parsedPersonalMonitors.valid.join(', ')} (included live in each wave)`
+                    : 'None added (optional)'}
+                </span>
+              </div>
+            </div>
+
+            {/* Quota or Auth Warning Banner */}
+            {(quotaSummary.exceedsPlannedDispatch || quotaSummary.severity === 'exhausted') && (
+              <div className="rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50/80 dark:bg-amber-950/35 p-3.5 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2.5">
+                <AlertTriangle className="w-4 h-4 text-[#D97706] shrink-0 mt-0.5" />
+                <div className="space-y-0.5">
+                  <div className="font-bold">{quotaSummary.headline}</div>
+                  <p className="leading-relaxed">
+                    Selected waves total {totalSelectedContacts.toLocaleString()} emails, while{' '}
+                    {quotaSummary.remainingLast24h.toLocaleString()} daily free slots remain right
+                    now. Emails beyond the 600/day free cap pause cleanly with zero errors.
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {failedProviderChecks.length > 0 && (
+              <div className="rounded-xl border border-blue-200 dark:border-blue-900/70 bg-[#F8FBFF] dark:bg-blue-950/30 p-3.5 text-xs text-slate-700 dark:text-slate-300 flex items-start gap-2.5">
+                <ShieldCheck className="w-4 h-4 text-[#2563EB] dark:text-blue-400 shrink-0 mt-0.5" />
+                <div>
+                  <strong>Auto-failover active:</strong>{' '}
+                  {failedProviderChecks.map((f) => f.label).join(', ')} needs a key fix, so your
+                  healthy mailers will automatically cover its waves with zero lost emails.
+                </div>
+              </div>
+            )}
+
+            {/* Action Buttons */}
+            <div className="flex flex-col-reverse sm:flex-row items-stretch sm:items-center justify-between gap-3 pt-1">
+              <button
+                type="button"
+                disabled={isDispatching}
+                onClick={() => setStep(2)}
+                className="inline-flex items-center justify-center gap-1.5 min-h-[44px] px-4 rounded-xl border border-[#E5E7EB] dark:border-slate-700 text-xs font-semibold text-[#374151] dark:text-slate-200 hover:bg-[#F8FAFC] dark:hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+              >
+                <ArrowLeft className="w-4 h-4" />
+                <span>Change Waves</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={isDispatching || selectedWaves.length === 0 || !resendConfigured}
+                onClick={handleLaunchConsecutiveWaves}
+                className="inline-flex items-center justify-center gap-2 min-h-[48px] px-7 rounded-xl bg-[#16A34A] hover:bg-[#15803D] disabled:opacity-50 text-white text-sm font-bold shadow-xs transition-colors cursor-pointer"
+              >
+                {isDispatching ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Sending Waves Fast…</span>
+                  </>
+                ) : (
+                  <>
+                    <Send className="w-4 h-4" />
+                    <span>
+                      Send {selectedWaves.length} Wave{selectedWaves.length === 1 ? '' : 's'} Now (
+                      {totalSelectedSubscribersOnly.toLocaleString()}
+                      {parsedPersonalMonitors.valid.length > 0
+                        ? ` + ${parsedPersonalMonitors.valid.length} Inbox`
+                        : ''}
+                      )
+                    </span>
+                  </>
+                )}
+              </button>
+            </div>
+          </section>
+
+          {/* ================================================================ */}
+          {/* LIVE DELIVERY CONFIRMATION RECEIPTS                              */}
+          {/* ================================================================ */}
+          {receipts.length > 0 && (
+            <section className="rounded-2xl bg-white dark:bg-[#0F1623] border border-[#E5E7EB] dark:border-slate-800 p-4 sm:p-6 space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-[#E5E7EB] dark:border-slate-800">
+                <div>
+                  <h4 className="text-sm sm:text-base font-bold text-[#111827] dark:text-white">
+                    Live Delivery Confirmation Receipt
+                  </h4>
+                  <p className="text-xs text-[#6B7280] dark:text-slate-400 tabular-nums">
+                    {isDispatching
+                      ? 'Dispatching waves back-to-back in real time…'
+                      : `Completed: ${totalReceiptsSent.toLocaleString()} accepted by mailers${
+                          totalReceiptsDuplicatesSkipped > 0
+                            ? ` · ${totalReceiptsDuplicatesSkipped} duplicates isolated`
+                            : ''
+                        }${
+                          totalReceiptsFailed > 0
+                            ? ` · ${totalReceiptsFailed.toLocaleString()} not sent`
+                            : ' · 0 errors'
+                        }${lastRunElapsedMs ? ` · ${(lastRunElapsedMs / 1000).toFixed(1)}s total` : ''}`}
+                  </p>
+                </div>
+
+                {!isDispatching && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        handleSelectNextWaves(3);
+                        setReceipts([]);
+                        setStep(2);
+                      }}
+                      className="inline-flex items-center gap-1.5 min-h-[40px] px-3.5 rounded-xl bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-bold cursor-pointer whitespace-nowrap"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>Pick Next 3 Unsent Waves</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onOpenSection('history')}
+                      className="inline-flex items-center gap-1.5 min-h-[40px] px-3.5 rounded-xl border border-[#E5E7EB] dark:border-slate-700 text-xs font-semibold text-[#111827] dark:text-slate-200 hover:bg-[#F8FAFC] dark:hover:bg-slate-800 cursor-pointer whitespace-nowrap"
+                    >
+                      <span>Open Full Logs</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <div className="divide-y divide-[#E5E7EB] dark:divide-slate-800">
+                {receipts.map((rc) => {
+                  const hadFailoverWarning = rc.status === 'delivered' && rc.errors.length > 0;
+                  return (
+                    <div key={rc.waveKey} className="py-3.5 first:pt-0 last:pb-0 space-y-2">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          {rc.status === 'delivered' || rc.status === 'skipped_duplicate' ? (
+                            <CheckCircle2 className="w-5 h-5 text-[#16A34A] dark:text-emerald-400 shrink-0" />
+                          ) : rc.status === 'sending' ? (
+                            <Loader2 className="w-5 h-5 text-[#2563EB] animate-spin shrink-0" />
+                          ) : rc.status === 'partial' ? (
+                            <AlertTriangle className="w-5 h-5 text-[#D97706] shrink-0" />
+                          ) : rc.status === 'failed' ? (
+                            <XCircle className="w-5 h-5 text-[#DC2626] shrink-0" />
+                          ) : (
+                            <span className="w-5 h-5 rounded-full border-2 border-slate-300 dark:border-slate-700 shrink-0" />
+                          )}
+
+                          <div className="min-w-0">
+                            <div className="text-sm font-bold text-[#111827] dark:text-white flex flex-wrap items-center gap-2">
+                              <span>{rc.waveLabel}</span>
+                              <span className="text-xs font-mono font-normal text-[#6B7280] dark:text-slate-400">
+                                #{rc.waveKey}
+                              </span>
+                            </div>
+                            <div className="text-xs text-[#6B7280] dark:text-slate-400 tabular-nums">
+                              {rc.status === 'queued'
+                                ? `Queued (${rc.expectedCount} emails${
+                                    rc.assignedMailer
+                                      ? ` → ${PROVIDER_LABELS[rc.assignedMailer]}`
+                                      : ''
+                                  })…`
+                                : rc.status === 'sending'
+                                ? `Sending via ${
+                                    rc.assignedMailer
+                                      ? PROVIDER_LABELS[rc.assignedMailer]
+                                      : 'healthy mailers'
+                                  }…`
+                                : rc.status === 'skipped_duplicate'
+                                ? `All ${rc.alreadySentSkipped} contacts already emailed earlier — isolated cleanly`
+                                : `${formatProviderBreakdown(rc.providerCounts)}${
+                                    rc.alreadySentSkipped > 0
+                                      ? ` · ${rc.alreadySentSkipped} dupes skipped`
+                                      : ''
+                                  }${
+                                    rc.durationMs > 0
+                                      ? ` · ${(rc.durationMs / 1000).toFixed(1)}s`
+                                      : ''
+                                  }`}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-3 shrink-0">
+                          <div className="text-right tabular-nums">
+                            <div
+                              className={`text-sm font-bold font-mono ${
+                                rc.status === 'delivered' || rc.status === 'skipped_duplicate'
+                                  ? 'text-[#16A34A] dark:text-emerald-400'
+                                  : rc.status === 'partial'
+                                  ? 'text-[#D97706] dark:text-amber-400'
+                                  : rc.status === 'failed'
+                                  ? 'text-[#DC2626] dark:text-red-400'
+                                  : 'text-[#6B7280] dark:text-slate-400'
+                              }`}
+                            >
+                              {rc.status === 'queued' || rc.status === 'sending'
+                                ? `0 / ${rc.expectedCount}`
+                                : rc.status === 'skipped_duplicate'
+                                ? '0 duplicates sent'
+                                : `${rc.sentCount} / ${rc.expectedCount} accepted`}
+                            </div>
+                            {rc.failedCount > 0 && (
+                              <div className="text-[11px] text-[#DC2626] dark:text-red-400">
+                                {rc.failedCount} failed
+                              </div>
+                            )}
+                          </div>
+
+                          {rc.campaignId && rc.failedCount > 0 && (
+                            <button
+                              type="button"
+                              disabled={retryingCampaignId === rc.campaignId}
+                              onClick={() =>
+                                handleRetryReceiptCampaign(rc.campaignId!, rc.waveKey)
+                              }
+                              className="inline-flex items-center gap-1 min-h-[38px] px-3 rounded-xl border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/40 text-xs font-bold text-[#DC2626] dark:text-red-300 hover:bg-red-100 cursor-pointer whitespace-nowrap"
+                            >
+                              <RotateCcw
+                                className={`w-3.5 h-3.5 ${
+                                  retryingCampaignId === rc.campaignId ? 'animate-spin' : ''
+                                }`}
+                              />
+                              <span>Retry Failed</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Personal Inbox Monitor Confirmation */}
+                      {rc.monitorDeliveries.length > 0 && (
+                        <div className="ml-7 rounded-xl bg-[#EAFBF2] dark:bg-emerald-950/35 border border-emerald-200 dark:border-emerald-900/70 px-3 py-2 text-xs text-[#14532D] dark:text-emerald-200">
+                          <span className="font-bold">Your Personal Inbox Monitor Sent: </span>
+                          {rc.monitorDeliveries
+                            .map(
+                              (m) =>
+                                `${m.email} (${PROVIDER_LABELS[m.provider]} ${
+                                  m.status === 'sent' ? '✓' : '✗'
+                                })`
+                            )
+                            .join(', ')}
+                        </div>
+                      )}
+
+                      {/* Sample Mailer Receipts */}
+                      {rc.sampleDeliveries.length > 0 && (
+                        <div className="pl-7 text-[11.5px] text-[#4B5563] dark:text-slate-400 space-y-1">
+                          <div className="font-semibold text-[#16A34A] dark:text-emerald-400">
+                            Verified mailer receipts (sample):
+                          </div>
+                          <div className="flex flex-wrap gap-x-4 gap-y-1 font-mono text-[11px]">
+                            {rc.sampleDeliveries.slice(0, 3).map((d, i) => (
+                              <span key={`${d.email}-${i}`} className="truncate max-w-[260px]">
+                                {d.email} ({PROVIDER_LABELS[d.provider]}
+                                {d.messageId ? ` #${d.messageId.slice(0, 8)}` : ''})
+                              </span>
+                            ))}
+                            {rc.sentCount > 3 && (
+                              <span className="text-[#6B7280] dark:text-slate-500">
+                                +{(rc.sentCount - 3).toLocaleString()} more accepted
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      )}
+
+                      {hadFailoverWarning && (
+                        <div className="ml-7 rounded-lg bg-[#F8FAFC] dark:bg-slate-900 border border-[#E5E7EB] dark:border-slate-800 px-3 py-2 text-[11.5px] text-[#4B5563] dark:text-slate-300">
+                          <strong>Auto-failover worked:</strong> Healthy mailers covered every
+                          email in this wave. ({rc.errors[0]})
+                        </div>
+                      )}
+
+                      {rc.status !== 'delivered' &&
+                        rc.status !== 'skipped_duplicate' &&
+                        rc.errors.length > 0 && (
+                          <div className="ml-7 rounded-lg bg-red-50/70 dark:bg-red-950/30 border border-red-200/80 dark:border-red-900/70 px-3 py-2 text-[11.5px] text-[#991B1B] dark:text-red-300">
+                            {rc.errors[0]}
+                          </div>
+                        )}
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          )}
+        </div>
+      )}
+
+      {/* ==================================================================== */}
+      {/* SUCCESSFUL DELIVERY CONFIRMATION POP-UP MODAL                        */}
+      {/* ==================================================================== */}
+      {deliveryPopup && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/55 backdrop-blur-[2px]"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Delivery confirmation"
+        >
+          <div className="w-full max-w-md rounded-3xl bg-white dark:bg-[#0F1623] border border-[#E5E7EB] dark:border-slate-800 p-6 shadow-2xl space-y-5">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="w-12 h-12 rounded-2xl bg-[#EAFBF2] dark:bg-emerald-950/70 flex items-center justify-center shrink-0">
+                  <CheckCircle2 className="w-7 h-7 text-[#16A34A] dark:text-emerald-400" />
+                </div>
+                <div>
+                  <h3 className="text-lg font-bold text-[#111827] dark:text-white leading-tight">
+                    Delivery Confirmed!
+                  </h3>
+                  <p className="text-xs text-[#6B7280] dark:text-slate-400 tabular-nums mt-0.5">
+                    {deliveryPopup.wavesCompleted} wave
+                    {deliveryPopup.wavesCompleted === 1 ? '' : 's'} dispatched in{' '}
+                    {(deliveryPopup.elapsedMs / 1000).toFixed(1)}s
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDeliveryPopup(null)}
+                aria-label="Close delivery popup"
+                className="w-9 h-9 rounded-full bg-[#F3F4F6] dark:bg-slate-800 hover:bg-[#E5E7EB] flex items-center justify-center text-[#374151] dark:text-slate-200 cursor-pointer shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="divide-y divide-[#E5E7EB] dark:divide-slate-800 border-y border-[#E5E7EB] dark:border-slate-800 text-xs sm:text-[13px]">
+              <div className="py-2.5 flex items-center justify-between gap-2">
+                <span className="text-[#6B7280] dark:text-slate-400">Accepted by Mailers</span>
+                <span className="font-bold font-mono text-[#16A34A] dark:text-emerald-400 tabular-nums">
+                  {deliveryPopup.totalSent.toLocaleString()} emails
+                </span>
+              </div>
+              <div className="py-2.5 flex items-center justify-between gap-2">
+                <span className="text-[#6B7280] dark:text-slate-400">Mailer Split</span>
+                <span className="font-semibold text-[#111827] dark:text-white tabular-nums text-right">
+                  {formatProviderBreakdown(deliveryPopup.providerCounts)}
+                </span>
+              </div>
+              <div className="py-2.5 flex items-center justify-between gap-2">
+                <span className="text-[#6B7280] dark:text-slate-400">Duplicates Prevented</span>
+                <span className="font-semibold text-[#111827] dark:text-white tabular-nums">
+                  {deliveryPopup.totalDuplicatesSkipped > 0
+                    ? `${deliveryPopup.totalDuplicatesSkipped} isolated`
+                    : '0 duplicates'}
+                </span>
+              </div>
+              {deliveryPopup.totalFailed > 0 && (
+                <div className="py-2.5 flex items-center justify-between gap-2">
+                  <span className="text-[#6B7280] dark:text-slate-400">Not Sent</span>
+                  <span className="font-bold text-[#DC2626] dark:text-red-400 tabular-nums">
+                    {deliveryPopup.totalFailed}
+                  </span>
+                </div>
+              )}
+            </div>
+
+            {deliveryPopup.monitorDeliveries.length > 0 && (
+              <div className="rounded-2xl bg-[#EAFBF2] dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900/70 p-3.5 text-xs text-[#14532D] dark:text-emerald-200 space-y-1">
+                <div className="font-bold">Check Your Personal Inbox Now</div>
+                <p className="leading-relaxed">
+                  Sent live to{' '}
+                  <strong>
+                    {Array.from(new Set(deliveryPopup.monitorDeliveries.map((m) => m.email))).join(
+                      ', '
+                    )}
+                  </strong>
+                  . Open it to verify Primary Inbox delivery, then tap the portal button to trigger
+                  your Admin live visitor alert!
+                </p>
+              </div>
+            )}
+
+            {deliveryPopup.hadFailover && (
+              <p className="text-[11.5px] text-[#6B7280] dark:text-slate-400 leading-relaxed">
+                Note: Auto-failover bypassed an unauthorized mailer key and delivered 100% of your
+                wave via your healthy mailers.
+              </p>
+            )}
+
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => setDeliveryPopup(null)}
+                className="flex-1 min-h-[44px] px-4 rounded-xl border border-[#E5E7EB] dark:border-slate-700 text-xs font-bold text-[#111827] dark:text-slate-100 hover:bg-[#F8FAFC] dark:hover:bg-slate-800 cursor-pointer"
+              >
+                View Receipts
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setDeliveryPopup(null);
+                  handleSelectNextWaves(3);
+                  setReceipts([]);
+                  setStep(2);
+                }}
+                className="flex-1 min-h-[44px] px-4 rounded-xl bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-bold cursor-pointer"
+              >
+                Pick Next 3 Waves
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

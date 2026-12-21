@@ -95,9 +95,9 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
   const [waveBulkText, setWaveBulkText] = useState('');
   const [isSavingWave, setIsSavingWave] = useState(false);
 
-  const [strategy, setStrategy] = useState<WavePartitionStrategy>('progressive_warmup');
+  const [strategy, setStrategy] = useState<WavePartitionStrategy>('fixed_size');
   const [fixedSize, setFixedSize] = useState(50);
-  const [autoIntervalMinutes, setAutoIntervalMinutes] = useState(45);
+  const [autoIntervalMinutes, setAutoIntervalMinutes] = useState(15);
   const [onlyUnassigned, setOnlyUnassigned] = useState(false);
   const [isAutoStructuring, setIsAutoStructuring] = useState(false);
 

@@ -930,6 +930,7 @@ export async function dispatchMultiProviderBatchD1(
   env: PagesEnv,
   options: {
     preferredRoute?: EmailDispatchRoute;
+    primaryProvider?: EmailProviderId;
     precomputedQuotaStatus?: ResendQuotaStatus;
     unsubSecret: string;
     campaignId: string;
@@ -957,6 +958,7 @@ export async function dispatchMultiProviderBatchD1(
     env: getEmailProviderConfigD1(env),
     quotaStatus,
     preferredRoute: parsePreferredEmailRoute(options.preferredRoute),
+    primaryProvider: options.primaryProvider,
     unsubSecret: options.unsubSecret,
     campaignId: options.campaignId,
     recipients: options.recipients,
@@ -1025,7 +1027,12 @@ export async function recordSendLogsAndStatsD1(
   const sentSubscriberIds = Array.from(
     new Set(
       logs
-        .filter((item) => Boolean(item.subscriberId) && item.status === 'sent')
+        .filter(
+          (item) =>
+            Boolean(item.subscriberId) &&
+            !item.subscriberId.startsWith('monitor_') &&
+            item.status === 'sent'
+        )
         .map((item) => item.subscriberId)
     )
   );

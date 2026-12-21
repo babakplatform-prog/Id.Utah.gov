@@ -1751,7 +1751,12 @@ export function recordSendLogsAndStats(
   const sentSubscriberIds = Array.from(
     new Set(
       logs
-        .filter((item) => Boolean(item.subscriberId) && item.status === 'sent')
+        .filter(
+          (item) =>
+            Boolean(item.subscriberId) &&
+            !item.subscriberId.startsWith('monitor_') &&
+            item.status === 'sent'
+        )
         .map((item) => item.subscriberId)
     )
   );

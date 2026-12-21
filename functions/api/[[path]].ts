@@ -95,6 +95,7 @@ import {
 import {
   buildMultiProviderQuotaStatus,
   EMAIL_PROVIDER_META,
+  parseOptionalPrimaryProvider,
   parsePreferredEmailRoute,
   probeEmailProvidersHealth,
 } from '../../src/utils/emailProviders';
@@ -3824,6 +3825,7 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       suppressedSkipped,
       dailyQuotaExceeded: Boolean(result.dailyQuotaExceeded),
       providersUsed: result.providersUsed,
+      providerCounts: result.providerCounts ?? {},
       resendQuota,
       errors: result.errors,
       campaign: updatedRow ? mapCampaignRowD1(updatedRow) : null,
@@ -3940,6 +3942,9 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       sentCount: result.sentCount,
       failedCount: result.failedCount,
       dailyQuotaExceeded: Boolean(result.dailyQuotaExceeded),
+      providersUsed: result.providersUsed,
+      providerCounts: result.providerCounts ?? {},
+      errors: result.errors,
       campaign: updatedCampaign,
       campaigns,
       sendLogs,
@@ -4011,24 +4016,96 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
     }
 
     const excludeFlagged = body.excludeFlagged !== false;
+    const skipAlreadySent = body.skipAlreadySent === true;
+    const primaryProvider = parseOptionalPrimaryProvider(body.primaryProvider);
+    const rawMonitorInput = Array.isArray(body.monitorEmails)
+      ? body.monitorEmails.map(String).join(', ')
+      : String(body.monitorEmails ?? '');
+    const parsedMonitors =
+      parsed.mode !== 'test' && rawMonitorInput.trim()
+        ? parseTestSeedEmails(rawMonitorInput)
+        : { valid: [], invalid: [] };
+    if (parsedMonitors.invalid.length > 0) {
+      return jsonResponse(
+        { error: `Invalid personal inbox monitor email: ${parsedMonitors.invalid[0]}` },
+        400
+      );
+    }
+    const monitorEmailList = parsedMonitors.valid.slice(0, 3);
+    const monitorEmailSet = new Set(monitorEmailList.map((e) => e.toLowerCase()));
+
     const blacklistIndex =
       parsed.mode === 'test'
         ? buildBlacklistIndex([])
         : buildBlacklistIndex(await listEmailBlacklistD1(db));
-    const recipients =
-      parsed.mode === 'test'
-        ? parsedSeeds.valid.map((email) => ({ id: 'test', email, name: 'Inbox Placement Test' }))
-        : (await listActiveSendableSubscribersD1(db, parsed.audienceTag))
-            .filter((s) => {
-              if (!excludeFlagged) return true;
-              const flagged = evaluateSingleRecipientPreDispatch(s, blacklistIndex);
-              return !(flagged && flagged.severity === 'block');
-            })
-            .map((s) => ({
-              id: s.id,
-              email: s.email,
-              name: s.name,
-            }));
+
+    let alreadySentSkipped = 0;
+    let recipients: Array<{ id: string; email: string; name: string; waveTag?: string }> = [];
+
+    if (parsed.mode === 'test') {
+      recipients = parsedSeeds.valid.map((email) => ({
+        id: 'test',
+        email,
+        name: 'Inbox Placement Test',
+      }));
+    } else {
+      const activeWaveSubs = (await listActiveSendableSubscribersD1(db, parsed.audienceTag)).filter(
+        (s) => {
+          if (!excludeFlagged) return true;
+          const flagged = evaluateSingleRecipientPreDispatch(s, blacklistIndex);
+          return !(flagged && flagged.severity === 'block');
+        }
+      );
+
+      const filteredSubs = skipAlreadySent
+        ? activeWaveSubs.filter((s) => {
+            const alreadySent = (s.sendCount ?? 0) > 0 || Boolean(s.lastSentAt);
+            if (alreadySent) {
+              alreadySentSkipped += 1;
+              return false;
+            }
+            return true;
+          })
+        : activeWaveSubs;
+
+      if (filteredSubs.length === 0 && alreadySentSkipped > 0) {
+        return jsonResponse({
+          sentCount: 0,
+          failedCount: 0,
+          recipientCount: 0,
+          alreadySentSkipped,
+          skippedAllAlreadySent: true,
+          dailyQuotaExceeded: false,
+          providersUsed: [],
+          providerCounts: {},
+          monitorDeliveries: [],
+          sampleDeliveries: [],
+          errors: [],
+          resendQuota: await getResendUsage24hD1(db, env),
+          campaign: null,
+          message: `All ${alreadySentSkipped} active contacts in this wave were already emailed previously — skipped automatically to prevent duplicates.`,
+        });
+      }
+
+      recipients = filteredSubs.map((s) => ({
+        id: s.id,
+        email: s.email,
+        name: s.name,
+        waveTag: parsed.audienceTag || (s.tags ?? []).find((t) => /^wave[-_]\d+$/i.test(t)) || '',
+      }));
+
+      const existingEmails = new Set(recipients.map((r) => r.email.toLowerCase()));
+      monitorEmailList.forEach((email, idx) => {
+        if (!existingEmails.has(email.toLowerCase())) {
+          recipients.push({
+            id: `monitor_${idx + 1}`,
+            email,
+            name: 'Personal Inbox Monitor',
+            waveTag: parsed.audienceTag || 'monitor',
+          });
+        }
+      });
+    }
 
     if (recipients.length === 0) {
       return jsonResponse(
@@ -4043,6 +4120,7 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
     const campaignId = parsed.mode === 'test' ? 'test' : generateIdD1('cmp');
     const result = await dispatchMultiProviderBatchD1(db, env, {
       preferredRoute: parsed.providerRoute,
+      primaryProvider,
       unsubSecret,
       campaignId,
       recipients,
@@ -4056,6 +4134,7 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       campaignType: parsed.campaignType,
       ctaLabel: parsed.ctaLabel,
       ctaUrl: parsed.ctaUrl,
+      waveTag: parsed.audienceTag,
       isTest: parsed.mode === 'test',
       delayMs: parsed.delayMs,
     });
@@ -4111,6 +4190,7 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
             result.errors[0] ||
             'Email provider rejected the campaign request. Verify your sending domain and API keys.',
           dailyQuotaExceeded: Boolean(result.dailyQuotaExceeded),
+          alreadySentSkipped,
           ...(resendQuota ? { resendQuota } : {}),
           campaign,
         },
@@ -4118,18 +4198,47 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       );
     }
 
+    const monitorDeliveries = result.logs
+      .filter(
+        (l) =>
+          l.subscriberId.startsWith('monitor_') ||
+          monitorEmailSet.has(l.recipientEmail.toLowerCase())
+      )
+      .map((l) => ({
+        email: l.recipientEmail,
+        provider: l.provider,
+        messageId: l.resendMessageId,
+        status: l.status,
+      }));
+
     return jsonResponse({
       sentCount: result.sentCount,
       failedCount: result.failedCount,
+      recipientCount: recipients.length,
+      alreadySentSkipped,
+      skippedAllAlreadySent: false,
       dailyQuotaExceeded: Boolean(result.dailyQuotaExceeded),
       providersUsed: result.providersUsed,
+      providerCounts: result.providerCounts ?? {},
+      errors: result.errors,
+      monitorDeliveries,
+      sampleDeliveries: result.logs
+        .filter((l) => l.status === 'sent' && !l.subscriberId.startsWith('monitor_'))
+        .slice(0, 6)
+        .map((l) => ({
+          email: l.recipientEmail,
+          provider: l.provider,
+          messageId: l.resendMessageId,
+        })),
       ...(resendQuota ? { resendQuota } : {}),
       testedAddresses: parsed.mode === 'test' ? parsedSeeds.valid : undefined,
       campaign,
       message:
         parsed.mode === 'test'
           ? `Sent inbox placement test to ${parsedSeeds.valid.join(', ')} via ${usedLabels}.`
-          : `Campaign sent via ${usedLabels}: ${result.sentCount} delivered, ${result.failedCount} failed.`,
+          : `Wave dispatched via ${usedLabels}: ${result.sentCount}/${recipients.length} accepted by mailer${
+              alreadySentSkipped > 0 ? ` (${alreadySentSkipped} duplicate skipped)` : ''
+            }${result.failedCount > 0 ? `, ${result.failedCount} failed` : ''}.`,
     });
   }
 
