@@ -233,6 +233,7 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
   const [providerLiveTests, setProviderLiveTests] = useState<
     Partial<Record<EmailProviderId, { ok: boolean; text: string }>>
   >({});
+  const [runtimeAuthFailedProviders, setRuntimeAuthFailedProviders] = useState<EmailProviderId[]>([]);
 
   useEffect(() => {
     try {
@@ -321,6 +322,44 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
     () => (providerChecks ?? []).filter((p) => p.configured && !p.ok),
     [providerChecks]
   );
+
+  const blockedProviderIds = useMemo(() => {
+    const ids = new Set<EmailProviderId>(runtimeAuthFailedProviders);
+    for (const item of failedProviderChecks) {
+      ids.add(item.id);
+    }
+    return ids;
+  }, [runtimeAuthFailedProviders, failedProviderChecks]);
+
+  const usableQuotaBreakdown = useMemo(() => {
+    let usableRemaining = 0;
+    let usableLimit = 0;
+    let blockedRemaining = 0;
+    const blockedLabels: string[] = [];
+
+    for (const id of configuredProviders) {
+      const detail = resendQuota?.providers?.[id];
+      const rem = Number(detail?.remainingLast24h ?? 0);
+      const lim = Number(detail?.dailyLimit ?? 0);
+      if (blockedProviderIds.has(id)) {
+        blockedRemaining += rem;
+        blockedLabels.push(PROVIDER_LABELS[id]);
+      } else {
+        usableRemaining += rem;
+        usableLimit += lim;
+      }
+    }
+
+    return {
+      hasBlocked: blockedLabels.length > 0,
+      blockedLabels,
+      blockedRemaining,
+      usableRemaining,
+      usableLimit,
+      allUsableExhausted:
+        configuredProviders.length > 0 && blockedLabels.length > 0 && usableRemaining === 0,
+    };
+  }, [configuredProviders, resendQuota, blockedProviderIds]);
 
   const handleSelectTemplate = (templateId: string) => {
     const tpl = EMAIL_COMPOSER_TEMPLATES.find((t) => t.id === templateId);
@@ -456,6 +495,9 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
       }
       const list = Array.isArray(parsed.data.providers) ? parsed.data.providers : [];
       setProviderChecks(list);
+      setRuntimeAuthFailedProviders(
+        list.filter((p) => p.configured && !p.ok).map((p) => p.id)
+      );
       const okCount = list.filter((p) => p.configured && p.ok).length;
       const failList = list.filter((p) => p.configured && !p.ok);
       if (failList.length === 0 && okCount > 0) {
@@ -719,18 +761,35 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
 
         if (!parsed.ok) {
           const isQuota = Boolean(parsed.data.dailyQuotaExceeded) || res.status === 429;
+          const errText = parsed.data.error || `HTTP ${res.status} dispatch failure`;
+          const lowerErr = errText.toLowerCase();
+          if (lowerErr.includes('mailjet') && lowerErr.includes('401')) {
+            setRuntimeAuthFailedProviders((prev) =>
+              prev.includes('mailjet') ? prev : [...prev, 'mailjet']
+            );
+          } else if (lowerErr.includes('brevo') && lowerErr.includes('401')) {
+            setRuntimeAuthFailedProviders((prev) =>
+              prev.includes('brevo') ? prev : [...prev, 'brevo']
+            );
+          } else if (lowerErr.includes('resend') && lowerErr.includes('401')) {
+            setRuntimeAuthFailedProviders((prev) =>
+              prev.includes('resend') ? prev : [...prev, 'resend']
+            );
+          }
           if (isQuota) stoppedForQuota = true;
-          totalFailedAll += getWavePendingCount(wave);
+          const waveExpected = getWavePendingCount(wave) + parsedPersonalMonitors.valid.length;
+          totalFailedAll += waveExpected;
           setReceipts((prev) =>
             prev.map((r, i) =>
               i === idx
                 ? {
                     ...r,
                     status: 'failed',
+                    failedCount: waveExpected,
                     durationMs: elapsed,
                     dailyQuotaExceeded: isQuota,
-                    errors: [parsed.data.error || `HTTP ${res.status} dispatch failure`],
-                    message: parsed.data.error || 'Wave could not be dispatched.',
+                    errors: [errText],
+                    message: errText,
                     campaignId: parsed.data.campaign?.id,
                   }
                 : r
@@ -790,6 +849,22 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
         });
 
         const waveErrors = Array.isArray(parsed.data.errors) ? parsed.data.errors : [];
+        for (const errLine of waveErrors) {
+          const lower = errLine.toLowerCase();
+          if (lower.includes('mailjet') && lower.includes('401')) {
+            setRuntimeAuthFailedProviders((prev) =>
+              prev.includes('mailjet') ? prev : [...prev, 'mailjet']
+            );
+          } else if (lower.includes('brevo') && lower.includes('401')) {
+            setRuntimeAuthFailedProviders((prev) =>
+              prev.includes('brevo') ? prev : [...prev, 'brevo']
+            );
+          } else if (lower.includes('resend') && lower.includes('401')) {
+            setRuntimeAuthFailedProviders((prev) =>
+              prev.includes('resend') ? prev : [...prev, 'resend']
+            );
+          }
+        }
         if (sent > 0 && failed === 0 && waveErrors.length > 0) {
           hadFailover = true;
         }
@@ -826,13 +901,15 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
         );
       } catch {
         const elapsed = Math.round(performance.now() - waveStart);
-        totalFailedAll += getWavePendingCount(wave);
+        const waveExpected = getWavePendingCount(wave) + parsedPersonalMonitors.valid.length;
+        totalFailedAll += waveExpected;
         setReceipts((prev) =>
           prev.map((r, i) =>
             i === idx
               ? {
                   ...r,
                   status: 'failed',
+                  failedCount: waveExpected,
                   durationMs: elapsed,
                   errors: ['Network error while contacting server.'],
                   message: 'Network error while dispatching wave.',
@@ -990,18 +1067,28 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             <div className="px-3 py-2 rounded-xl bg-[#F8FAFC] dark:bg-slate-900 border border-[#E5E7EB] dark:border-slate-800 text-xs">
-              <span className="text-[#6B7280] dark:text-slate-400">Today left: </span>
+              <span className="text-[#6B7280] dark:text-slate-400">
+                {usableQuotaBreakdown.hasBlocked ? 'Ready left: ' : 'Today left: '}
+              </span>
               <span
                 className={`font-bold font-mono tabular-nums ${
-                  quotaSummary.severity === 'exhausted'
+                  usableQuotaBreakdown.allUsableExhausted || quotaSummary.severity === 'exhausted'
                     ? 'text-[#DC2626] dark:text-red-400'
                     : quotaSummary.severity === 'critical' || quotaSummary.severity === 'warning'
                     ? 'text-[#D97706] dark:text-amber-400'
                     : 'text-[#16A34A] dark:text-emerald-400'
                 }`}
               >
-                {quotaSummary.remainingLast24h.toLocaleString()} / {quotaSummary.dailyLimit.toLocaleString()}
+                {usableQuotaBreakdown.hasBlocked
+                  ? `${usableQuotaBreakdown.usableRemaining.toLocaleString()} / ${usableQuotaBreakdown.usableLimit.toLocaleString()}`
+                  : `${quotaSummary.remainingLast24h.toLocaleString()} / ${quotaSummary.dailyLimit.toLocaleString()}`}
               </span>
+              {usableQuotaBreakdown.hasBlocked && usableQuotaBreakdown.blockedRemaining > 0 && (
+                <span className="text-[#D97706] dark:text-amber-400 font-medium">
+                  {' '}
+                  (+{usableQuotaBreakdown.blockedRemaining} {usableQuotaBreakdown.blockedLabels.join('/')} key error)
+                </span>
+              )}
             </div>
 
             {!senderOnlyMode && (
@@ -1027,7 +1114,7 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
           <div className="h-2 w-full rounded-full bg-[#F1F5F9] dark:bg-slate-800 overflow-hidden">
             <div
               className={`h-full rounded-full transition-all duration-300 ${
-                quotaSummary.severity === 'exhausted'
+                usableQuotaBreakdown.allUsableExhausted || quotaSummary.severity === 'exhausted'
                   ? 'bg-[#DC2626]'
                   : quotaSummary.severity === 'critical'
                   ? 'bg-[#EA580C]'
@@ -1045,9 +1132,10 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
                 ? configuredProviders
                     .map((id) => {
                       const rem = resendQuota?.providers?.[id]?.remainingLast24h;
+                      const blockedTag = blockedProviderIds.has(id) ? ', key error' : '';
                       return rem !== undefined
-                        ? `${PROVIDER_LABELS[id]} (${rem} left)`
-                        : PROVIDER_LABELS[id];
+                        ? `${PROVIDER_LABELS[id]} (${rem} left${blockedTag})`
+                        : `${PROVIDER_LABELS[id]}${blockedTag ? ' (key error)' : ''}`;
                     })
                     .join(' · ')
                 : 'None connected'}
@@ -1807,27 +1895,46 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
             </div>
 
             {/* Quota or Auth Warning Banner */}
-            {(quotaSummary.exceedsPlannedDispatch || quotaSummary.severity === 'exhausted') && (
-              <div className="rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50/80 dark:bg-amber-950/35 p-3.5 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2.5">
-                <AlertTriangle className="w-4 h-4 text-[#D97706] shrink-0 mt-0.5" />
+            {usableQuotaBreakdown.allUsableExhausted ? (
+              <div className="rounded-xl border border-red-200 dark:border-red-900/70 bg-red-50/80 dark:bg-red-950/35 p-3.5 text-xs text-[#991B1B] dark:text-red-200 flex items-start gap-2.5">
+                <AlertTriangle className="w-4 h-4 text-[#DC2626] dark:text-red-400 shrink-0 mt-0.5" />
                 <div className="space-y-0.5">
-                  <div className="font-bold">{quotaSummary.headline}</div>
+                  <div className="font-bold">
+                    Working mailers have reached their 24h free limit
+                  </div>
                   <p className="leading-relaxed">
-                    Selected waves total {totalSelectedContacts.toLocaleString()} emails, while{' '}
-                    {quotaSummary.remainingLast24h.toLocaleString()} daily free slots remain right
-                    now. Emails beyond the 600/day free cap pause cleanly with zero errors.
+                    Your working mailers have <strong>0</strong> free slots left until their 24-hour
+                    limit resets automatically on the provider side.{' '}
+                    {usableQuotaBreakdown.blockedLabels.join(' & ')} still has{' '}
+                    <strong>{usableQuotaBreakdown.blockedRemaining.toLocaleString()}</strong> unused
+                    slots, but requires valid API keys in Cloudflare before it can send.
                   </p>
                 </div>
               </div>
+            ) : (
+              (quotaSummary.exceedsPlannedDispatch || quotaSummary.severity === 'exhausted') && (
+                <div className="rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50/80 dark:bg-amber-950/35 p-3.5 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2.5">
+                  <AlertTriangle className="w-4 h-4 text-[#D97706] shrink-0 mt-0.5" />
+                  <div className="space-y-0.5">
+                    <div className="font-bold">{quotaSummary.headline}</div>
+                    <p className="leading-relaxed">
+                      Selected waves total {totalSelectedContacts.toLocaleString()} emails, while{' '}
+                      {quotaSummary.remainingLast24h.toLocaleString()} daily free slots remain right
+                      now. Emails beyond the 600/day free cap pause cleanly with zero errors.
+                    </p>
+                  </div>
+                </div>
+              )
             )}
 
-            {failedProviderChecks.length > 0 && (
+            {usableQuotaBreakdown.hasBlocked && !usableQuotaBreakdown.allUsableExhausted && (
               <div className="rounded-xl border border-blue-200 dark:border-blue-900/70 bg-[#F8FBFF] dark:bg-blue-950/30 p-3.5 text-xs text-slate-700 dark:text-slate-300 flex items-start gap-2.5">
                 <ShieldCheck className="w-4 h-4 text-[#2563EB] dark:text-blue-400 shrink-0 mt-0.5" />
                 <div>
                   <strong>Auto-failover active:</strong>{' '}
-                  {failedProviderChecks.map((f) => f.label).join(', ')} needs a key fix, so your
-                  healthy mailers will automatically cover its waves with zero lost emails.
+                  {usableQuotaBreakdown.blockedLabels.join(', ')} needs a key fix, so your healthy
+                  mailers ({usableQuotaBreakdown.usableRemaining.toLocaleString()} slots left) will
+                  automatically cover its waves.
                 </div>
               </div>
             )}
@@ -1885,15 +1992,25 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
                   <p className="text-xs text-[#6B7280] dark:text-slate-400 tabular-nums">
                     {isDispatching
                       ? 'Dispatching waves back-to-back in real time…'
-                      : `Completed: ${totalReceiptsSent.toLocaleString()} accepted by mailers${
-                          totalReceiptsDuplicatesSkipped > 0
-                            ? ` · ${totalReceiptsDuplicatesSkipped} duplicates isolated`
-                            : ''
-                        }${
-                          totalReceiptsFailed > 0
-                            ? ` · ${totalReceiptsFailed.toLocaleString()} not sent`
-                            : ' · 0 errors'
-                        }${lastRunElapsedMs ? ` · ${(lastRunElapsedMs / 1000).toFixed(1)}s total` : ''}`}
+                      : (() => {
+                          const failedWaves = receipts.filter((r) => r.status === 'failed').length;
+                          const pausedWaves = receipts.filter(
+                            (r) => r.status === 'failed' && r.dailyQuotaExceeded && r.errors.length === 0
+                          ).length;
+                          return `Completed: ${totalReceiptsSent.toLocaleString()} accepted by mailers${
+                            totalReceiptsDuplicatesSkipped > 0
+                              ? ` · ${totalReceiptsDuplicatesSkipped} duplicates isolated`
+                              : ''
+                          }${
+                            totalReceiptsFailed > 0
+                              ? ` · ${totalReceiptsFailed.toLocaleString()} not sent`
+                              : failedWaves > 0
+                              ? ` · ${failedWaves} wave${failedWaves === 1 ? '' : 's'} not sent${
+                                  pausedWaves > 0 ? ' (quota paused)' : ''
+                                }`
+                              : ' · 0 errors'
+                          }${lastRunElapsedMs ? ` · ${(lastRunElapsedMs / 1000).toFixed(1)}s total` : ''}`;
+                        })()}
                   </p>
                 </div>
 
@@ -2068,9 +2185,15 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
 
                       {rc.status !== 'delivered' &&
                         rc.status !== 'skipped_duplicate' &&
-                        rc.errors.length > 0 && (
-                          <div className="ml-7 rounded-lg bg-red-50/70 dark:bg-red-950/30 border border-red-200/80 dark:border-red-900/70 px-3 py-2 text-[11.5px] text-[#991B1B] dark:text-red-300">
-                            {rc.errors[0]}
+                        (rc.errors.length > 0 || rc.message) && (
+                          <div
+                            className={`ml-7 rounded-lg border px-3 py-2 text-[11.5px] ${
+                              rc.dailyQuotaExceeded && rc.errors.length === 0
+                                ? 'bg-amber-50/80 dark:bg-amber-950/35 border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200'
+                                : 'bg-red-50/70 dark:bg-red-950/30 border-red-200/80 dark:border-red-900/70 text-[#991B1B] dark:text-red-300'
+                            }`}
+                          >
+                            {rc.errors[0] || rc.message}
                           </div>
                         )}
                     </div>
