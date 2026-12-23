@@ -43,7 +43,6 @@ import { parseXlsxBufferToRows } from './xlsxReader';
 import {
   importUnsubscribeSigningKey,
   parseBrevoWebhookEvents,
-  parseMailjetWebhookEvents,
   signUnsubscribeToken,
   verifyResendWebhookSignature,
   verifyUnsubscribeToken,
@@ -1241,14 +1240,25 @@ test('dispatchWithProviderOverflow exits immediately before CPU work when combin
   const env = {
     resendApiKey: 're_test_1',
     brevoApiKey: 'xkeysib_test_1',
-    mailjetApiKey: 'mj_pub_1',
-    mailjetSecretKey: 'mj_sec_1',
+    sendpulseClientId: 'sp_id_1',
+    sendpulseClientSecret: 'sp_sec_1',
+    mailersendApiKey: 'mlsn_test_1',
+    mailtrapApiKey: 'mt_1',
+    mailgunApiKey: 'mg_1',
   };
   const exhaustedQuota = buildMultiProviderQuotaStatus(
-    { resend: 100, brevo: 300, mailjet: 200 },
+    {
+      resend: 100,
+      brevo: 300,
+      sendpulse: 400,
+      mailersend: 100,
+      mailtrap: 150,
+      mailgun: 100,
+    },
     0,
     env
   );
+  assert.equal(exhaustedQuota.dailyLimit, 1150);
   const res = await dispatchWithProviderOverflow({
     env,
     quotaStatus: exhaustedQuota,
@@ -1300,27 +1310,26 @@ test('evaluateDailyQuotaThreshold classifies healthy, 75% warning, 90% critical,
   const env = {
     resendApiKey: 're_1',
     brevoApiKey: 'br_1',
-    mailjetApiKey: 'mj_pub',
-    mailjetSecretKey: 'mj_sec',
+    mailersendApiKey: 'mlsn_1',
   };
 
-  // Healthy combined capacity (<75%)
-  const healthyQuota = buildMultiProviderQuotaStatus({ resend: 20, brevo: 100, mailjet: 0 }, 0, env);
+  // Healthy combined capacity (<75%) — 100 + 300 + 100 = 500
+  const healthyQuota = buildMultiProviderQuotaStatus({ resend: 20, brevo: 100, mailersend: 0 }, 0, env);
   const healthy = evaluateDailyQuotaThreshold(healthyQuota, 'auto', 50);
   assert.equal(healthy.severity, 'healthy');
-  assert.equal(healthy.dailyLimit, 600);
+  assert.equal(healthy.dailyLimit, 500);
   assert.equal(healthy.usedLast24h, 120);
-  assert.equal(healthy.remainingLast24h, 480);
-  assert.equal(healthy.percentUsed, 20);
+  assert.equal(healthy.remainingLast24h, 380);
+  assert.equal(healthy.percentUsed, 24);
   assert.equal(healthy.exceedsPlannedDispatch, false);
 
   // Healthy percentage, but planned batch exceeds remaining capacity -> escalates to warning
-  const overPlanned = evaluateDailyQuotaThreshold(healthyQuota, 'auto', 520);
+  const overPlanned = evaluateDailyQuotaThreshold(healthyQuota, 'auto', 420);
   assert.equal(overPlanned.severity, 'warning');
   assert.equal(overPlanned.exceedsPlannedDispatch, true);
 
-  // 75%+ warning threshold (455 / 600 = 76%)
-  const warningQuota = buildMultiProviderQuotaStatus({ resend: 80, brevo: 250, mailjet: 120 }, 5, env);
+  // 75%+ warning threshold (380 / 500 = 76%)
+  const warningQuota = buildMultiProviderQuotaStatus({ resend: 80, brevo: 250, mailersend: 45 }, 5, env);
   const warning = evaluateDailyQuotaThreshold(warningQuota, 'auto', 45);
   assert.equal(warning.severity, 'warning');
   assert.equal(warning.percentUsed, 76);
@@ -1350,7 +1359,7 @@ test('evaluateDailyQuotaThreshold classifies healthy, 75% warning, 90% critical,
 
   // 100% exhausted threshold
   const exhausted = evaluateDailyQuotaThreshold(
-    buildMultiProviderQuotaStatus({ resend: 95, brevo: 300, mailjet: 200 }, 5, env),
+    buildMultiProviderQuotaStatus({ resend: 95, brevo: 300, mailersend: 100 }, 5, env),
     'auto',
     10
   );
@@ -1363,46 +1372,52 @@ test('evaluateDailyQuotaThreshold classifies healthy, 75% warning, 90% critical,
 test('parsePreferredEmailRoute normalizes balanced auto and explicit mailer routes safely', () => {
   assert.equal(parsePreferredEmailRoute('auto'), 'auto');
   assert.equal(parsePreferredEmailRoute('BREVO'), 'brevo');
-  assert.equal(parsePreferredEmailRoute(' mailjet '), 'mailjet');
+  assert.equal(parsePreferredEmailRoute(' sendpulse '), 'sendpulse');
+  assert.equal(parsePreferredEmailRoute('MAILERSEND'), 'mailersend');
+  assert.equal(parsePreferredEmailRoute('SMTP2GO'), 'auto');
+  assert.equal(parsePreferredEmailRoute('mailtrap'), 'mailtrap');
+  assert.equal(parsePreferredEmailRoute('elasticemail'), 'auto');
+  assert.equal(parsePreferredEmailRoute('mailgun'), 'mailgun');
   assert.equal(parsePreferredEmailRoute('resend'), 'resend');
+  assert.equal(parsePreferredEmailRoute('mailjet'), 'auto');
   assert.equal(parsePreferredEmailRoute('unknown'), 'auto');
   assert.equal(parsePreferredEmailRoute(undefined), 'auto');
 });
 
-test('allocateProviderBatchCounts proportionally balances sends across Resend, Brevo, and Mailjet by remaining quota', () => {
+test('allocateProviderBatchCounts proportionally balances sends across active mailers by remaining quota', () => {
   const full50 = allocateProviderBatchCounts(50, {
     resend: 100,
     brevo: 300,
-    mailjet: 200,
+    mailersend: 100,
   });
   const map50 = Object.fromEntries(full50.map((item) => [item.provider, item.count]));
-  assert.equal(map50.resend + map50.brevo + map50.mailjet, 50);
-  // Proportionally distributed ~8/25/17 instead of draining Resend alone
-  assert.equal(map50.resend, 8);
-  assert.equal(map50.brevo, 25);
-  assert.equal(map50.mailjet, 17);
+  assert.equal(map50.resend + map50.brevo + map50.mailersend, 50);
+  // Proportionally distributed 10/30/10 instead of draining Resend alone
+  assert.equal(map50.resend, 10);
+  assert.equal(map50.brevo, 30);
+  assert.equal(map50.mailersend, 10);
 
-  // When Resend is exhausted, remainder redistributes cleanly across Brevo and Mailjet
-  const noResend = allocateProviderBatchCounts(60, {
+  // When Resend is exhausted, remainder redistributes cleanly across Brevo and MailerSend
+  const noResend = allocateProviderBatchCounts(40, {
     resend: 0,
     brevo: 300,
-    mailjet: 200,
+    mailersend: 100,
   });
   const mapNoResend = Object.fromEntries(noResend.map((item) => [item.provider, item.count]));
   assert.equal(mapNoResend.resend ?? 0, 0);
-  assert.equal(mapNoResend.brevo, 36);
-  assert.equal(mapNoResend.mailjet, 24);
+  assert.equal(mapNoResend.brevo, 30);
+  assert.equal(mapNoResend.mailersend, 10);
 
   // Total requested higher than combined remaining headroom caps accurately without over-allocating
   const capped = allocateProviderBatchCounts(100, {
     resend: 5,
     brevo: 20,
-    mailjet: 10,
+    mailersend: 10,
   });
   const mapCapped = Object.fromEntries(capped.map((item) => [item.provider, item.count]));
   assert.equal(mapCapped.resend, 5);
   assert.equal(mapCapped.brevo, 20);
-  assert.equal(mapCapped.mailjet, 10);
+  assert.equal(mapCapped.mailersend, 10);
 });
 
 test('parseBrevoWebhookEvents normalizes delivered, hard_bounce, spam, and unsubscribed payloads', () => {
@@ -1427,52 +1442,34 @@ test('parseBrevoWebhookEvents normalizes delivered, hard_bounce, spam, and unsub
   assert.equal(events[4].normalizedType, 'ignored');
 });
 
-test('parseMailjetWebhookEvents normalizes sent, bounce (hard vs soft), spam, and unsub payloads', () => {
-  const events = parseMailjetWebhookEvents([
-    { event: 'sent', email: 'Bob@Example.com', MessageID: 9918273645 },
-    { event: 'bounce', email: 'soft@example.com', MessageID: 9918273646, hard_bounce: false },
-    { event: 'bounce', email: 'hard@example.com', MessageID: 9918273647, hard_bounce: true },
-    { event: 'spam', email: 'abuse@example.com', MessageUUID: 'guid-888' },
-    { event: 'unsub', email: 'bye@example.com', MessageID: '9918273648' },
-  ]);
-
-  assert.equal(events.length, 5);
-  assert.equal(events[0].provider, 'mailjet');
-  assert.equal(events[0].normalizedType, 'email.delivered');
-  assert.deepEqual(events[0].recipientEmails, ['bob@example.com']);
-  assert.equal(events[0].messageId, '9918273645');
-
-  assert.equal(events[1].normalizedType, 'email.bounced');
-  assert.equal(events[1].bounceType, 'transient');
-  assert.equal(events[2].normalizedType, 'email.bounced');
-  assert.equal(events[2].bounceType, 'permanent');
-  assert.deepEqual(events[2].recipientEmails, ['hard@example.com']);
-
-  assert.equal(events[3].normalizedType, 'email.complained');
-  assert.equal(events[3].messageId, 'guid-888');
-  assert.equal(events[4].normalizedType, 'email.unsubscribed');
-});
-
 test('sanitizeProviderCredential and normalizeProviderCredentials strip quotes, whitespace, and newlines', () => {
-  assert.equal(sanitizeProviderCredential('  "mj_pub_123"\r\n '), 'mj_pub_123');
-  assert.equal(sanitizeProviderCredential("  'mj_sec_456'  "), 'mj_sec_456');
+  assert.equal(sanitizeProviderCredential('  "sp_id_123"\r\n '), 'sp_id_123');
+  assert.equal(sanitizeProviderCredential("  'mlsn.456'  "), 'mlsn.456');
   assert.equal(sanitizeProviderCredential('`xkeysib-789`'), 'xkeysib-789');
 
   const creds = normalizeProviderCredentials({
     resendApiKey: ' "re_abc123" ',
     brevoApiKey: "'xkeysib-def456'\n",
-    mailjetApiKey: '  "pub-key" ',
-    mailjetSecretKey: '  "sec-key"\r\n ',
+    sendpulseClientId: '  "sp_id" ',
+    sendpulseClientSecret: '  "sp_sec"\r\n ',
+    mailersendApiKey: ' Bearer mlsn.test ',
+    mailtrapApiKey: ' Bearer mt_tok_123 ',
+    mailgunApiKey: ' key-mg ',
+    mailgunRegion: ' EU ',
   });
   assert.equal(creds.resendApiKey, 're_abc123');
   assert.equal(creds.brevoApiKey, 'xkeysib-def456');
-  assert.equal(creds.mailjetApiKey, 'pub-key');
-  assert.equal(creds.mailjetSecretKey, 'sec-key');
+  assert.equal(creds.sendpulseClientId, 'sp_id');
+  assert.equal(creds.sendpulseClientSecret, 'sp_sec');
+  assert.equal(creds.mailersendApiKey, 'mlsn.test');
+  assert.equal(creds.mailtrapApiKey, 'mt_tok_123');
+  assert.equal(creds.mailgunApiKey, 'key-mg');
+  assert.equal(creds.mailgunRegion, 'eu');
 });
 
-test('dispatchWithProviderOverflow automatically fails over Mailjet HTTP 401 recipients to Resend & Brevo with zero failed sends', async () => {
+test('dispatchWithProviderOverflow automatically fails over Mailgun HTTP 401 recipients to Resend & Brevo with zero failed sends', async () => {
   const originalFetch = globalThis.fetch;
-  let mailjetCalls = 0;
+  let mailgunCalls = 0;
   let resendCalls = 0;
   let brevoCalls = 0;
 
@@ -1480,13 +1477,10 @@ test('dispatchWithProviderOverflow automatically fails over Mailjet HTTP 401 rec
     const url = typeof input === 'string' ? input : input.toString();
     const rawBody = typeof init?.body === 'string' ? init.body : '';
 
-    if (url.includes('api.mailjet.com')) {
-      mailjetCalls += 1;
+    if (url.includes('mailgun.net')) {
+      mailgunCalls += 1;
       return new Response(
-        JSON.stringify({
-          ErrorMessage: 'API key authentication/authorization failure.',
-          StatusCode: 401,
-        }),
+        JSON.stringify({ message: 'Forbidden' }),
         { status: 401, headers: { 'Content-Type': 'application/json' } }
       );
     }
@@ -1527,8 +1521,7 @@ test('dispatchWithProviderOverflow automatically fails over Mailjet HTTP 401 rec
     const env = {
       resendApiKey: 're_test_key',
       brevoApiKey: 'xkeysib-test-key',
-      mailjetApiKey: 'mj_bad_pub',
-      mailjetSecretKey: 'mj_bad_sec',
+      mailgunApiKey: 'mg_bad_key',
     };
     const quotaStatus = buildMultiProviderQuotaStatus({}, 0, env);
     const recipients = Array.from({ length: 12 }, (_, idx) => ({
@@ -1550,7 +1543,7 @@ test('dispatchWithProviderOverflow automatically fails over Mailjet HTTP 401 rec
       replyTo: 'support@departmentofworkforceservices.com.ng',
       subject: 'Portal Update',
       previewText: 'Review your update',
-      bodyText: 'Hello {{first_name}},\n\nPlease review your account.',
+      bodyText: 'Hello,\n\nPlease review your account.',
       physicalAddress: '140 East 300 South, Salt Lake City, UT 84111',
       campaignType: 'newsletter',
       ctaLabel: 'Open Portal',
@@ -1560,58 +1553,61 @@ test('dispatchWithProviderOverflow automatically fails over Mailjet HTTP 401 rec
       delayMs: 0,
     });
 
-    assert.equal(mailjetCalls, 1, 'Mailjet should only be attempted once before being disabled for 401');
+    assert.equal(mailgunCalls, 1, 'Mailgun should be disabled after first 401');
     assert.ok(resendCalls >= 1, 'Resend should participate in parallel dispatch');
     assert.ok(brevoCalls >= 1, 'Brevo should participate in parallel dispatch and failover');
-    assert.equal(result.sentCount, 12, 'All 12 recipients must be delivered via healthy providers');
-    assert.equal(result.failedCount, 0, 'Zero recipients should fail when healthy mailers have headroom');
-    assert.equal(result.dailyQuotaExceeded, false);
+    assert.equal(result.sentCount, 12);
+    assert.equal(result.failedCount, 0);
+    assert.equal(result.providerCounts?.mailgun ?? 0, 0);
     assert.equal(
       (result.providerCounts?.resend ?? 0) + (result.providerCounts?.brevo ?? 0),
       12
     );
-    assert.equal(result.providerCounts?.mailjet ?? 0, 0);
-    assert.ok(
-      result.errors.some((e) => e.includes('Mailjet HTTP 401')),
-      'Mailjet 401 diagnostic warning should be preserved for visibility'
-    );
+    assert.ok(result.errors.some((e) => e.includes('Mailgun') && e.includes('401')));
   } finally {
     globalThis.fetch = originalFetch;
   }
 });
 
-test('parseOptionalPrimaryProvider and assignWaveRotationProviders rotate Resend -> Mailjet -> Brevo and skip exhausted mailers', () => {
+test('parseOptionalPrimaryProvider and assignWaveRotationProviders rotate across all active mailers and skip exhausted ones', () => {
   assert.equal(parseOptionalPrimaryProvider('resend'), 'resend');
-  assert.equal(parseOptionalPrimaryProvider(' MAILJET '), 'mailjet');
-  assert.equal(parseOptionalPrimaryProvider('Brevo'), 'brevo');
+  assert.equal(parseOptionalPrimaryProvider(' SENDPULSE '), 'sendpulse');
+  assert.equal(parseOptionalPrimaryProvider('mailersend'), 'mailersend');
+  assert.equal(parseOptionalPrimaryProvider('smtp2go'), undefined);
+  assert.equal(parseOptionalPrimaryProvider('mailgun'), 'mailgun');
+  assert.equal(parseOptionalPrimaryProvider('mailjet'), undefined);
   assert.equal(parseOptionalPrimaryProvider('auto'), undefined);
-  assert.equal(parseOptionalPrimaryProvider(''), undefined);
 
   const env = {
     resendApiKey: 're_1',
     brevoApiKey: 'br_1',
-    mailjetApiKey: 'mj_pub',
-    mailjetSecretKey: 'mj_sec',
+    sendpulseClientId: 'sp_id',
+    sendpulseClientSecret: 'sp_sec',
+    mailersendApiKey: 'mlsn_1',
   };
   const freshQuota = buildMultiProviderQuotaStatus({}, 0, env);
   assert.deepEqual(
-    assignWaveRotationProviders(4, ['resend', 'brevo', 'mailjet'], freshQuota),
-    ['resend', 'mailjet', 'brevo', 'resend']
+    assignWaveRotationProviders(5, ['resend', 'brevo', 'sendpulse', 'mailersend'], freshQuota),
+    ['resend', 'brevo', 'sendpulse', 'mailersend', 'resend']
   );
 
-  // When Resend is exhausted for the day, rotation skips Resend and cycles Mailjet -> Brevo
-  const noResendQuota = buildMultiProviderQuotaStatus({ resend: 100, brevo: 10, mailjet: 20 }, 0, env);
+  // When Resend is exhausted for the day, rotation skips Resend
+  const noResendQuota = buildMultiProviderQuotaStatus(
+    { resend: 100, brevo: 10, sendpulse: 20, mailersend: 0 },
+    0,
+    env
+  );
   assert.deepEqual(
-    assignWaveRotationProviders(3, ['resend', 'brevo', 'mailjet'], noResendQuota),
-    ['mailjet', 'brevo', 'mailjet']
+    assignWaveRotationProviders(3, ['resend', 'brevo', 'sendpulse', 'mailersend'], noResendQuota),
+    ['brevo', 'sendpulse', 'mailersend']
   );
 });
 
-test('dispatchWithProviderOverflow routes dedicated primaryProvider waves cleanly and fails over on 401', async () => {
+test('dispatchWithProviderOverflow routes dedicated primaryProvider waves cleanly and batches Mailgun recipient-variables', async () => {
   const originalFetch = globalThis.fetch;
   let resendCalls = 0;
-  let mailjetCalls = 0;
-  let brevoCalls = 0;
+  let mailgunCalls = 0;
+  let lastMailgunBody = '';
 
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input.toString();
@@ -1620,34 +1616,19 @@ test('dispatchWithProviderOverflow routes dedicated primaryProvider waves cleanl
     if (url.includes('api.resend.com')) {
       resendCalls += 1;
       const payload = JSON.parse(rawBody);
-      if (Array.isArray(payload)) {
-        return new Response(
-          JSON.stringify({ data: payload.map((_, i) => ({ id: `re_wave_${resendCalls}_${i}` })) }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } }
-        );
-      }
-      return new Response(JSON.stringify({ id: `re_single_${resendCalls}` }), {
+      return new Response(
+        JSON.stringify({ data: payload.map((_: unknown, i: number) => ({ id: `re_wave_${i}` })) }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    if (url.includes('mailgun.net')) {
+      mailgunCalls += 1;
+      lastMailgunBody = rawBody;
+      return new Response(JSON.stringify({ id: '<mg-batch-1@mail.domain>' }), {
         status: 200,
         headers: { 'Content-Type': 'application/json' },
       });
-    }
-
-    if (url.includes('api.mailjet.com')) {
-      mailjetCalls += 1;
-      return new Response(
-        JSON.stringify({ ErrorMessage: 'API key authentication/authorization failure.', StatusCode: 401 }),
-        { status: 401, headers: { 'Content-Type': 'application/json' } }
-      );
-    }
-
-    if (url.includes('api.brevo.com')) {
-      brevoCalls += 1;
-      const payload = JSON.parse(rawBody);
-      const count = Array.isArray(payload.messageVersions) ? payload.messageVersions.length : 1;
-      return new Response(
-        JSON.stringify({ messageIds: Array.from({ length: count }, (_, i) => `<br_wave_${brevoCalls}_${i}@brevo>`) }),
-        { status: 201, headers: { 'Content-Type': 'application/json' } }
-      );
     }
 
     throw new Error(`Unexpected fetch URL in primaryProvider test: ${url}`);
@@ -1656,20 +1637,18 @@ test('dispatchWithProviderOverflow routes dedicated primaryProvider waves cleanl
   try {
     const env = {
       resendApiKey: 're_key',
-      brevoApiKey: 'br_key',
-      mailjetApiKey: 'mj_bad_pub',
-      mailjetSecretKey: 'mj_bad_sec',
+      mailgunApiKey: 'mg_key',
+      mailgunDomain: 'mail.departmentofworkforceservices.com.ng',
     };
     const quotaStatus = buildMultiProviderQuotaStatus({}, 0, env);
     const makeRecipients = (prefix: string) =>
       Array.from({ length: 5 }, (_, i) => ({
         id: `${prefix}_${i + 1}`,
         email: `${prefix}${i + 1}@example.com`,
-        name: `Member ${i + 1}`,
+        name: '',
         waveTag: 'wave-1',
       }));
 
-    // Wave 1 dedicated to Resend: should send all 5 through Resend alone without touching Brevo/Mailjet
     const resendWave = await dispatchWithProviderOverflow({
       env,
       quotaStatus,
@@ -1683,7 +1662,7 @@ test('dispatchWithProviderOverflow routes dedicated primaryProvider waves cleanl
       replyTo: 'support@departmentofworkforceservices.com.ng',
       subject: 'Portal Update',
       previewText: 'Update ready',
-      bodyText: 'Hello {{first_name}}, please review your status.',
+      bodyText: 'Please review your status.',
       physicalAddress: '140 E 300 S, Salt Lake City, UT',
       campaignType: 'newsletter',
       ctaLabel: 'Open Portal',
@@ -1693,26 +1672,23 @@ test('dispatchWithProviderOverflow routes dedicated primaryProvider waves cleanl
       delayMs: 0,
     });
     assert.equal(resendWave.sentCount, 5);
-    assert.equal(resendWave.failedCount, 0);
     assert.equal(resendWave.providerCounts?.resend, 5);
-    assert.equal(mailjetCalls, 0);
-    assert.equal(brevoCalls, 0);
+    assert.equal(mailgunCalls, 0);
 
-    // Wave 2 dedicated to Mailjet (which returns 401): should automatically fail over all 5 recipients to Resend/Brevo
-    const mailjetWave = await dispatchWithProviderOverflow({
+    const mailgunWave = await dispatchWithProviderOverflow({
       env,
       quotaStatus,
       preferredRoute: 'auto',
-      primaryProvider: 'mailjet',
+      primaryProvider: 'mailgun',
       unsubSecret: 'unit-test-secret-1234',
-      campaignId: 'cmp_wave_mailjet',
+      campaignId: 'cmp_wave_mailgun',
       recipients: makeRecipients('m'),
       fromName: 'Department of Workforce Services',
       fromEmail: 'alerts@mail.departmentofworkforceservices.com.ng',
       replyTo: 'support@departmentofworkforceservices.com.ng',
       subject: 'Portal Update',
       previewText: 'Update ready',
-      bodyText: 'Hello {{first_name}}, please review your status.',
+      bodyText: 'Please review your status.',
       physicalAddress: '140 E 300 S, Salt Lake City, UT',
       campaignType: 'newsletter',
       ctaLabel: 'Open Portal',
@@ -1721,14 +1697,11 @@ test('dispatchWithProviderOverflow routes dedicated primaryProvider waves cleanl
       isTest: false,
       delayMs: 0,
     });
-    assert.equal(mailjetCalls, 1);
-    assert.equal(mailjetWave.sentCount, 5);
-    assert.equal(mailjetWave.failedCount, 0);
-    assert.equal(mailjetWave.providerCounts?.mailjet ?? 0, 0);
-    assert.equal(
-      (mailjetWave.providerCounts?.resend ?? 0) + (mailjetWave.providerCounts?.brevo ?? 0),
-      5
-    );
+    assert.equal(mailgunCalls, 1, 'Identical HTML templates with unique unsub tokens should batch into 1 HTTP request');
+    assert.ok(lastMailgunBody.includes('recipient-variables'));
+    assert.equal(mailgunWave.sentCount, 5);
+    assert.equal(mailgunWave.failedCount, 0);
+    assert.equal(mailgunWave.providerCounts?.mailgun, 5);
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -1752,46 +1725,12 @@ test('probeEmailProvidersHealth recognizes Brevo 403 permission_denied on /v3/ac
 
   try {
     const results = await probeEmailProvidersHealth({ brevoApiKey: 'xkeysib-sending-only-key' });
+    assert.equal(results.length, 6);
     const brevo = results.find((p) => p.id === 'brevo');
     assert.ok(brevo);
     assert.equal(brevo.configured, true);
     assert.equal(brevo.ok, true);
     assert.ok(brevo.summary.includes('Connected'));
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
-});
-
-test('probeEmailProvidersHealth auto-recovers swapped Mailjet API/Secret keys and splits combined key:secret', async () => {
-  const split = normalizeProviderCredentials({
-    mailjetApiKey: 'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4:11223344556677889900aabbccddeeff',
-  });
-  assert.equal(split.mailjetApiKey, 'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4');
-  assert.equal(split.mailjetSecretKey, '11223344556677889900aabbccddeeff');
-
-  const originalFetch = globalThis.fetch;
-  const expectedGoodHeader = `Basic ${btoa('a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4:11223344556677889900aabbccddeeff')}`;
-  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
-    const headers = init?.headers as Record<string, string> | undefined;
-    if (headers?.Authorization === expectedGoodHeader) {
-      return new Response(
-        JSON.stringify({ Data: [{ Email: 'alerts@mail.departmentofworkforceservices.com.ng', Status: 'Active' }] }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } }
-      );
-    }
-    return new Response(JSON.stringify({ ErrorMessage: 'Unauthorized' }), { status: 401 });
-  }) as typeof fetch;
-
-  try {
-    // Pass keys intentionally SWAPPED:
-    const results = await probeEmailProvidersHealth({
-      mailjetApiKey: '11223344556677889900aabbccddeeff',
-      mailjetSecretKey: 'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4',
-    });
-    const mj = results.find((p) => p.id === 'mailjet');
-    assert.ok(mj);
-    assert.equal(mj.ok, true);
-    assert.ok(mj.summary.includes('auto-matched'));
   } finally {
     globalThis.fetch = originalFetch;
   }

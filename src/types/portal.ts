@@ -157,7 +157,13 @@ export interface SubscriberTagCount {
   subscribed: number;
 }
 
-export type EmailProviderId = 'resend' | 'brevo' | 'mailjet';
+export type EmailProviderId =
+  | 'resend'
+  | 'brevo'
+  | 'sendpulse'
+  | 'mailersend'
+  | 'mailtrap'
+  | 'mailgun';
 
 export type EmailDispatchRoute = 'auto' | EmailProviderId;
 

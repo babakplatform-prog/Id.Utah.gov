@@ -25,6 +25,7 @@ import {
   type EmailProviderConfigMap,
   getConfiguredEmailProviders,
   hasAnyEmailProviderConfigured,
+  isEmailProviderId,
   parsePreferredEmailRoute,
 } from '../src/utils/emailProviders';
 import {
@@ -51,7 +52,6 @@ import {
 import {
   type NormalizedEmailWebhookEvent,
   parseBrevoWebhookEvents,
-  parseMailjetWebhookEvents,
   renderUnsubscribeHtmlPage,
   verifyResendWebhookSignature,
   verifyUnsubscribeToken,
@@ -88,10 +88,14 @@ export interface PagesEnv {
   RESEND_DEFAULT_FROM?: string;
   RESEND_WEBHOOK_SECRET?: string;
   BREVO_WEBHOOK_SECRET?: string;
-  MAILJET_WEBHOOK_SECRET?: string;
   BREVO_API_KEY?: string;
-  MAILJET_API_KEY?: string;
-  MAILJET_SECRET_KEY?: string;
+  SENDPULSE_CLIENT_ID?: string;
+  SENDPULSE_CLIENT_SECRET?: string;
+  MAILERSEND_API_KEY?: string;
+  MAILTRAP_API_KEY?: string;
+  MAILGUN_API_KEY?: string;
+  MAILGUN_DOMAIN?: string;
+  MAILGUN_REGION?: string;
   UNSUBSCRIBE_SECRET?: string;
   ADMIN_ALERT_EMAIL?: string;
   ADMIN_ALERT_WEBHOOK_URL?: string;
@@ -107,8 +111,13 @@ export function getEmailProviderConfigD1(env: PagesEnv): EmailProviderConfigMap 
   return {
     resendApiKey: env.RESEND_API_KEY,
     brevoApiKey: env.BREVO_API_KEY,
-    mailjetApiKey: env.MAILJET_API_KEY,
-    mailjetSecretKey: env.MAILJET_SECRET_KEY,
+    sendpulseClientId: env.SENDPULSE_CLIENT_ID,
+    sendpulseClientSecret: env.SENDPULSE_CLIENT_SECRET,
+    mailersendApiKey: env.MAILERSEND_API_KEY,
+    mailtrapApiKey: env.MAILTRAP_API_KEY,
+    mailgunApiKey: env.MAILGUN_API_KEY,
+    mailgunDomain: env.MAILGUN_DOMAIN,
+    mailgunRegion: env.MAILGUN_REGION,
   };
 }
 
@@ -533,8 +542,10 @@ export async function getResendUsage24hD1(
   const countsByProvider: Partial<Record<EmailProviderId, number>> = {};
   for (const row of providerRows.results) {
     const prov = String(row.provider ?? 'resend').toLowerCase();
-    if (prov === 'resend' || prov === 'brevo' || prov === 'mailjet') {
+    if (isEmailProviderId(prov)) {
       countsByProvider[prov] = (countsByProvider[prov] ?? 0) + Number(row.cnt ?? 0);
+    } else if (prov === 'mailjet') {
+      continue;
     } else {
       countsByProvider.resend = (countsByProvider.resend ?? 0) + Number(row.cnt ?? 0);
     }
@@ -1641,29 +1652,44 @@ export async function handleBrevoWebhookRequestD1(
   return jsonResponseD1({ ok: true, provider: 'brevo', ...summary }, 200);
 }
 
-export async function handleMailjetWebhookRequestD1(
-  request: Request,
-  env: PagesEnv
-): Promise<Response> {
-  if (!env.DB) {
-    return jsonResponseD1({ error: 'D1 database binding is unavailable.' }, 503);
-  }
-  const authorized = await verifyOptionalWebhookSecretD1(request, env.MAILJET_WEBHOOK_SECRET);
-  if (!authorized) {
-    return jsonResponseD1({ error: 'Unauthorized Mailjet webhook request.' }, 401);
-  }
-  const db = env.DB;
+export async function resetNewsletterAudienceAndWavesD1(
+  db: D1Database
+): Promise<{
+  deletedCounts: {
+    subscribers: number;
+    waves: number;
+    campaigns: number;
+    sendLogs: number;
+    dripCampaigns: number;
+    dripQueueItems: number;
+  };
+}> {
   await ensureComplianceTablesD1(db);
-  const rawBody = await request.text();
-  let payload: unknown;
-  try {
-    payload = JSON.parse(rawBody || '{}');
-  } catch {
-    return jsonResponseD1({ error: 'Invalid JSON webhook body.' }, 400);
-  }
-  const events = parseMailjetWebhookEvents(payload);
-  const summary = await applyNormalizedWebhookEventsD1(db, events, rawBody);
-  return jsonResponseD1({ ok: true, provider: 'mailjet', ...summary }, 200);
+  const countResults = await db.batch<{ cnt: number }>([
+    db.prepare('SELECT COUNT(*) AS cnt FROM newsletter_subscribers'),
+    db.prepare('SELECT COUNT(*) AS cnt FROM email_waves'),
+    db.prepare('SELECT COUNT(*) AS cnt FROM newsletter_campaigns'),
+    db.prepare('SELECT COUNT(*) AS cnt FROM newsletter_send_logs'),
+    db.prepare('SELECT COUNT(*) AS cnt FROM drip_campaigns'),
+    db.prepare('SELECT COUNT(*) AS cnt FROM drip_queue_items'),
+  ]);
+  const deletedCounts = {
+    subscribers: Number(countResults[0]?.results?.[0]?.cnt ?? 0),
+    waves: Number(countResults[1]?.results?.[0]?.cnt ?? 0),
+    campaigns: Number(countResults[2]?.results?.[0]?.cnt ?? 0),
+    sendLogs: Number(countResults[3]?.results?.[0]?.cnt ?? 0),
+    dripCampaigns: Number(countResults[4]?.results?.[0]?.cnt ?? 0),
+    dripQueueItems: Number(countResults[5]?.results?.[0]?.cnt ?? 0),
+  };
+  await db.batch([
+    db.prepare('DELETE FROM newsletter_send_logs'),
+    db.prepare('DELETE FROM drip_queue_items'),
+    db.prepare('DELETE FROM drip_campaigns'),
+    db.prepare('DELETE FROM newsletter_campaigns'),
+    db.prepare('DELETE FROM email_waves'),
+    db.prepare('DELETE FROM newsletter_subscribers'),
+  ]);
+  return { deletedCounts };
 }
 
 export function mapDripCampaignRowD1(row: Record<string, unknown>): DripCampaignRecord {
@@ -2096,7 +2122,7 @@ export async function runDripWaveD1(
       sentCount: 0,
       failedCount: 0,
       skippedCount: 0,
-      errors: ['No email provider API key (RESEND_API_KEY, BREVO_API_KEY, or MAILJET_API_KEY) is configured in Cloudflare Pages variables.'],
+      errors: ['No email provider API key (RESEND_API_KEY, BREVO_API_KEY, SENDPULSE_CLIENT_ID + SENDPULSE_CLIENT_SECRET, MAILERSEND_API_KEY, MAILTRAP_API_KEY, or MAILGUN_API_KEY) is configured in Cloudflare Pages variables.'],
     };
   }
   if (!unsubSecret) {

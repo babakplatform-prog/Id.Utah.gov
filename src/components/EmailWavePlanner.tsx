@@ -604,21 +604,22 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
           </div>
           <div>
             <h3 className="text-xs font-bold text-slate-900 dark:text-slate-100">
-              Structured Email Waves &amp; Permanent Database Logger ({emailWaves.length})
+              Sending Groups ({emailWaves.length})
             </h3>
             <p className="text-[11px] text-slate-500 dark:text-slate-400">
-              Organize recipients into permanent waves stored in SQLite/D1 and inspect or automate each wave from the Admin panel.
+              Organize your contacts into ready-to-send groups.
             </p>
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2 text-[11px]">
           <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 font-semibold">
-            <Database className="w-3 h-3 text-[#0066CC] dark:text-sky-400" />
-            {effectiveActiveCount.toLocaleString()} Active in DB
+            {effectiveActiveCount.toLocaleString()} Active contacts
           </span>
-          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900/70 text-amber-800 dark:text-amber-300 font-semibold">
-            {unassignedActiveCount} Unassigned (page preview)
-          </span>
+          {emailWaves.length === 0 && unassignedActiveCount > 0 && (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900/70 text-amber-800 dark:text-amber-300 font-semibold">
+              {unassignedActiveCount} Not grouped yet
+            </span>
+          )}
         </div>
       </div>
 
@@ -647,10 +648,10 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
               </div>
               <div>
                 <div className="text-xs font-bold text-slate-900 dark:text-slate-100">
-                  10,000+ Email CSV / Excel Direct Wave Splitter
+                  Upload Contact List &amp; Create Groups
                 </div>
                 <div className="text-[11px] text-slate-600 dark:text-slate-400">
-                  Upload your 10,000-email CSV once to automatically deduplicate, section into permanent waves, and prepare for batch automation.
+                  Upload your contact list once to remove duplicates and organize everyone into groups automatically.
                 </div>
               </div>
             </div>
@@ -821,12 +822,25 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
                         <AnimatedCounter value={savePct} suffix="%" />)
                       </span>
                     </div>
-                    <div className="w-full h-2.5 bg-blue-100 dark:bg-slate-800/90 border border-blue-200/70 dark:border-slate-700/80 rounded-full overflow-hidden">
-                      <div
-                        className="h-full bg-gradient-to-r from-[#0F2A44] via-[#0066CC] to-[#2B6CB0] wave-progress-fill wave-progress-stripes wave-progress-shimmer rounded-full"
-                        style={{
-                          width: `${Math.max(3, savePct)}%`,
-                        }}
+                    <div
+                      className="relative w-full h-2.5 bg-blue-100 dark:bg-slate-800/90 border border-blue-200/70 dark:border-slate-700/80 rounded-full wave-progress-pulse-glow"
+                      role="progressbar"
+                      aria-valuenow={savePct}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                    >
+                      <div className="w-full h-full rounded-full overflow-hidden">
+                        <div
+                          className="h-full bg-gradient-to-r from-[#0F2A44] via-[#0066CC] to-[#2B6CB0] wave-progress-fill wave-progress-stripes wave-progress-shimmer rounded-full"
+                          style={{
+                            width: `${Math.max(4, savePct)}%`,
+                          }}
+                        />
+                      </div>
+                      <span
+                        aria-hidden="true"
+                        className="wave-progress-head-pulse"
+                        style={{ left: `${Math.min(98, Math.max(4, savePct))}%` }}
                       />
                     </div>
                   </div>
@@ -844,29 +858,29 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
                   className="w-full sm:w-auto min-h-[40px] sm:min-h-0 h-auto sm:h-8.5 px-4 py-2 sm:py-0 rounded-md bg-[#0066CC] hover:bg-[#0052A3] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-50 cursor-pointer shadow-xs"
                 >
                   <Database className="w-3.5 h-3.5" />
-                  <span>
-                    {csvSplitProgress?.active
-                      ? 'Logging Waves to DB...'
-                      : `Section & Log All ${csvWavePlan.length} Waves (${csvEntries.length.toLocaleString()} Emails)`}
-                  </span>
-                </button>
-              </div>
+                <span>
+                  {csvSplitProgress?.active
+                    ? 'Saving groups...'
+                    : `Create All ${csvWavePlan.length} Groups (${csvEntries.length.toLocaleString()} Contacts)`}
+                </span>
+              </button>
             </div>
-          )}
-        </div>
+          </div>
+        )}
+      </div>
 
-        {/* Two-column Wave Creation + Auto-Structuring Controls */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-          {/* Left: Add Emails to a Specific Wave */}
-          <form
-            onSubmit={handleSaveWaveAndEmails}
-            className="lg:col-span-7 border border-slate-200 dark:border-slate-800 rounded-lg p-3.5 bg-slate-50/40 space-y-3"
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="text-xs font-bold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
-                <Plus className="w-3.5 h-3.5 text-[#0066CC] dark:text-sky-400" />
-                <span>Create Wave &amp; Permanently Log Emails</span>
-              </div>
+      {/* Two-column Group Creation + One-Time Split (auto-hides after groups exist) */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        {/* Left: Add Emails to a Specific Group */}
+        <form
+          onSubmit={handleSaveWaveAndEmails}
+          className={`${emailWaves.length === 0 ? 'lg:col-span-7' : 'lg:col-span-12'} border border-slate-200 dark:border-slate-800 rounded-lg p-3.5 bg-slate-50/40 space-y-3`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-xs font-bold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+              <Plus className="w-3.5 h-3.5 text-[#0066CC] dark:text-sky-400" />
+              <span>Create Group &amp; Add Emails</span>
+            </div>
               <select
                 value={selectedExistingWave}
                 onChange={(e) => handleSelectWaveDropdown(e.target.value)}
@@ -1000,20 +1014,21 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
               >
                 <Database className="w-3.5 h-3.5" />
                 {isSavingWave
-                  ? 'Logging to DB...'
+                  ? 'Saving...'
                   : parsedBulkPreview.valid.length > 0
-                  ? `Log ${parsedBulkPreview.valid.length} Email${parsedBulkPreview.valid.length === 1 ? '' : 's'} to Wave`
-                  : 'Save Wave Definition'}
+                  ? `Add ${parsedBulkPreview.valid.length} Email${parsedBulkPreview.valid.length === 1 ? '' : 's'} to Group`
+                  : 'Save Group'}
               </button>
             </div>
           </form>
 
-          {/* Right: Auto-Structure Existing Subscribers */}
+          {/* Right: One-Time Split Panel — automatically disappears once groups exist */}
+          {emailWaves.length === 0 && (
           <div className="lg:col-span-5 border border-slate-200 dark:border-slate-800 rounded-lg p-3.5 bg-slate-50/40 space-y-3 flex flex-col justify-between">
             <div className="space-y-3">
               <div className="text-xs font-bold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
                 <Wand2 className="w-3.5 h-3.5 text-[#C8A24A]" />
-                <span>Auto-Structure Existing Subscribers into Waves</span>
+                <span>Split Contact List into Groups</span>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -1143,27 +1158,28 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
             >
               <Sparkles className="w-3.5 h-3.5" />
               {isAutoStructuring
-                ? 'Structuring Waves in DB...'
-                : `Auto-Structure ${autoCandidateCount} Subscribers into Permanent Waves`}
+                ? 'Creating Groups...'
+                : `Split ${autoCandidateCount.toLocaleString()} Contacts into Groups`}
             </button>
           </div>
+          )}
         </div>
 
-        {/* Logged Waves Registry */}
+        {/* Saved Groups List */}
         <div className="border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
           <div className="px-3.5 py-2.5 bg-slate-50 dark:bg-slate-900/70 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs">
             <span className="font-bold text-slate-900 dark:text-slate-100">
-              Permanent Wave Registry ({emailWaves.length})
+              Your Sending Groups ({emailWaves.length})
             </span>
             <span className="text-[11px] text-slate-500 dark:text-slate-400">
-              Click any wave to inspect logged emails, target the composer, or launch batch automation
+              Tap any group to view contacts or schedule sending
             </span>
           </div>
 
           {emailWaves.length === 0 ? (
             <div className="p-5 text-center text-xs text-slate-500 dark:text-slate-400">
-              No structured waves saved yet. Paste emails into <strong>Create Wave</strong> on the left or click{' '}
-              <strong>Auto-Structure</strong> on the right to organize your subscriber list into permanent waves.
+              No groups created yet. Use <strong>Split Contact List into Groups</strong> once and
+              your groups will appear here automatically.
             </div>
           ) : (
             <div className="divide-y divide-slate-200 dark:divide-slate-800">
@@ -1311,8 +1327,8 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
                       <div className="border-t border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900/70 p-3 space-y-2">
                         <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
                           <span className="font-semibold text-slate-700 dark:text-slate-300">
-                            Permanently Logged Emails in #{wave.waveKey} ({wave.totalCount.toLocaleString()}
-                            {wave.totalCount > members.length ? ` · ${members.length} loaded in view` : ''})
+                            Contacts in {wave.label || wave.waveKey} ({wave.totalCount.toLocaleString()}
+                            {wave.totalCount > members.length ? ` · showing ${members.length}` : ''})
                           </span>
                           <div className="flex items-center gap-2">
                             {(members.length > 0 || wave.totalCount > 0) && (

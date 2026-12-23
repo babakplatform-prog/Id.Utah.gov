@@ -37,6 +37,7 @@ import {
   type EmailProviderConfigMap,
   getConfiguredEmailProviders,
   hasAnyEmailProviderConfigured,
+  isEmailProviderId,
   parsePreferredEmailRoute,
 } from '../src/utils/emailProviders.ts';
 import {
@@ -1274,8 +1275,13 @@ export function getProcessEmailProviderConfig(): EmailProviderConfigMap {
   return {
     resendApiKey: process.env.RESEND_API_KEY,
     brevoApiKey: process.env.BREVO_API_KEY,
-    mailjetApiKey: process.env.MAILJET_API_KEY,
-    mailjetSecretKey: process.env.MAILJET_SECRET_KEY,
+    sendpulseClientId: process.env.SENDPULSE_CLIENT_ID,
+    sendpulseClientSecret: process.env.SENDPULSE_CLIENT_SECRET,
+    mailersendApiKey: process.env.MAILERSEND_API_KEY,
+    mailtrapApiKey: process.env.MAILTRAP_API_KEY,
+    mailgunApiKey: process.env.MAILGUN_API_KEY,
+    mailgunDomain: process.env.MAILGUN_DOMAIN,
+    mailgunRegion: process.env.MAILGUN_REGION,
   };
 }
 
@@ -1299,8 +1305,11 @@ export function getResendUsage24h(): ResendQuotaStatus {
   const countsByProvider: Partial<Record<EmailProviderId, number>> = {};
   for (const row of providerRows) {
     const prov = String(row.provider ?? 'resend').toLowerCase();
-    if (prov === 'resend' || prov === 'brevo' || prov === 'mailjet') {
+    if (isEmailProviderId(prov)) {
       countsByProvider[prov] = (countsByProvider[prov] ?? 0) + Number(row.cnt ?? 0);
+    } else if (prov === 'mailjet') {
+      // Keep legacy Mailjet logs out of active provider caps after Mailjet removal
+      continue;
     } else {
       countsByProvider.resend = (countsByProvider.resend ?? 0) + Number(row.cnt ?? 0);
     }
@@ -1311,6 +1320,44 @@ export function getResendUsage24h(): ResendQuotaStatus {
     Number(alertRow?.cnt ?? 0),
     getProcessEmailProviderConfig()
   );
+}
+
+export function resetNewsletterAudienceAndWaves(): {
+  deletedCounts: {
+    subscribers: number;
+    waves: number;
+    campaigns: number;
+    sendLogs: number;
+    dripCampaigns: number;
+    dripQueueItems: number;
+  };
+} {
+  const countTable = (table: string): number => {
+    const row = db.prepare(`SELECT COUNT(*) AS cnt FROM ${table}`).get() as { cnt?: number } | undefined;
+    return Number(row?.cnt ?? 0);
+  };
+  const deletedCounts = {
+    subscribers: countTable('newsletter_subscribers'),
+    waves: countTable('email_waves'),
+    campaigns: countTable('newsletter_campaigns'),
+    sendLogs: countTable('newsletter_send_logs'),
+    dripCampaigns: countTable('drip_campaigns'),
+    dripQueueItems: countTable('drip_queue_items'),
+  };
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.exec('DELETE FROM newsletter_send_logs');
+    db.exec('DELETE FROM drip_queue_items');
+    db.exec('DELETE FROM drip_campaigns');
+    db.exec('DELETE FROM newsletter_campaigns');
+    db.exec('DELETE FROM email_waves');
+    db.exec('DELETE FROM newsletter_subscribers');
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+  return { deletedCounts };
 }
 
 export function listNewsletterSubscribersPaginated(

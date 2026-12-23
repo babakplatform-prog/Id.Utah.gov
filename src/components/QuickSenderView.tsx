@@ -48,6 +48,8 @@ import {
   evaluateDailyQuotaThreshold,
 } from '../utils/emailProviders';
 import { readApiJson } from '../utils/apiClient';
+import { AnimatedCounter } from './AnimatedCounter';
+import { ConfettiBurst } from './ConfettiBurst';
 import { SetPacingReminderCard } from './SetPacingReminderCard';
 import { WaveScoreboardPanel } from './WaveScoreboardPanel';
 
@@ -158,7 +160,10 @@ const TEMPLATE_VISUALS: Record<
 const PROVIDER_LABELS: Record<EmailProviderId, string> = {
   resend: 'Resend',
   brevo: 'Brevo',
-  mailjet: 'Mailjet',
+  sendpulse: 'SendPulse',
+  mailersend: 'MailerSend',
+  mailtrap: 'Mailtrap',
+  mailgun: 'Mailgun',
 };
 
 function readSavedMonitors(): string {
@@ -220,6 +225,7 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
   const [retryingCampaignId, setRetryingCampaignId] = useState<string | null>(null);
   const [lastRunElapsedMs, setLastRunElapsedMs] = useState<number | null>(null);
   const [deliveryPopup, setDeliveryPopup] = useState<DeliveryPopupSummary | null>(null);
+  const [confettiKey, setConfettiKey] = useState(0);
   const [lastCompletedDispatchToken, setLastCompletedDispatchToken] = useState<{
     count: number;
     completedAtIso: string;
@@ -270,7 +276,7 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
       .filter((w): w is EmailWaveRecord => Boolean(w));
   }, [emailWaves, selectedWaveKeys]);
 
-  // Compute exact per-wave mailer assignment (Resend -> Mailjet -> Brevo)
+  // Compute exact per-wave mailer assignment across healthy configured mailers
   const waveAssignedProviders = useMemo(() => {
     if (routingMode !== 'rotate_per_wave') {
       return selectedWaves.map(() => undefined as EmailProviderId | undefined);
@@ -405,15 +411,15 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
         : emailWaves.filter((w) => (w.activeCount || 0) > 0);
     const nextKeys = pool.slice(0, Math.min(count, MAX_CONSECUTIVE_WAVES)).map((w) => w.waveKey);
     setSelectedWaveKeys(nextKeys);
-    if (nextKeys.length === 0) {
-      showStatusMessage(
-        emailWaves.length === 0
-          ? 'No waves found yet. Click "Split Audience into 50 / Wave" first.'
-          : 'All existing waves have already been sent (isolated to prevent duplicates).',
-        'info'
-      );
-    }
-  };
+      if (nextKeys.length === 0) {
+        showStatusMessage(
+          emailWaves.length === 0
+            ? 'No groups yet. Tap "Split List into Groups" first.'
+            : 'All groups have already been sent.',
+          'info'
+        );
+      }
+    };
 
   const handleSplitInto50PerWave = async () => {
     if (splittingWaves) return;
@@ -445,7 +451,7 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
         error?: string;
       }>(res);
       if (!parsed.ok) {
-        showStatusMessage(parsed.data.error || 'Could not split audience into 50/wave.', 'error');
+        showStatusMessage(parsed.data.error || 'Could not organize your contact list right now.', 'error');
         return;
       }
       const nextWaves = Array.isArray(parsed.data.emailWaves)
@@ -468,11 +474,11 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
         tagCounts: parsed.data.tagCounts,
       });
       showStatusMessage(
-        parsed.data.message || 'Audience split into clean 50-contact waves.',
+        'Your contact list is now organized into ready-to-send groups.',
         'success'
       );
     } catch {
-      showStatusMessage('Network error while splitting audience into 50/wave.', 'error');
+      showStatusMessage('Could not organize your contact list right now. Please try again.', 'error');
     } finally {
       setSplittingWaves(false);
     }
@@ -501,19 +507,17 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
       const okCount = list.filter((p) => p.configured && p.ok).length;
       const failList = list.filter((p) => p.configured && !p.ok);
       if (failList.length === 0 && okCount > 0) {
-        showStatusMessage(`All ${okCount} configured mailers are verified and ready.`, 'success');
+        showStatusMessage('Your email accounts are connected and ready.', 'success');
       } else if (okCount > 0) {
         showStatusMessage(
-          `${okCount} mailer${okCount === 1 ? '' : 's'} ready. ${failList
-            .map((f) => f.label)
-            .join(', ')} needs key check (healthy mailers cover automatically).`,
+          `${failList.map((f) => f.label).join(', ')} needs attention. Your other accounts will still send normally.`,
           'info'
         );
       } else {
-        showStatusMessage('No verified mailers responded. Check your API keys.', 'error');
+        showStatusMessage('No email accounts responded right now. Please check your setup.', 'error');
       }
     } catch {
-      showStatusMessage('Network error while checking mailer keys.', 'error');
+      showStatusMessage('Could not check your email accounts right now.', 'error');
     } finally {
       setCheckingKeys(false);
     }
@@ -763,18 +767,15 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
           const isQuota = Boolean(parsed.data.dailyQuotaExceeded) || res.status === 429;
           const errText = parsed.data.error || `HTTP ${res.status} dispatch failure`;
           const lowerErr = errText.toLowerCase();
-          if (lowerErr.includes('mailjet') && lowerErr.includes('401')) {
-            setRuntimeAuthFailedProviders((prev) =>
-              prev.includes('mailjet') ? prev : [...prev, 'mailjet']
+          if (lowerErr.includes('401')) {
+            const matchedProvider = (Object.keys(PROVIDER_LABELS) as EmailProviderId[]).find((pid) =>
+              lowerErr.includes(PROVIDER_LABELS[pid].toLowerCase()) || lowerErr.includes(pid)
             );
-          } else if (lowerErr.includes('brevo') && lowerErr.includes('401')) {
-            setRuntimeAuthFailedProviders((prev) =>
-              prev.includes('brevo') ? prev : [...prev, 'brevo']
-            );
-          } else if (lowerErr.includes('resend') && lowerErr.includes('401')) {
-            setRuntimeAuthFailedProviders((prev) =>
-              prev.includes('resend') ? prev : [...prev, 'resend']
-            );
+            if (matchedProvider) {
+              setRuntimeAuthFailedProviders((prev) =>
+                prev.includes(matchedProvider) ? prev : [...prev, matchedProvider]
+              );
+            }
           }
           if (isQuota) stoppedForQuota = true;
           const waveExpected = getWavePendingCount(wave) + parsedPersonalMonitors.valid.length;
@@ -851,18 +852,15 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
         const waveErrors = Array.isArray(parsed.data.errors) ? parsed.data.errors : [];
         for (const errLine of waveErrors) {
           const lower = errLine.toLowerCase();
-          if (lower.includes('mailjet') && lower.includes('401')) {
-            setRuntimeAuthFailedProviders((prev) =>
-              prev.includes('mailjet') ? prev : [...prev, 'mailjet']
+          if (lower.includes('401')) {
+            const matchedProvider = (Object.keys(PROVIDER_LABELS) as EmailProviderId[]).find((pid) =>
+              lower.includes(PROVIDER_LABELS[pid].toLowerCase()) || lower.includes(pid)
             );
-          } else if (lower.includes('brevo') && lower.includes('401')) {
-            setRuntimeAuthFailedProviders((prev) =>
-              prev.includes('brevo') ? prev : [...prev, 'brevo']
-            );
-          } else if (lower.includes('resend') && lower.includes('401')) {
-            setRuntimeAuthFailedProviders((prev) =>
-              prev.includes('resend') ? prev : [...prev, 'resend']
-            );
+            if (matchedProvider) {
+              setRuntimeAuthFailedProviders((prev) =>
+                prev.includes(matchedProvider) ? prev : [...prev, matchedProvider]
+              );
+            }
           }
         }
         if (sent > 0 && failed === 0 && waveErrors.length > 0) {
@@ -929,6 +927,7 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
         count: totalSentAll,
         completedAtIso: new Date().toISOString(),
       });
+      setConfettiKey((prev) => prev + 1);
       setDeliveryPopup({
         totalSent: totalSentAll,
         totalFailed: totalFailedAll,
@@ -943,32 +942,28 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
 
     if (totalSentAll > 0 && totalFailedAll === 0) {
       showStatusMessage(
-        `Delivered! ${totalSentAll.toLocaleString()} emails accepted across ${wavesCompleted} wave${
+        `Sent! ${totalSentAll.toLocaleString()} emails delivered across ${wavesCompleted} group${
           wavesCompleted === 1 ? '' : 's'
-        } in ${(totalElapsed / 1000).toFixed(1)}s${
-          totalDuplicatesSkippedAll > 0
-            ? ` (${totalDuplicatesSkippedAll} duplicates isolated)`
-            : ''
-        }.`,
+        }${totalDuplicatesSkippedAll > 0 ? ` (${totalDuplicatesSkippedAll} duplicates skipped)` : ''}.`,
         'success'
       );
     } else if (totalSentAll === 0 && totalDuplicatesSkippedAll > 0) {
       showStatusMessage(
-        `Duplicate shield worked: all ${totalDuplicatesSkippedAll} contacts were already sent earlier, so 0 duplicate emails were sent.`,
+        `Everyone in this selection already received this email (${totalDuplicatesSkippedAll} skipped).`,
         'info'
       );
     } else if (totalSentAll > 0) {
       showStatusMessage(
-        `${totalSentAll.toLocaleString()} emails accepted, ${totalFailedAll.toLocaleString()} not sent${
-          stoppedForQuota ? ' (daily quota reached)' : ''
+        `${totalSentAll.toLocaleString()} sent, ${totalFailedAll.toLocaleString()} could not be sent${
+          stoppedForQuota ? ' (daily allowance reached)' : ''
         }.`,
         'info'
       );
     } else {
       showStatusMessage(
         stoppedForQuota
-          ? 'Daily sending quota reached across active mailers. Try again after the 24h rollover.'
-          : 'No emails could be dispatched. Click "Check Mailers" above to verify credentials.',
+          ? 'Daily sending allowance reached for now. Remaining emails can be sent after it refreshes.'
+          : 'Could not send right now. Please try again in a moment.',
         'error'
       );
     }
@@ -1048,7 +1043,7 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
 
   return (
     <div className="space-y-5">
-      {/* Top Simple Status Bar: Today's 600/day Capacity + 1-Click Mailer Check */}
+      {/* Top Friendly Header (No mailer limits or developer jargon) */}
       <section className="rounded-2xl bg-white dark:bg-[#0F1623] border border-[#E5E7EB] dark:border-slate-800 p-4 sm:p-5">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-center gap-3.5 min-w-0">
@@ -1057,37 +1052,30 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
             </div>
             <div className="min-w-0">
               <h2 className="text-base sm:text-lg font-bold text-[#111827] dark:text-white tracking-tight">
-                Quick Wave Sender (50 / Wave)
+                Email Sender
               </h2>
               <p className="text-xs sm:text-[13px] text-[#6B7280] dark:text-slate-400">
-                Rotate Resend → Mailjet → Brevo (150 in a row), zero duplicates, live inbox check.
+                Pick a message, choose your groups, and send. Everyone only receives it once.
               </p>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <div className="px-3 py-2 rounded-xl bg-[#F8FAFC] dark:bg-slate-900 border border-[#E5E7EB] dark:border-slate-800 text-xs">
-              <span className="text-[#6B7280] dark:text-slate-400">
-                {usableQuotaBreakdown.hasBlocked ? 'Ready left: ' : 'Today left: '}
-              </span>
-              <span
-                className={`font-bold font-mono tabular-nums ${
-                  usableQuotaBreakdown.allUsableExhausted || quotaSummary.severity === 'exhausted'
-                    ? 'text-[#DC2626] dark:text-red-400'
-                    : quotaSummary.severity === 'critical' || quotaSummary.severity === 'warning'
-                    ? 'text-[#D97706] dark:text-amber-400'
-                    : 'text-[#16A34A] dark:text-emerald-400'
-                }`}
-              >
-                {usableQuotaBreakdown.hasBlocked
-                  ? `${usableQuotaBreakdown.usableRemaining.toLocaleString()} / ${usableQuotaBreakdown.usableLimit.toLocaleString()}`
-                  : `${quotaSummary.remainingLast24h.toLocaleString()} / ${quotaSummary.dailyLimit.toLocaleString()}`}
-              </span>
-              {usableQuotaBreakdown.hasBlocked && usableQuotaBreakdown.blockedRemaining > 0 && (
-                <span className="text-[#D97706] dark:text-amber-400 font-medium">
-                  {' '}
-                  (+{usableQuotaBreakdown.blockedRemaining} {usableQuotaBreakdown.blockedLabels.join('/')} key error)
-                </span>
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            <div className="text-xs text-[#6B7280] dark:text-slate-400 tabular-nums">
+              <strong className="text-[#111827] dark:text-white">
+                {activeSubscriberCount.toLocaleString()}
+              </strong>{' '}
+              contacts
+              {emailWaves.length > 0 && (
+                <>
+                  <span className="mx-1.5" aria-hidden="true">
+                    ·
+                  </span>
+                  <strong className="text-[#111827] dark:text-white">
+                    {emailWaves.length.toLocaleString()}
+                  </strong>{' '}
+                  groups
+                </>
               )}
             </div>
 
@@ -1103,55 +1091,18 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
                 ) : (
                   <KeyRound className="w-3.5 h-3.5 text-[#2563EB] dark:text-blue-400" />
                 )}
-                <span>{checkingKeys ? 'Checking…' : 'Check Mailers'}</span>
+                <span>{checkingKeys ? 'Checking…' : 'Check Email Accounts'}</span>
               </button>
             )}
           </div>
         </div>
 
-        {/* Quota Progress Track */}
-        <div className="mt-4 space-y-1.5">
-          <div className="h-2 w-full rounded-full bg-[#F1F5F9] dark:bg-slate-800 overflow-hidden">
-            <div
-              className={`h-full rounded-full transition-all duration-300 ${
-                usableQuotaBreakdown.allUsableExhausted || quotaSummary.severity === 'exhausted'
-                  ? 'bg-[#DC2626]'
-                  : quotaSummary.severity === 'critical'
-                  ? 'bg-[#EA580C]'
-                  : quotaSummary.severity === 'warning'
-                  ? 'bg-[#D97706]'
-                  : 'bg-[#16A34A]'
-              }`}
-              style={{ width: `${Math.max(2, quotaSummary.percentUsed)}%` }}
-            />
-          </div>
-          <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-[#6B7280] dark:text-slate-400">
-            <span className="tabular-nums">
-              Active mailers:{' '}
-              {configuredProviders.length > 0
-                ? configuredProviders
-                    .map((id) => {
-                      const rem = resendQuota?.providers?.[id]?.remainingLast24h;
-                      const blockedTag = blockedProviderIds.has(id) ? ', key error' : '';
-                      return rem !== undefined
-                        ? `${PROVIDER_LABELS[id]} (${rem} left${blockedTag})`
-                        : `${PROVIDER_LABELS[id]}${blockedTag ? ' (key error)' : ''}`;
-                    })
-                    .join(' · ')
-                : 'None connected'}
-            </span>
-            <span className="tabular-nums">
-              {activeSubscriberCount.toLocaleString()} active contacts · {emailWaves.length} waves
-            </span>
-          </div>
-        </div>
-
-        {/* Inline Provider Key Diagnostics Result */}
+        {/* Inline Account Check Result (Admin Tools only) */}
         {!senderOnlyMode && showKeyDetails && providerChecks && (
           <div className="mt-4 pt-4 border-t border-[#E5E7EB] dark:border-slate-800 space-y-2.5">
             <div className="flex items-center justify-between">
               <span className="text-xs font-semibold text-[#111827] dark:text-white">
-                Live Mailer Connection Check
+                Connected Email Accounts
               </span>
               <button
                 type="button"
@@ -1161,7 +1112,7 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
                 Hide
               </button>
             </div>
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5">
               {providerChecks.map((item) => (
                 <div
                   key={item.id}
@@ -1246,27 +1197,27 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
         {[
           {
             num: 1 as QuickStep,
-            title: '1. Template & Monitors',
+            title: '1. Message',
             sub:
               parsedPersonalMonitors.valid.length > 0
-                ? `${selectedTemplate.label} · +${parsedPersonalMonitors.valid.length} inbox`
+                ? `${selectedTemplate.label} · +${parsedPersonalMonitors.valid.length} copy`
                 : selectedTemplate.label,
           },
           {
             num: 2 as QuickStep,
-            title: '2. Choose Waves',
+            title: '2. Groups',
             sub:
               selectedWaves.length > 0
-                ? `${selectedWaves.length} wave${selectedWaves.length === 1 ? '' : 's'} · ${totalSelectedSubscribersOnly} unsent`
-                : 'Pick 1–4 waves (50/w)',
+                ? `${selectedWaves.length} selected · ${totalSelectedSubscribersOnly} emails`
+                : 'Pick your groups',
           },
           {
             num: 3 as QuickStep,
-            title: '3. Review & Send',
+            title: '3. Send',
             sub:
               receipts.length > 0
-                ? `${totalReceiptsSent} accepted`
-                : 'Immediate dispatch',
+                ? `${totalReceiptsSent} sent`
+                : 'Review & send',
           },
         ].map((item) => {
           const active = step === item.num;
@@ -1313,10 +1264,10 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
         <section className="rounded-2xl bg-white dark:bg-[#0F1623] border border-[#E5E7EB] dark:border-slate-800 p-4 sm:p-6 space-y-5">
           <div>
             <h3 className="text-base font-bold text-[#111827] dark:text-white">
-              Step 1 — Pick an Email Template
+              1. Choose Your Message
             </h3>
             <p className="text-xs sm:text-[13px] text-[#6B7280] dark:text-slate-400 mt-0.5">
-              Tap a ready-made email below. No separate test send is required before real sending.
+              Tap a ready-made email below. You can change the text or button link anytime.
             </p>
           </div>
 
@@ -1372,13 +1323,11 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
               </div>
               <div className="min-w-0 flex-1">
                 <div className="text-sm font-bold text-[#111827] dark:text-white">
-                  Personal Inbox Monitor (1–3 of Your Own Emails)
+                  Send a Copy to Your Own Inbox
                 </div>
                 <p className="text-xs text-[#4B5563] dark:text-slate-300 leading-relaxed mt-0.5">
-                  Add up to 3 emails you personally access (e.g. Gmail, Yahoo, Outlook). They are
-                  automatically included inside every real wave you send—so you get real proof it
-                  landed in Primary Inbox (not Spam) and can click through to trigger your Admin
-                  visitor alert.
+                  Add up to 3 of your own email addresses (like Gmail, Yahoo, or Outlook). A copy is
+                  sent to you with each group so you can check how it looks and test the link.
                 </p>
               </div>
             </div>
@@ -1395,7 +1344,7 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
                 type="button"
                 onClick={handleSendOptionalStandaloneTest}
                 disabled={sendingStandaloneTest || parsedPersonalMonitors.valid.length === 0}
-                title="Optional: you do not need to send a test before real sending"
+                title="Send a quick test copy to your inbox"
                 className="inline-flex items-center justify-center gap-1.5 min-h-[44px] px-4 rounded-xl border border-[#D1D5DB] dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-[#F8FAFC] dark:hover:bg-slate-800 disabled:opacity-45 text-xs font-semibold text-[#374151] dark:text-slate-200 cursor-pointer whitespace-nowrap"
               >
                 {sendingStandaloneTest ? (
@@ -1403,7 +1352,7 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
                 ) : (
                   <Mail className="w-3.5 h-3.5 text-[#16A34A]" />
                 )}
-                <span>{sendingStandaloneTest ? 'Sending…' : 'Optional Quick Test'}</span>
+                <span>{sendingStandaloneTest ? 'Sending…' : 'Send Test Copy'}</span>
               </button>
             </div>
 
@@ -1413,13 +1362,12 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
               </p>
             ) : parsedPersonalMonitors.valid.length > 0 ? (
               <p className="text-xs font-medium text-[#15803D] dark:text-emerald-400">
-                Active ({parsedPersonalMonitors.valid.length}/3):{' '}
-                {parsedPersonalMonitors.valid.join(', ')} — saved on this device &amp; included live
-                in every wave.
+                Saved ({parsedPersonalMonitors.valid.length}/3):{' '}
+                {parsedPersonalMonitors.valid.join(', ')} — a copy goes to you with every group.
               </p>
             ) : (
               <p className="text-[11.5px] text-[#6B7280] dark:text-slate-400">
-                Optional — leave blank if you only want to send to wave contacts.
+                Optional — leave blank if you don’t need a copy sent to yourself.
               </p>
             )}
           </div>
@@ -1448,7 +1396,7 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
                 ) : (
                   <>
                     <ChevronDown className="w-4 h-4" />
-                    <span>Edit Subject or Message</span>
+                    <span>Edit Message or Button Link</span>
                   </>
                 )}
               </button>
@@ -1458,7 +1406,7 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
               <div className="space-y-3 pt-2">
                 <div>
                   <label className="block text-xs font-semibold text-[#374151] dark:text-slate-300 mb-1">
-                    Email Subject
+                    Subject Line
                   </label>
                   <input
                     type="text"
@@ -1469,7 +1417,7 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
                 </div>
                 <div>
                   <label className="block text-xs font-semibold text-[#374151] dark:text-slate-300 mb-1">
-                    Email Message
+                    Message
                   </label>
                   <textarea
                     rows={6}
@@ -1492,14 +1440,18 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
                   </div>
                   <div>
                     <label className="block text-xs font-semibold text-[#374151] dark:text-slate-300 mb-1">
-                      Button Link
+                      Button Link (swap anytime)
                     </label>
                     <input
                       type="url"
                       value={ctaUrl}
                       onChange={(e) => setCtaUrl(e.target.value)}
+                      placeholder="https://..."
                       className="w-full min-h-[44px] px-3.5 rounded-xl border border-[#D1D5DB] dark:border-slate-700 bg-white dark:bg-slate-900 text-sm text-[#111827] dark:text-white focus:outline-none focus:border-[#2563EB]"
                     />
+                    <p className="text-[11px] text-[#6B7280] dark:text-slate-400 mt-1">
+                      Keep your portal link to track visits here, or paste any other link.
+                    </p>
                   </div>
                 </div>
               </div>
@@ -1524,7 +1476,7 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
               }}
               className="inline-flex items-center justify-center gap-2 min-h-[48px] px-6 rounded-xl bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-sm font-bold transition-colors cursor-pointer w-full sm:w-auto"
             >
-              <span>Next: Choose Waves</span>
+              <span>Next: Choose Groups</span>
               <ArrowRight className="w-4 h-4" />
             </button>
           </div>
@@ -1539,34 +1491,30 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
           <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
             <div>
               <h3 className="text-base font-bold text-[#111827] dark:text-white">
-                Step 2 — Choose Waves (50 per Wave · Send 150 in a Row)
+                2. Choose Groups to Send
               </h3>
               <p className="text-xs sm:text-[13px] text-[#6B7280] dark:text-slate-400 mt-0.5">
-                Pick 1 to {MAX_CONSECUTIVE_WAVES} unsent waves. Previously emailed contacts are
-                isolated automatically.
+                Pick 1 to {MAX_CONSECUTIVE_WAVES} groups. Anyone already emailed is skipped
+                automatically.
               </p>
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={handleSplitInto50PerWave}
-                disabled={splittingWaves || activeSubscriberCount === 0}
-                className="inline-flex items-center gap-1.5 min-h-[42px] px-3.5 rounded-xl bg-[#EAFBF2] dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-[#15803D] dark:text-emerald-300 hover:bg-emerald-100/70 dark:hover:bg-emerald-900/50 disabled:opacity-50 text-xs font-bold cursor-pointer whitespace-nowrap"
-              >
-                {splittingWaves ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <Wand2 className="w-3.5 h-3.5" />
-                )}
-                <span>
-                  {splittingWaves
-                    ? 'Splitting…'
-                    : confirmResplit
-                    ? 'Confirm: Split All into 50/Wave'
-                    : 'Split Audience into 50 / Wave'}
-                </span>
-              </button>
+              {emailWaves.length === 0 && activeSubscriberCount > 0 && (
+                <button
+                  type="button"
+                  onClick={handleSplitInto50PerWave}
+                  disabled={splittingWaves}
+                  className="inline-flex items-center gap-1.5 min-h-[42px] px-3.5 rounded-xl bg-[#EAFBF2] dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-[#15803D] dark:text-emerald-300 hover:bg-emerald-100/70 dark:hover:bg-emerald-900/50 disabled:opacity-50 text-xs font-bold cursor-pointer whitespace-nowrap"
+                >
+                  {splittingWaves ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Wand2 className="w-3.5 h-3.5" />
+                  )}
+                  <span>{splittingWaves ? 'Splitting…' : 'Split List into Groups'}</span>
+                </button>
+              )}
 
               {emailWaves.length > 0 && (
                 <button
@@ -1575,7 +1523,7 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
                   className="inline-flex items-center gap-1.5 min-h-[42px] px-3.5 rounded-xl border border-[#E5E7EB] dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-[#F8FAFC] dark:hover:bg-slate-800 text-xs font-semibold text-[#111827] dark:text-slate-200 cursor-pointer whitespace-nowrap"
                 >
                   <Sparkles className="w-3.5 h-3.5 text-[#2563EB]" />
-                  <span>Select Next 3 Unsent (150)</span>
+                  <span>Pick Next 3</span>
                 </button>
               )}
 
@@ -1591,22 +1539,27 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
             </div>
           </div>
 
-          {hasOversizedLegacyWaves && !confirmResplit && (
+          {!senderOnlyMode && hasOversizedLegacyWaves && !confirmResplit && (
             <div className="rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 p-3 text-xs text-amber-900 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2">
               <span>
-                Some waves still hold more than 50 contacts from an older split. Quick Send
-                strictly caps every wave at <strong>50 emails max</strong>—or tap{' '}
-                <strong>Split Audience into 50 / Wave</strong> above to reorganize all{' '}
-                {activeSubscriberCount.toLocaleString()} contacts into clean 50-contact waves.
+                Some older groups contain more than 50 contacts. Sends are still safely capped at{' '}
+                <strong>50 emails per group</strong>.
               </span>
+              <button
+                type="button"
+                onClick={handleSplitInto50PerWave}
+                className="px-3 py-1.5 rounded-lg border border-amber-300 dark:border-amber-700 font-semibold cursor-pointer hover:bg-amber-100/70 dark:hover:bg-amber-900/40 whitespace-nowrap"
+              >
+                Re-group evenly
+              </button>
             </div>
           )}
 
           {confirmResplit && (
             <div className="rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 p-3 text-xs text-amber-900 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2">
               <span>
-                This organizes all {activeSubscriberCount.toLocaleString()} active contacts into
-                clean 50-contact waves while preserving every contact’s already-sent status.
+                Re-organize all {activeSubscriberCount.toLocaleString()} contacts into clean groups
+                while keeping everyone’s sent status?
               </span>
               <div className="flex items-center gap-2">
                 <button
@@ -1614,7 +1567,7 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
                   onClick={handleSplitInto50PerWave}
                   className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold cursor-pointer"
                 >
-                  Yes, Split into 50s
+                  Yes, Re-group
                 </button>
                 <button
                   type="button"
@@ -1646,7 +1599,7 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
                   >
                     <div>Rotate Mailers</div>
                     <div className="text-[10.5px] font-normal opacity-80">
-                      Resend → Mailjet → Brevo
+                      1 active mailer per wave
                     </div>
                   </button>
                   <button
@@ -1660,7 +1613,7 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
                   >
                     <div>Balanced Mix</div>
                     <div className="text-[10.5px] font-normal opacity-80">
-                      Split every wave across all 3
+                      Split across {configuredProviders.length || 7} mailers
                     </div>
                   </button>
                 </div>
@@ -1696,23 +1649,43 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
               </div>
               <div className="space-y-1">
                 <div className="text-sm font-bold text-[#111827] dark:text-white">
-                  No waves created yet
+                  {activeSubscriberCount > 0
+                    ? 'Ready to organize your contacts'
+                    : 'No contacts added yet'}
                 </div>
                 <p className="text-xs text-[#6B7280] dark:text-slate-400 max-w-md mx-auto">
                   {activeSubscriberCount > 0
-                    ? `You have ${activeSubscriberCount.toLocaleString()} active contacts ready. Click "Split Audience into 50 / Wave" above.`
-                    : 'Import your email contacts first, then split them into 50-contact waves.'}
+                    ? `You have ${activeSubscriberCount.toLocaleString()} contacts loaded. Tap the button below once and your groups will be created automatically.`
+                    : senderOnlyMode
+                    ? 'Once your contact list is uploaded in Admin Tools, your groups will appear here.'
+                    : 'Upload your contact list first, then split it into ready-to-send groups.'}
                 </p>
               </div>
-              {activeSubscriberCount === 0 && (
+              {activeSubscriberCount > 0 ? (
                 <button
                   type="button"
-                  onClick={() => onOpenSection('audience')}
-                  className="inline-flex items-center gap-1.5 min-h-[44px] px-5 rounded-xl bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-bold cursor-pointer"
+                  onClick={handleSplitInto50PerWave}
+                  disabled={splittingWaves}
+                  className="inline-flex items-center gap-1.5 min-h-[44px] px-5 rounded-xl bg-[#16A34A] hover:bg-[#15803D] disabled:opacity-50 text-white text-xs font-bold cursor-pointer"
                 >
-                  <Users className="w-4 h-4" />
-                  <span>Go to Audience &amp; Import CSV</span>
+                  {splittingWaves ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Wand2 className="w-4 h-4" />
+                  )}
+                  <span>{splittingWaves ? 'Organizing…' : 'Split List into Groups'}</span>
                 </button>
+              ) : (
+                !senderOnlyMode && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenSection('audience')}
+                    className="inline-flex items-center gap-1.5 min-h-[44px] px-5 rounded-xl bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-bold cursor-pointer"
+                  >
+                    <Users className="w-4 h-4" />
+                    <span>Upload Contact List</span>
+                  </button>
+                )
               )}
             </div>
           ) : (
@@ -1764,18 +1737,16 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
                         </span>
                       </div>
                       <div className="text-[11.5px] text-[#6B7280] dark:text-slate-400 truncate mt-0.5 tabular-nums">
-                        {assignedMailer ? (
+                        {!senderOnlyMode && assignedMailer ? (
                           <span className="text-[#2563EB] dark:text-blue-400 font-semibold">
-                            Assigned: {PROVIDER_LABELS[assignedMailer]} (auto-failover)
+                            {PROVIDER_LABELS[assignedMailer]}
                           </span>
                         ) : fullySentIsolated ? (
                           <span className="text-[#16A34A] dark:text-emerald-400 font-medium">
-                            All {activeCount} sent · Isolated (no dupes)
+                            Already sent
                           </span>
                         ) : sentCount > 0 ? (
-                          <span>
-                            {unsentCount} unsent · {sentCount} already isolated
-                          </span>
+                          <span>{unsentCount} left to send</span>
                         ) : (
                           'Ready to send'
                         )}
@@ -1795,17 +1766,17 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
               className="inline-flex items-center justify-center gap-1.5 min-h-[44px] px-4 rounded-xl border border-[#E5E7EB] dark:border-slate-700 text-xs font-semibold text-[#374151] dark:text-slate-200 hover:bg-[#F8FAFC] dark:hover:bg-slate-800 cursor-pointer"
             >
               <ArrowLeft className="w-4 h-4" />
-              <span>Back to Templates</span>
+              <span>Back to Message</span>
             </button>
 
             <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
               <div className="text-xs text-[#4B5563] dark:text-slate-300 text-center sm:text-right tabular-nums">
                 Selected:{' '}
                 <strong className="text-[#111827] dark:text-white">
-                  {selectedWaves.length} wave{selectedWaves.length === 1 ? '' : 's'} (
-                  {totalSelectedSubscribersOnly.toLocaleString()} unsent
+                  {selectedWaves.length} group{selectedWaves.length === 1 ? '' : 's'} (
+                  {totalSelectedSubscribersOnly.toLocaleString()} emails
                   {parsedPersonalMonitors.valid.length > 0
-                    ? ` + ${parsedPersonalMonitors.valid.length} inbox check/wave`
+                    ? ` + ${parsedPersonalMonitors.valid.length} copy`
                     : ''}
                   )
                 </strong>
@@ -1835,11 +1806,10 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
           <section className="rounded-2xl bg-white dark:bg-[#0F1623] border border-[#E5E7EB] dark:border-slate-800 p-4 sm:p-6 space-y-5">
             <div>
               <h3 className="text-base font-bold text-[#111827] dark:text-white">
-                Step 3 — Review &amp; Send Immediately
+                3. Review &amp; Send
               </h3>
               <p className="text-xs sm:text-[13px] text-[#6B7280] dark:text-slate-400 mt-0.5">
-                Each wave dispatches immediately via its assigned mailer with instant failover if
-                any mailer is unavailable.
+                Check your message and groups below, then press Send.
               </p>
             </div>
 
@@ -1847,7 +1817,7 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
             <div className="divide-y divide-[#E5E7EB] dark:divide-slate-800 border-y border-[#E5E7EB] dark:border-slate-800 text-sm">
               <div className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-1">
                 <span className="text-xs font-medium text-[#6B7280] dark:text-slate-400">
-                  Template &amp; Subject
+                  Message
                 </span>
                 <span className="font-semibold text-[#111827] dark:text-white sm:text-right truncate max-w-xl">
                   {selectedTemplate.label} — “{subject}”
@@ -1856,7 +1826,7 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
 
               <div className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-1">
                 <span className="text-xs font-medium text-[#6B7280] dark:text-slate-400">
-                  Wave &amp; Mailer Sequence ({selectedWaves.length})
+                  Groups ({selectedWaves.length})
                 </span>
                 <span className="font-semibold text-[#111827] dark:text-white sm:text-right tabular-nums">
                   {selectedWaves
@@ -1864,7 +1834,7 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
                       const prov = waveAssignedProviders[i];
                       const cnt = getWavePendingCount(w);
                       return `${w.label || w.waveKey} (${cnt})${
-                        prov ? ` → ${PROVIDER_LABELS[prov]}` : ''
+                        !senderOnlyMode && prov ? ` → ${PROVIDER_LABELS[prov]}` : ''
                       }`;
                     })
                     .join(' · ')}
@@ -1873,68 +1843,37 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
 
               <div className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-1">
                 <span className="text-xs font-medium text-[#6B7280] dark:text-slate-400">
-                  Duplicate Protection
+                  Duplicate Safety
                 </span>
                 <span className="text-xs sm:text-sm font-semibold text-[#16A34A] dark:text-emerald-400 sm:text-right">
                   {skipAlreadySent
-                    ? 'Active — previously emailed contacts are isolated automatically'
-                    : 'Off — will send to all active wave contacts'}
+                    ? 'On — no one gets the same email twice'
+                    : 'Off — sends to everyone in these groups'}
                 </span>
               </div>
 
               <div className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-1">
                 <span className="text-xs font-medium text-[#6B7280] dark:text-slate-400">
-                  Personal Inbox Monitors
+                  Your Inbox Copy
                 </span>
                 <span className="text-xs sm:text-sm font-medium text-[#111827] dark:text-slate-200 sm:text-right">
                   {parsedPersonalMonitors.valid.length > 0
-                    ? `${parsedPersonalMonitors.valid.join(', ')} (included live in each wave)`
+                    ? parsedPersonalMonitors.valid.join(', ')
                     : 'None added (optional)'}
                 </span>
               </div>
             </div>
 
-            {/* Quota or Auth Warning Banner */}
-            {usableQuotaBreakdown.allUsableExhausted ? (
-              <div className="rounded-xl border border-red-200 dark:border-red-900/70 bg-red-50/80 dark:bg-red-950/35 p-3.5 text-xs text-[#991B1B] dark:text-red-200 flex items-start gap-2.5">
-                <AlertTriangle className="w-4 h-4 text-[#DC2626] dark:text-red-400 shrink-0 mt-0.5" />
+            {/* Friendly Pause Notice only when actually exhausted */}
+            {(usableQuotaBreakdown.allUsableExhausted || quotaSummary.severity === 'exhausted') && (
+              <div className="rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50/80 dark:bg-amber-950/35 p-3.5 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2.5">
+                <AlertTriangle className="w-4 h-4 text-[#D97706] shrink-0 mt-0.5" />
                 <div className="space-y-0.5">
-                  <div className="font-bold">
-                    Working mailers have reached their 24h free limit
-                  </div>
+                  <div className="font-bold">Sending paused until tomorrow</div>
                   <p className="leading-relaxed">
-                    Your working mailers have <strong>0</strong> free slots left until their 24-hour
-                    limit resets automatically on the provider side.{' '}
-                    {usableQuotaBreakdown.blockedLabels.join(' & ')} still has{' '}
-                    <strong>{usableQuotaBreakdown.blockedRemaining.toLocaleString()}</strong> unused
-                    slots, but requires valid API keys in Cloudflare before it can send.
+                    Today’s sending allowance has been reached. You can continue sending the rest of
+                    your groups once it refreshes.
                   </p>
-                </div>
-              </div>
-            ) : (
-              (quotaSummary.exceedsPlannedDispatch || quotaSummary.severity === 'exhausted') && (
-                <div className="rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50/80 dark:bg-amber-950/35 p-3.5 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2.5">
-                  <AlertTriangle className="w-4 h-4 text-[#D97706] shrink-0 mt-0.5" />
-                  <div className="space-y-0.5">
-                    <div className="font-bold">{quotaSummary.headline}</div>
-                    <p className="leading-relaxed">
-                      Selected waves total {totalSelectedContacts.toLocaleString()} emails, while{' '}
-                      {quotaSummary.remainingLast24h.toLocaleString()} daily free slots remain right
-                      now. Emails beyond the 600/day free cap pause cleanly with zero errors.
-                    </p>
-                  </div>
-                </div>
-              )
-            )}
-
-            {usableQuotaBreakdown.hasBlocked && !usableQuotaBreakdown.allUsableExhausted && (
-              <div className="rounded-xl border border-blue-200 dark:border-blue-900/70 bg-[#F8FBFF] dark:bg-blue-950/30 p-3.5 text-xs text-slate-700 dark:text-slate-300 flex items-start gap-2.5">
-                <ShieldCheck className="w-4 h-4 text-[#2563EB] dark:text-blue-400 shrink-0 mt-0.5" />
-                <div>
-                  <strong>Auto-failover active:</strong>{' '}
-                  {usableQuotaBreakdown.blockedLabels.join(', ')} needs a key fix, so your healthy
-                  mailers ({usableQuotaBreakdown.usableRemaining.toLocaleString()} slots left) will
-                  automatically cover its waves.
                 </div>
               </div>
             )}
@@ -1948,7 +1887,7 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
                 className="inline-flex items-center justify-center gap-1.5 min-h-[44px] px-4 rounded-xl border border-[#E5E7EB] dark:border-slate-700 text-xs font-semibold text-[#374151] dark:text-slate-200 hover:bg-[#F8FAFC] dark:hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
               >
                 <ArrowLeft className="w-4 h-4" />
-                <span>Change Waves</span>
+                <span>Change Groups</span>
               </button>
 
               <button
@@ -1960,16 +1899,16 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
                 {isDispatching ? (
                   <>
                     <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>Sending Waves Fast…</span>
+                    <span>Sending…</span>
                   </>
                 ) : (
                   <>
                     <Send className="w-4 h-4" />
                     <span>
-                      Send {selectedWaves.length} Wave{selectedWaves.length === 1 ? '' : 's'} Now (
+                      Send {selectedWaves.length} Group{selectedWaves.length === 1 ? '' : 's'} Now (
                       {totalSelectedSubscribersOnly.toLocaleString()}
                       {parsedPersonalMonitors.valid.length > 0
-                        ? ` + ${parsedPersonalMonitors.valid.length} Inbox`
+                        ? ` + ${parsedPersonalMonitors.valid.length} copy`
                         : ''}
                       )
                     </span>
@@ -1987,29 +1926,24 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-[#E5E7EB] dark:border-slate-800">
                 <div>
                   <h4 className="text-sm sm:text-base font-bold text-[#111827] dark:text-white">
-                    Live Delivery Confirmation Receipt
+                    Sending Summary
                   </h4>
                   <p className="text-xs text-[#6B7280] dark:text-slate-400 tabular-nums">
                     {isDispatching
-                      ? 'Dispatching waves back-to-back in real time…'
+                      ? 'Sending your groups now…'
                       : (() => {
                           const failedWaves = receipts.filter((r) => r.status === 'failed').length;
-                          const pausedWaves = receipts.filter(
-                            (r) => r.status === 'failed' && r.dailyQuotaExceeded && r.errors.length === 0
-                          ).length;
-                          return `Completed: ${totalReceiptsSent.toLocaleString()} accepted by mailers${
+                          return `Done: ${totalReceiptsSent.toLocaleString()} sent${
                             totalReceiptsDuplicatesSkipped > 0
-                              ? ` · ${totalReceiptsDuplicatesSkipped} duplicates isolated`
+                              ? ` · ${totalReceiptsDuplicatesSkipped} skipped`
                               : ''
                           }${
                             totalReceiptsFailed > 0
                               ? ` · ${totalReceiptsFailed.toLocaleString()} not sent`
                               : failedWaves > 0
-                              ? ` · ${failedWaves} wave${failedWaves === 1 ? '' : 's'} not sent${
-                                  pausedWaves > 0 ? ' (quota paused)' : ''
-                                }`
-                              : ' · 0 errors'
-                          }${lastRunElapsedMs ? ` · ${(lastRunElapsedMs / 1000).toFixed(1)}s total` : ''}`;
+                              ? ` · ${failedWaves} group${failedWaves === 1 ? '' : 's'} not sent`
+                              : ''
+                          }`;
                         })()}
                   </p>
                 </div>
@@ -2026,30 +1960,203 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
                       className="inline-flex items-center gap-1.5 min-h-[40px] px-3.5 rounded-xl bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-bold cursor-pointer whitespace-nowrap"
                     >
                       <RefreshCw className="w-3.5 h-3.5" />
-                      <span>Pick Next 3 Unsent Waves</span>
+                      <span>Pick Next 3</span>
                     </button>
                     <button
                       type="button"
                       onClick={() => onOpenSection('history')}
                       className="inline-flex items-center gap-1.5 min-h-[40px] px-3.5 rounded-xl border border-[#E5E7EB] dark:border-slate-700 text-xs font-semibold text-[#111827] dark:text-slate-200 hover:bg-[#F8FAFC] dark:hover:bg-slate-800 cursor-pointer whitespace-nowrap"
                     >
-                      <span>Open Full Logs</span>
+                      <span>View History</span>
                     </button>
                   </div>
                 )}
               </div>
 
+              {(() => {
+                const totalExpectedAll = receipts.reduce(
+                  (sum, r) => sum + Math.max(0, r.expectedCount),
+                  0
+                );
+                const settledWaveCount = receipts.filter(
+                  (r) => r.status !== 'queued' && r.status !== 'sending'
+                ).length;
+                const activeWaveIndex = receipts.findIndex((r) => r.status === 'sending');
+                const progressUnits = receipts.reduce((sum, r) => {
+                  const expected = Math.max(0, r.expectedCount);
+                  if (r.status === 'queued') return sum;
+                  if (r.status === 'sending') return sum + Math.max(1, Math.round(expected * 0.45));
+                  return sum + expected;
+                }, 0);
+                const overallPct =
+                  !isDispatching && settledWaveCount === receipts.length
+                    ? 100
+                    : totalExpectedAll > 0
+                    ? Math.min(98, Math.round((progressUnits / totalExpectedAll) * 100))
+                    : 0;
+                const failedUnits = receipts.reduce((sum, r) => {
+                  if (r.status === 'failed') return sum + Math.max(0, r.expectedCount);
+                  return sum + Math.max(0, r.failedCount);
+                }, 0);
+                const failedPct =
+                  totalExpectedAll > 0
+                    ? Math.min(100, Math.round((failedUnits / totalExpectedAll) * 100))
+                    : 0;
+                const successFillPct = Math.max(0, overallPct - (isDispatching ? 0 : failedPct));
+                const allFailed = !isDispatching && totalReceiptsSent === 0 && failedUnits > 0;
+                const showActivePulse = isDispatching;
+                const showCompleteGlow = !isDispatching && totalReceiptsSent > 0;
+                const activeGroupNumber =
+                  activeWaveIndex >= 0
+                    ? activeWaveIndex + 1
+                    : Math.min(receipts.length, settledWaveCount + 1);
+
+                return (
+                  <div
+                    className={`rounded-xl border p-3 sm:p-3.5 space-y-2.5 transition-colors duration-300 ${
+                      showActivePulse
+                        ? 'bg-gradient-to-r from-[#EFF6FF] via-white to-[#F0F9FF] dark:from-blue-950/45 dark:via-[#0F1623] dark:to-sky-950/35 border-[#BFDBFE] dark:border-blue-800/70 wave-card-active-sky'
+                        : allFailed
+                        ? 'bg-red-50/75 dark:bg-red-950/30 border-red-200 dark:border-red-900/70'
+                        : 'bg-[#F0FDF4] dark:bg-emerald-950/35 border-emerald-200 dark:border-emerald-800/70 wave-card-active-emerald'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span
+                        className={`inline-flex items-center gap-2.5 font-bold ${
+                          showActivePulse
+                            ? 'text-[#1D4ED8] dark:text-sky-300'
+                            : allFailed
+                            ? 'text-[#DC2626] dark:text-red-300'
+                            : 'text-[#15803D] dark:text-emerald-300'
+                        }`}
+                      >
+                        {showActivePulse ? (
+                          <span
+                            className="relative flex h-2.5 w-2.5 shrink-0 items-center justify-center"
+                            aria-hidden="true"
+                          >
+                            <span className="wave-beacon-ring absolute inset-0 rounded-full bg-[#2563EB] dark:bg-sky-400" />
+                            <span className="wave-beacon-ring-delayed absolute inset-0 rounded-full bg-[#0EA5E9] dark:bg-sky-300" />
+                            <span className="wave-beacon-core relative inline-flex h-2 w-2 rounded-full bg-[#2563EB] dark:bg-sky-400" />
+                          </span>
+                        ) : allFailed ? (
+                          <XCircle className="w-4 h-4 shrink-0" aria-hidden="true" />
+                        ) : (
+                          <span
+                            className="relative inline-flex items-center justify-center w-5 h-5 shrink-0"
+                            aria-hidden="true"
+                          >
+                            <span className="dispatch-pulse-ring absolute inset-0 rounded-full bg-emerald-400/50 pointer-events-none" />
+                            <span className="dispatch-check-badge relative inline-flex items-center justify-center w-5 h-5 rounded-full bg-[#16A34A] text-white">
+                              <svg
+                                viewBox="0 0 24 24"
+                                fill="none"
+                                className="w-3 h-3"
+                                stroke="currentColor"
+                                strokeWidth={3}
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                              >
+                                <path className="dispatch-check-path" d="M5 13l4.5 4.5L19 7.5" />
+                              </svg>
+                            </span>
+                          </span>
+                        )}
+                        <span>
+                          {showActivePulse
+                            ? `Sending group ${activeGroupNumber} of ${receipts.length}…`
+                            : allFailed
+                            ? 'Finished — no emails could be sent'
+                            : 'All groups finished sending!'}
+                        </span>
+                      </span>
+
+                      <span className="tabular-nums font-bold text-[#111827] dark:text-slate-100 flex items-center gap-2">
+                        <span className="text-[#16A34A] dark:text-emerald-400">
+                          <AnimatedCounter value={totalReceiptsSent} /> sent
+                        </span>
+                        <span className="text-[#6B7280] dark:text-slate-400 font-semibold">
+                          <AnimatedCounter value={overallPct} suffix="%" />
+                        </span>
+                      </span>
+                    </div>
+
+                    <div
+                      className={`relative w-full h-3 rounded-full bg-[#DBEAFE]/80 dark:bg-slate-800/90 border border-[#BFDBFE]/80 dark:border-slate-700/80 ${
+                        showActivePulse
+                          ? 'wave-progress-pulse-glow'
+                          : showCompleteGlow
+                          ? 'wave-progress-complete-glow'
+                          : ''
+                      }`}
+                      role="progressbar"
+                      aria-label="Overall sending progress"
+                      aria-valuenow={overallPct}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                    >
+                      <div className="w-full h-full rounded-full overflow-hidden flex">
+                        <div
+                          className={`h-full wave-progress-fill ${
+                            showActivePulse
+                              ? 'bg-gradient-to-r from-[#2563EB] via-[#0EA5E9] to-[#16A34A] wave-progress-stripes wave-progress-shimmer'
+                              : allFailed
+                              ? 'bg-rose-500'
+                              : 'bg-gradient-to-r from-[#16A34A] via-emerald-500 to-teal-400'
+                          }`}
+                          style={{
+                            width: `${
+                              showActivePulse
+                                ? Math.max(8, overallPct)
+                                : allFailed
+                                ? 100
+                                : Math.max(successFillPct, totalReceiptsSent > 0 ? 4 : 0)
+                            }%`,
+                          }}
+                        />
+                        {!isDispatching && !allFailed && failedPct > 0 && (
+                          <div
+                            className="h-full bg-rose-500 wave-progress-fill"
+                            style={{ width: `${failedPct}%` }}
+                          />
+                        )}
+                      </div>
+                      {showActivePulse && (
+                        <span
+                          aria-hidden="true"
+                          className="wave-progress-head-pulse"
+                          style={{ left: `${Math.min(98, Math.max(8, overallPct))}%` }}
+                        />
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
+
               <div className="divide-y divide-[#E5E7EB] dark:divide-slate-800">
                 {receipts.map((rc) => {
                   const hadFailoverWarning = rc.status === 'delivered' && rc.errors.length > 0;
                   return (
-                    <div key={rc.waveKey} className="py-3.5 first:pt-0 last:pb-0 space-y-2">
+                    <div
+                      key={rc.waveKey}
+                      className={`py-3.5 first:pt-0 last:pb-0 space-y-2 transition-colors duration-300 ${
+                        rc.status === 'sending' ? 'wave-row-sending-pulse rounded-xl px-2.5 -mx-2.5' : ''
+                      }`}
+                    >
                       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                         <div className="flex items-center gap-2.5 min-w-0">
                           {rc.status === 'delivered' || rc.status === 'skipped_duplicate' ? (
                             <CheckCircle2 className="w-5 h-5 text-[#16A34A] dark:text-emerald-400 shrink-0" />
                           ) : rc.status === 'sending' ? (
-                            <Loader2 className="w-5 h-5 text-[#2563EB] animate-spin shrink-0" />
+                            <span
+                              className="relative flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-blue-100/90 dark:bg-blue-950/80"
+                              aria-hidden="true"
+                            >
+                              <span className="wave-beacon-ring absolute inset-0.5 rounded-full bg-[#2563EB] dark:bg-sky-400" />
+                              <span className="wave-beacon-ring-delayed absolute inset-0.5 rounded-full bg-[#0EA5E9] dark:bg-sky-300" />
+                              <span className="wave-beacon-core relative inline-flex h-2 w-2 rounded-full bg-[#2563EB] dark:bg-sky-400" />
+                            </span>
                           ) : rc.status === 'partial' ? (
                             <AlertTriangle className="w-5 h-5 text-[#D97706] shrink-0" />
                           ) : rc.status === 'failed' ? (
@@ -2061,34 +2168,23 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
                           <div className="min-w-0">
                             <div className="text-sm font-bold text-[#111827] dark:text-white flex flex-wrap items-center gap-2">
                               <span>{rc.waveLabel}</span>
-                              <span className="text-xs font-mono font-normal text-[#6B7280] dark:text-slate-400">
-                                #{rc.waveKey}
-                              </span>
                             </div>
                             <div className="text-xs text-[#6B7280] dark:text-slate-400 tabular-nums">
                               {rc.status === 'queued'
-                                ? `Queued (${rc.expectedCount} emails${
-                                    rc.assignedMailer
-                                      ? ` → ${PROVIDER_LABELS[rc.assignedMailer]}`
-                                      : ''
-                                  })…`
+                                ? `Waiting (${rc.expectedCount} emails)…`
                                 : rc.status === 'sending'
-                                ? `Sending via ${
-                                    rc.assignedMailer
-                                      ? PROVIDER_LABELS[rc.assignedMailer]
-                                      : 'healthy mailers'
-                                  }…`
+                                ? 'Sending…'
                                 : rc.status === 'skipped_duplicate'
-                                ? `All ${rc.alreadySentSkipped} contacts already emailed earlier — isolated cleanly`
-                                : `${formatProviderBreakdown(rc.providerCounts)}${
+                                ? `Already sent (${rc.alreadySentSkipped} skipped)`
+                                : !senderOnlyMode
+                                ? `${formatProviderBreakdown(rc.providerCounts)}${
                                     rc.alreadySentSkipped > 0
-                                      ? ` · ${rc.alreadySentSkipped} dupes skipped`
+                                      ? ` · ${rc.alreadySentSkipped} skipped`
                                       : ''
-                                  }${
-                                    rc.durationMs > 0
-                                      ? ` · ${(rc.durationMs / 1000).toFixed(1)}s`
-                                      : ''
-                                  }`}
+                                  }`
+                                : rc.alreadySentSkipped > 0
+                                ? `${rc.alreadySentSkipped} already sent skipped`
+                                : 'Finished'}
                             </div>
                           </div>
                         </div>
@@ -2109,12 +2205,12 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
                               {rc.status === 'queued' || rc.status === 'sending'
                                 ? `0 / ${rc.expectedCount}`
                                 : rc.status === 'skipped_duplicate'
-                                ? '0 duplicates sent'
-                                : `${rc.sentCount} / ${rc.expectedCount} accepted`}
+                                ? 'Already sent'
+                                : `${rc.sentCount} / ${rc.expectedCount} sent`}
                             </div>
                             {rc.failedCount > 0 && (
                               <div className="text-[11px] text-[#DC2626] dark:text-red-400">
-                                {rc.failedCount} failed
+                                {rc.failedCount} not sent
                               </div>
                             )}
                           </div>
@@ -2133,53 +2229,25 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
                                   retryingCampaignId === rc.campaignId ? 'animate-spin' : ''
                                 }`}
                               />
-                              <span>Retry Failed</span>
+                              <span>Try Again</span>
                             </button>
                           )}
                         </div>
                       </div>
 
-                      {/* Personal Inbox Monitor Confirmation */}
+                      {/* Personal Inbox Copy Confirmation */}
                       {rc.monitorDeliveries.length > 0 && (
                         <div className="ml-7 rounded-xl bg-[#EAFBF2] dark:bg-emerald-950/35 border border-emerald-200 dark:border-emerald-900/70 px-3 py-2 text-xs text-[#14532D] dark:text-emerald-200">
-                          <span className="font-bold">Your Personal Inbox Monitor Sent: </span>
+                          <span className="font-bold">Copy sent to your inbox: </span>
                           {rc.monitorDeliveries
-                            .map(
-                              (m) =>
-                                `${m.email} (${PROVIDER_LABELS[m.provider]} ${
-                                  m.status === 'sent' ? '✓' : '✗'
-                                })`
-                            )
+                            .map((m) => `${m.email} ${m.status === 'sent' ? '✓' : '✗'}`)
                             .join(', ')}
                         </div>
                       )}
 
-                      {/* Sample Mailer Receipts */}
-                      {rc.sampleDeliveries.length > 0 && (
-                        <div className="pl-7 text-[11.5px] text-[#4B5563] dark:text-slate-400 space-y-1">
-                          <div className="font-semibold text-[#16A34A] dark:text-emerald-400">
-                            Verified mailer receipts (sample):
-                          </div>
-                          <div className="flex flex-wrap gap-x-4 gap-y-1 font-mono text-[11px]">
-                            {rc.sampleDeliveries.slice(0, 3).map((d, i) => (
-                              <span key={`${d.email}-${i}`} className="truncate max-w-[260px]">
-                                {d.email} ({PROVIDER_LABELS[d.provider]}
-                                {d.messageId ? ` #${d.messageId.slice(0, 8)}` : ''})
-                              </span>
-                            ))}
-                            {rc.sentCount > 3 && (
-                              <span className="text-[#6B7280] dark:text-slate-500">
-                                +{(rc.sentCount - 3).toLocaleString()} more accepted
-                              </span>
-                            )}
-                          </div>
-                        </div>
-                      )}
-
-                      {hadFailoverWarning && (
+                      {!senderOnlyMode && hadFailoverWarning && (
                         <div className="ml-7 rounded-lg bg-[#F8FAFC] dark:bg-slate-900 border border-[#E5E7EB] dark:border-slate-800 px-3 py-2 text-[11.5px] text-[#4B5563] dark:text-slate-300">
-                          <strong>Auto-failover worked:</strong> Healthy mailers covered every
-                          email in this wave. ({rc.errors[0]})
+                          Backup account completed this group cleanly. ({rc.errors[0]})
                         </div>
                       )}
 
@@ -2193,7 +2261,11 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
                                 : 'bg-red-50/70 dark:bg-red-950/30 border-red-200/80 dark:border-red-900/70 text-[#991B1B] dark:text-red-300'
                             }`}
                           >
-                            {rc.errors[0] || rc.message}
+                            {senderOnlyMode
+                              ? rc.dailyQuotaExceeded
+                                ? 'Today’s sending allowance is full for now. Please try again later.'
+                                : 'Some emails could not be sent right now. Tap Try Again to resend them.'
+                              : rc.errors[0] || rc.message}
                           </div>
                         )}
                     </div>
@@ -2212,6 +2284,7 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
         campaigns={campaigns}
         recentPortalVisits={recentPortalVisits}
         resendQuota={resendQuota}
+        senderOnlyMode={senderOnlyMode}
         onRefresh={onRefreshWorkspace}
         onOpenHistory={() => onOpenSection('history')}
       />
@@ -2226,27 +2299,27 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
           aria-modal="true"
           aria-label="Delivery confirmation"
         >
-          <div className="w-full max-w-md rounded-3xl bg-white dark:bg-[#0F1623] border border-[#E5E7EB] dark:border-slate-800 p-6 shadow-2xl space-y-5">
+          <div className="celebration-modal-pop w-full max-w-md rounded-3xl bg-white dark:bg-[#0F1623] border border-[#E5E7EB] dark:border-slate-800 p-6 shadow-2xl space-y-5">
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-center gap-3">
-                <div className="w-12 h-12 rounded-2xl bg-[#EAFBF2] dark:bg-emerald-950/70 flex items-center justify-center shrink-0">
-                  <CheckCircle2 className="w-7 h-7 text-[#16A34A] dark:text-emerald-400" />
+                <div className="relative w-12 h-12 rounded-2xl bg-[#EAFBF2] dark:bg-emerald-950/70 flex items-center justify-center shrink-0">
+                  <span className="dispatch-pulse-ring absolute inset-0 rounded-2xl bg-emerald-400/45 pointer-events-none" aria-hidden="true" />
+                  <CheckCircle2 className="relative w-7 h-7 text-[#16A34A] dark:text-emerald-400" />
                 </div>
                 <div>
                   <h3 className="text-lg font-bold text-[#111827] dark:text-white leading-tight">
-                    Delivery Confirmed!
+                    Sent Successfully!
                   </h3>
                   <p className="text-xs text-[#6B7280] dark:text-slate-400 tabular-nums mt-0.5">
-                    {deliveryPopup.wavesCompleted} wave
-                    {deliveryPopup.wavesCompleted === 1 ? '' : 's'} dispatched in{' '}
-                    {(deliveryPopup.elapsedMs / 1000).toFixed(1)}s
+                    {deliveryPopup.wavesCompleted} group
+                    {deliveryPopup.wavesCompleted === 1 ? '' : 's'} sent
                   </p>
                 </div>
               </div>
               <button
                 type="button"
                 onClick={() => setDeliveryPopup(null)}
-                aria-label="Close delivery popup"
+                aria-label="Close summary popup"
                 className="w-9 h-9 rounded-full bg-[#F3F4F6] dark:bg-slate-800 hover:bg-[#E5E7EB] flex items-center justify-center text-[#374151] dark:text-slate-200 cursor-pointer shrink-0"
               >
                 <X className="w-4 h-4" />
@@ -2255,23 +2328,25 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
 
             <div className="divide-y divide-[#E5E7EB] dark:divide-slate-800 border-y border-[#E5E7EB] dark:border-slate-800 text-xs sm:text-[13px]">
               <div className="py-2.5 flex items-center justify-between gap-2">
-                <span className="text-[#6B7280] dark:text-slate-400">Accepted by Mailers</span>
+                <span className="text-[#6B7280] dark:text-slate-400">Emails Sent</span>
                 <span className="font-bold font-mono text-[#16A34A] dark:text-emerald-400 tabular-nums">
-                  {deliveryPopup.totalSent.toLocaleString()} emails
+                  {deliveryPopup.totalSent.toLocaleString()}
                 </span>
               </div>
+              {!senderOnlyMode && (
+                <div className="py-2.5 flex items-center justify-between gap-2">
+                  <span className="text-[#6B7280] dark:text-slate-400">Sent By</span>
+                  <span className="font-semibold text-[#111827] dark:text-white tabular-nums text-right">
+                    {formatProviderBreakdown(deliveryPopup.providerCounts)}
+                  </span>
+                </div>
+              )}
               <div className="py-2.5 flex items-center justify-between gap-2">
-                <span className="text-[#6B7280] dark:text-slate-400">Mailer Split</span>
-                <span className="font-semibold text-[#111827] dark:text-white tabular-nums text-right">
-                  {formatProviderBreakdown(deliveryPopup.providerCounts)}
-                </span>
-              </div>
-              <div className="py-2.5 flex items-center justify-between gap-2">
-                <span className="text-[#6B7280] dark:text-slate-400">Duplicates Prevented</span>
+                <span className="text-[#6B7280] dark:text-slate-400">Duplicates Skipped</span>
                 <span className="font-semibold text-[#111827] dark:text-white tabular-nums">
                   {deliveryPopup.totalDuplicatesSkipped > 0
-                    ? `${deliveryPopup.totalDuplicatesSkipped} isolated`
-                    : '0 duplicates'}
+                    ? `${deliveryPopup.totalDuplicatesSkipped.toLocaleString()}`
+                    : '0'}
                 </span>
               </div>
               {deliveryPopup.totalFailed > 0 && (
@@ -2286,25 +2361,17 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
 
             {deliveryPopup.monitorDeliveries.length > 0 && (
               <div className="rounded-2xl bg-[#EAFBF2] dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900/70 p-3.5 text-xs text-[#14532D] dark:text-emerald-200 space-y-1">
-                <div className="font-bold">Check Your Personal Inbox Now</div>
+                <div className="font-bold">Check Your Inbox</div>
                 <p className="leading-relaxed">
-                  Sent live to{' '}
+                  A copy was sent to{' '}
                   <strong>
                     {Array.from(new Set(deliveryPopup.monitorDeliveries.map((m) => m.email))).join(
                       ', '
                     )}
                   </strong>
-                  . Open it to verify Primary Inbox delivery, then tap the portal button to trigger
-                  your Admin live visitor alert!
+                  . Open it to make sure it looks good and test your button link.
                 </p>
               </div>
-            )}
-
-            {deliveryPopup.hadFailover && (
-              <p className="text-[11.5px] text-[#6B7280] dark:text-slate-400 leading-relaxed">
-                Note: Auto-failover bypassed an unauthorized mailer key and delivered 100% of your
-                wave via your healthy mailers.
-              </p>
             )}
 
             <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 pt-1">
@@ -2313,7 +2380,7 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
                 onClick={() => setDeliveryPopup(null)}
                 className="flex-1 min-h-[44px] px-4 rounded-xl border border-[#E5E7EB] dark:border-slate-700 text-xs font-bold text-[#111827] dark:text-slate-100 hover:bg-[#F8FAFC] dark:hover:bg-slate-800 cursor-pointer"
               >
-                View Receipts
+                Done
               </button>
               <button
                 type="button"
@@ -2325,12 +2392,13 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
                 }}
                 className="flex-1 min-h-[44px] px-4 rounded-xl bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-bold cursor-pointer"
               >
-                Pick Next 3 Waves
+                Pick Next 3
               </button>
             </div>
           </div>
         </div>
       )}
+      <ConfettiBurst triggerKey={confettiKey} />
     </div>
   );
 };

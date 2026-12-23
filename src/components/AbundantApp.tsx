@@ -79,39 +79,39 @@ const SECTION_META: Record<
   { label: string; shortLabel: string; description: string }
 > = {
   quick: {
-    label: 'Quick Send',
-    shortLabel: 'Quick Send',
-    description: 'Pick a template, choose 1–4 waves (50/wave), and send immediately.',
+    label: 'Email Sender',
+    shortLabel: 'Send',
+    description: 'Pick a message, choose your groups, and send.',
   },
   all: {
-    label: 'All-in-One Studio',
+    label: 'All-in-One View',
     shortLabel: 'All-in-One',
-    description: 'View audience, composer, waves, deliverability, and logs together on one page.',
+    description: 'View contacts, messages, groups, email accounts, and history together.',
   },
   audience: {
-    label: 'Audience',
-    shortLabel: 'Audience',
-    description: 'Import CSV contacts, remove duplicates, and manage active subscribers.',
+    label: 'Contacts',
+    shortLabel: 'Contacts',
+    description: 'Upload your contact list, remove duplicates, and manage active emails.',
   },
   compose: {
-    label: 'Advanced Studio',
-    shortLabel: 'Advanced',
-    description: 'Full custom composer with spam check, HTML preview, and drip automation.',
+    label: 'Full Editor',
+    shortLabel: 'Editor',
+    description: 'Custom message editor with inbox check and scheduled sending.',
   },
   waves: {
-    label: 'Waves (50/wave)',
-    shortLabel: 'Waves',
-    description: 'Split contacts into 50-contact waves and manage batch automation.',
+    label: 'Sending Groups',
+    shortLabel: 'Groups',
+    description: 'Organize your contacts into ready-to-send groups.',
   },
   deliverability: {
-    label: 'Mailer Keys & DNS',
-    shortLabel: 'Mailers',
-    description: 'Check Resend, Brevo, and Mailjet connections, quotas, and DNS setup.',
+    label: 'Email Accounts',
+    shortLabel: 'Accounts',
+    description: 'Check your connected email accounts and sending setup.',
   },
   history: {
-    label: 'Delivery Receipts',
-    shortLabel: 'Receipts',
-    description: 'Sent waves, per-mailer counts, and one-click retry for failed sends.',
+    label: 'Sent History',
+    shortLabel: 'History',
+    description: 'Review sent groups and retry any unsent emails.',
   },
 };
 
@@ -152,9 +152,9 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
       if (modeParam === 'full' || modeParam === 'admin') {
         return false;
       }
-      return window.localStorage.getItem(SENDER_ONLY_MODE_STORAGE_KEY) === '1';
+      return window.localStorage.getItem(SENDER_ONLY_MODE_STORAGE_KEY) !== '0';
     } catch {
-      return false;
+      return true;
     }
   });
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -347,7 +347,7 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
       }
     } catch (err) {
       showStatusMessage(
-        err instanceof Error ? err.message : 'Unable to reach centralized database API.',
+        err instanceof Error ? err.message : 'Could not connect right now. Please try again.',
         'error'
       );
     } finally {
@@ -591,7 +591,7 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
       setCopiedSimpleLink(true);
       window.setTimeout(() => setCopiedSimpleLink(false), 2200);
       showStatusMessage(
-        `Copied Simple Sender team link: ${simpleUrl} (hides technical settings automatically)`,
+        `Copied team sender link: ${simpleUrl} (opens directly in Simple Sender)`,
         'success'
       );
     } catch {
@@ -601,32 +601,29 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
 
   const handleToggleWorkspaceMode = (nextSimple: boolean) => {
     if (currentUser?.role === 'sender' && !nextSimple) {
-      showStatusMessage('Your account is assigned to Simple Sender Mode.', 'info');
+      showStatusMessage('Your account uses Simple Sender.', 'info');
       return;
     }
     setSenderOnlyMode(nextSimple);
     if (nextSimple) {
       setActiveSection('quick');
-      showStatusMessage(
-        'Switched to Simple Sender Mode — technical settings are hidden for fast wave sending.',
-        'info'
-      );
+      showStatusMessage('Simple Sender is on — setup options are hidden.', 'info');
     } else {
-      showStatusMessage('Switched to Full Admin Mode — all mailer & audience tools visible.', 'info');
+      showStatusMessage('Admin Settings are now visible.', 'info');
     }
   };
 
   const handleQuickExportCsv = useCallback(async () => {
     const totalKnown = subscriberCounts?.total ?? subscribers.length;
     if (totalKnown === 0 && subscribers.length === 0) {
-      showStatusMessage('No subscribers yet to export. Import a CSV list first.', 'info');
+      showStatusMessage('No contacts to export yet. Upload a contact list first.', 'info');
       setActiveSection('audience');
       return;
     }
 
     let exportList = subscribers;
     if (totalKnown > subscribers.length) {
-      showStatusMessage(`Preparing CSV export (${totalKnown.toLocaleString()} contacts, 500/page)...`, 'info');
+      showStatusMessage(`Preparing backup for ${totalKnown.toLocaleString()} contacts...`, 'info');
       try {
         const collected: NewsletterSubscriberRecord[] = [];
         let offset = 0;
@@ -704,8 +701,8 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
   }> = [
     {
       key: 'quick',
-      label: 'Quick Send',
-      shortLabel: 'Quick Send',
+      label: 'Email Sender',
+      shortLabel: 'Send',
       icon: Send,
       tileBg: 'bg-[#EBF4FF] dark:bg-blue-950/60',
       iconColor: 'text-[#2563EB] dark:text-blue-400',
@@ -713,8 +710,8 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
     },
     {
       key: 'audience',
-      label: 'Audience',
-      shortLabel: 'Audience',
+      label: 'Contacts',
+      shortLabel: 'Contacts',
       icon: Users,
       tileBg: 'bg-[#FFF5E8] dark:bg-amber-950/60',
       iconColor: 'text-[#D97706] dark:text-amber-400',
@@ -723,8 +720,8 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
     },
     {
       key: 'waves',
-      label: 'Waves (50/w)',
-      shortLabel: 'Waves',
+      label: 'Sending Groups',
+      shortLabel: 'Groups',
       icon: Layers,
       tileBg: 'bg-[#EAFBF2] dark:bg-emerald-950/60',
       iconColor: 'text-[#16A34A] dark:text-emerald-400',
@@ -733,8 +730,8 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
     },
     {
       key: 'history',
-      label: 'Receipts',
-      shortLabel: 'Receipts',
+      label: 'Sent History',
+      shortLabel: 'History',
       icon: History,
       tileBg: 'bg-[#FDEEEF] dark:bg-rose-950/60',
       iconColor: 'text-[#DC2626] dark:text-rose-400',
@@ -743,8 +740,8 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
     },
     {
       key: 'deliverability',
-      label: 'Mailer Keys',
-      shortLabel: 'Mailers',
+      label: 'Email Accounts',
+      shortLabel: 'Accounts',
       icon: ShieldCheck,
       tileBg: 'bg-[#E9F9FA] dark:bg-cyan-950/60',
       iconColor: 'text-[#0891B2] dark:text-cyan-400',
@@ -752,8 +749,8 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
     },
     {
       key: 'compose',
-      label: 'Advanced',
-      shortLabel: 'Advanced',
+      label: 'Full Editor',
+      shortLabel: 'Editor',
       icon: LayoutGrid,
       tileBg: 'bg-[#F1F5F9] dark:bg-slate-800/80',
       iconColor: 'text-[#334155] dark:text-slate-300',
@@ -813,13 +810,15 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
         <div className="space-y-3">
           <div className="flex items-center justify-between">
             <h2 className="text-[15px] font-bold text-[#111827] dark:text-white tracking-tight">
-              Apps
+              Menu
             </h2>
-            <span className="text-[11px] font-medium text-[#6B7280] dark:text-slate-400 tabular-nums">
-              {configuredProviders.length > 0
-                ? `${configuredProviders.length} mailer${configuredProviders.length === 1 ? '' : 's'}`
-                : 'No mailer'}
-            </span>
+            {!senderOnlyMode && (
+              <span className="text-[11px] font-medium text-[#6B7280] dark:text-slate-400 tabular-nums">
+                {configuredProviders.length > 0
+                  ? `${configuredProviders.length} connected`
+                  : 'Not connected'}
+              </span>
+            )}
           </div>
 
           <div className="grid grid-cols-2 gap-x-2 gap-y-2.5">
@@ -942,13 +941,13 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
                     : 'text-[#6B7280] dark:text-slate-400 hover:text-[#111827] dark:hover:text-white'
                 }`}
               >
-                Full Admin
+                Admin Tools
               </button>
             </div>
             <p className="text-[11px] text-[#6B7280] dark:text-slate-400 leading-snug">
               {senderOnlyMode
-                ? 'Technical mailer & audience settings are hidden.'
-                : 'Showing all technical mailer keys, DNS, and CSV tools.'}
+                ? 'Simple everyday view — setup options are hidden.'
+                : 'Showing contacts, email accounts, and full editor.'}
             </p>
           </div>
         )}
@@ -1097,11 +1096,11 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
                 type="button"
                 onClick={() => void fetchAbundantWorkspace()}
                 disabled={refreshing}
-                aria-label="Sync database"
+                aria-label="Refresh"
                 className="inline-flex items-center gap-1.5 h-9 px-3 rounded-xl border border-[#E5E7EB] dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-[#F8FAFC] dark:hover:bg-slate-800 text-xs font-semibold text-[#374151] dark:text-slate-200 transition-colors cursor-pointer whitespace-nowrap"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
-                <span className="hidden sm:inline">Sync</span>
+                <span className="hidden sm:inline">Refresh</span>
               </button>
 
               <ThemeToggleButton theme={theme} onToggle={onToggleTheme} compact />
@@ -1124,10 +1123,10 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
             <div className="rounded-2xl border border-amber-300/80 dark:border-amber-700/70 bg-amber-50/90 dark:bg-amber-950/35 px-4 py-3 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2.5 no-print">
               <AlertCircle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
               <div className="space-y-0.5 leading-relaxed">
-                <div className="font-semibold">D1 Daily Read Limit Reached</div>
+                <div className="font-semibold">Paused for Today</div>
                 <p>
-                  Cloudflare D1 resets at midnight UTC. You can still send live inbox tests right
-                  now; database-backed waves will resume automatically after reset.
+                  Daily list loading has paused and will reopen automatically later today. You can
+                  still send quick test emails to your own inbox right now.
                 </p>
               </div>
             </div>
@@ -1276,15 +1275,15 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
         >
           {(senderOnlyMode
             ? [
-                { key: 'quick' as const, label: 'Quick', icon: Send },
-                { key: 'waves' as const, label: 'Waves', icon: Layers },
-                { key: 'history' as const, label: 'Receipts', icon: History },
+                { key: 'quick' as const, label: 'Send', icon: Send },
+                { key: 'waves' as const, label: 'Groups', icon: Layers },
+                { key: 'history' as const, label: 'History', icon: History },
               ]
             : [
-                { key: 'quick' as const, label: 'Quick', icon: Send },
-                { key: 'audience' as const, label: 'Audience', icon: Users },
-                { key: 'waves' as const, label: 'Waves', icon: Layers },
-                { key: 'history' as const, label: 'Receipts', icon: History },
+                { key: 'quick' as const, label: 'Send', icon: Send },
+                { key: 'audience' as const, label: 'Contacts', icon: Users },
+                { key: 'waves' as const, label: 'Groups', icon: Layers },
+                { key: 'history' as const, label: 'History', icon: History },
               ]
           ).map((item) => {
             const Icon = item.icon;

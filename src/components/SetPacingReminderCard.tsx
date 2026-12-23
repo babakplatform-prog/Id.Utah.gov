@@ -138,8 +138,8 @@ export const SetPacingReminderCard: React.FC<SetPacingReminderCardProps> = ({
       window.Notification.permission === 'granted'
     ) {
       try {
-        new window.Notification('Next 150-Email Set Ready', {
-          body: 'Your pacing cooldown finished. Tap to select your next 3 unsent waves.',
+        new window.Notification('Ready for Next Send', {
+          body: 'Your break timer finished. Tap to pick your next 3 groups.',
           tag: 'abudant-next-150-set',
         });
       } catch {
@@ -148,7 +148,7 @@ export const SetPacingReminderCard: React.FC<SetPacingReminderCardProps> = ({
     }
 
     showStatusMessage(
-      'Next 150-email set is ready to launch. Click "Select Next 3 Unsent (150)" to continue.',
+      'Ready for your next send. Tap "Pick Next 3" to continue.',
       'success'
     );
   }, [state.shouldFireAlert, config.nextReadyAtIso, soundEnabled, showStatusMessage]);
@@ -170,8 +170,8 @@ export const SetPacingReminderCard: React.FC<SetPacingReminderCardProps> = ({
     setConfig((prev) => ({ ...prev, alertEnabled: nextEnabled }));
     showStatusMessage(
       nextEnabled
-        ? 'Reminder alert armed — you will be alerted when the next 150-email set is ready.'
-        : 'Next-set reminder alert muted.',
+        ? 'Reminder turned on — we will alert you when it is time to send again.'
+        : 'Reminder turned off.',
       'info'
     );
   };
@@ -205,7 +205,7 @@ export const SetPacingReminderCard: React.FC<SetPacingReminderCardProps> = ({
       firedForIso: null,
     }));
     showStatusMessage(
-      `Pacing timer started for ${config.cooldownHours}h. You’ll get an alert when the next 150-email set is ready.`,
+      `Reminder set for ${config.cooldownHours}h from now.`,
       'info'
     );
   };
@@ -246,34 +246,34 @@ export const SetPacingReminderCard: React.FC<SetPacingReminderCardProps> = ({
             <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
               <span className="text-sm font-bold text-[#111827] dark:text-white">
                 {isReady
-                  ? 'Next 150-Email Set Ready to Launch'
+                  ? 'Ready for Your Next Send'
                   : isCooling
-                  ? `Next 150-Email Set Ready in ${state.countdownLabel}`
-                  : '150-Email Set Pacing Timer'}
+                  ? `Next Send Ready in ${state.countdownLabel}`
+                  : 'Send Reminder Timer'}
               </span>
               {isCooling && state.readyTimeLabel && (
                 <span className="text-xs font-mono tabular-nums text-[#6B7280] dark:text-slate-400">
-                  · Target {state.readyTimeLabel}
+                  · At {state.readyTimeLabel}
                 </span>
               )}
             </div>
 
             <p className="text-xs text-[#4B5563] dark:text-slate-400">
               {isReady
-                ? 'Cooldown complete — select your next 3 unsent waves (50 each) to keep sender reputation strong.'
+                ? 'Your break is done — pick your next 3 groups whenever you are ready.'
                 : isCooling
-                ? `Auto-started after your ${
+                ? `Started after your ${
                     config.lastSetSentCount > 0
                       ? `${config.lastSetSentCount.toLocaleString()}-email`
                       : 'last'
-                  } set · ${
+                  } send · ${
                     config.alertEnabled
                       ? notifPermission === 'granted'
-                        ? 'Browser + sound alert armed'
-                        : 'In-app + sound alert armed'
-                      : 'Alert muted'
+                        ? 'Alert & sound on'
+                        : 'Sound alert on'
+                      : 'Alert off'
                   }`
-                : 'Automatically starts after each wave set so you space 150-email runs safely across the day.'}
+                : 'Automatically reminds you when it is a good time to send your next groups.'}
             </p>
           </div>
         </div>
@@ -328,7 +328,7 @@ export const SetPacingReminderCard: React.FC<SetPacingReminderCardProps> = ({
               className="inline-flex items-center gap-1.5 min-h-[36px] px-3.5 rounded-xl bg-[#16A34A] hover:bg-[#15803D] text-white text-xs font-bold transition-colors cursor-pointer whitespace-nowrap"
             >
               <Sparkles className="w-3.5 h-3.5" />
-              <span>Select Next 3 Unsent (150)</span>
+              <span>Pick Next 3</span>
             </button>
           ) : isCooling ? (
             <button

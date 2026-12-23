@@ -64,9 +64,9 @@ import {
   getTotalRemainingQuota,
   getUnsubscribeSecretD1,
   handleBrevoWebhookRequestD1,
-  handleMailjetWebhookRequestD1,
   handleResendWebhookRequestD1,
   handleUnsubscribeRequestD1,
+  resetNewsletterAudienceAndWavesD1,
   hasAnyEmailProviderD1,
   importSubscribersBatchD1,
   listActiveSendableSubscriberIdsD1,
@@ -980,8 +980,13 @@ const KNOWN_CLOUDFLARE_SECRET_KEYS = [
   'RESEND_DEFAULT_FROM',
   'RESEND_WEBHOOK_SECRET',
   'BREVO_API_KEY',
-  'MAILJET_API_KEY',
-  'MAILJET_SECRET_KEY',
+  'SENDPULSE_CLIENT_ID',
+  'SENDPULSE_CLIENT_SECRET',
+  'MAILERSEND_API_KEY',
+  'MAILTRAP_API_KEY',
+  'MAILGUN_API_KEY',
+  'MAILGUN_DOMAIN',
+  'MAILGUN_REGION',
   'UNSUBSCRIBE_SECRET',
   'ADMIN_ACCESS_CODE',
   'ADMIN_SESSION_SECRET',
@@ -1106,12 +1111,15 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
         ADMIN_ACCESS_CODE: Boolean(env.ADMIN_ACCESS_CODE && env.ADMIN_ACCESS_CODE.trim()),
         RESEND_API_KEY: Boolean(env.RESEND_API_KEY && env.RESEND_API_KEY.trim()),
         BREVO_API_KEY: Boolean(env.BREVO_API_KEY && env.BREVO_API_KEY.trim()),
-        MAILJET_API_KEY: Boolean(
-          env.MAILJET_API_KEY &&
-            env.MAILJET_API_KEY.trim() &&
-            env.MAILJET_SECRET_KEY &&
-            env.MAILJET_SECRET_KEY.trim()
+        SENDPULSE_CLIENT_ID: Boolean(
+          env.SENDPULSE_CLIENT_ID &&
+            env.SENDPULSE_CLIENT_ID.trim() &&
+            env.SENDPULSE_CLIENT_SECRET &&
+            env.SENDPULSE_CLIENT_SECRET.trim()
         ),
+        MAILERSEND_API_KEY: Boolean(env.MAILERSEND_API_KEY && env.MAILERSEND_API_KEY.trim()),
+        MAILTRAP_API_KEY: Boolean(env.MAILTRAP_API_KEY && env.MAILTRAP_API_KEY.trim()),
+        MAILGUN_API_KEY: Boolean(env.MAILGUN_API_KEY && env.MAILGUN_API_KEY.trim()),
         RESEND_WEBHOOK_SECRET: Boolean(
           env.RESEND_WEBHOOK_SECRET && env.RESEND_WEBHOOK_SECRET.trim()
         ),
@@ -2613,12 +2621,7 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       resendQuota: buildMultiProviderQuotaStatus(
         {},
         0,
-        {
-          resendApiKey: env.RESEND_API_KEY,
-          brevoApiKey: env.BREVO_API_KEY,
-          mailjetApiKey: env.MAILJET_API_KEY,
-          mailjetSecretKey: env.MAILJET_SECRET_KEY,
-        }
+        getEmailProviderConfigD1(env)
       ),
       campaigns: [],
       sendLogs: [],
@@ -3009,6 +3012,48 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       },
       201
     );
+  }
+
+  // POST /api/admin/newsletter/reset-audience
+  if (method === 'POST' && subPath === 'admin/newsletter/reset-audience') {
+    const authCheck = await verifyAdminRequestD1(request, db, env, d1QuotaExceeded);
+    if (!authCheck.authorized) {
+      return jsonResponse({ error: 'Admin authentication required.' }, 401);
+    }
+    if (authCheck.user && authCheck.user.role === 'sender') {
+      return jsonResponse(
+        { error: 'Only Admin or Owner accounts can run Start Fresh to reset audience and waves.' },
+        403
+      );
+    }
+    const body = await readJsonBody(request);
+    const confirmText = String(body.confirmText ?? '').trim();
+    if (confirmText !== 'START FRESH') {
+      return jsonResponse(
+        {
+          error: 'Type START FRESH exactly to confirm resetting subscribers, waves, and send history.',
+        },
+        400
+      );
+    }
+    const { deletedCounts } = await resetNewsletterAudienceAndWavesD1(db);
+    const [aggregates, resendQuota] = await Promise.all([
+      getSubscriberAggregatesD1(db),
+      getResendUsage24hD1(db, env),
+    ]);
+    return jsonResponse({
+      ok: true,
+      deletedCounts,
+      subscribers: [],
+      emailWaves: [],
+      campaigns: [],
+      sendLogs: [],
+      dripCampaigns: [],
+      subscriberCounts: aggregates.counts,
+      tagCounts: aggregates.tagCounts,
+      resendQuota,
+      message: `Start Fresh complete. Cleared ${deletedCounts.subscribers.toLocaleString()} subscribers, ${deletedCounts.waves.toLocaleString()} waves, and ${deletedCounts.sendLogs.toLocaleString()} send logs. Your mailer keys, logins, blacklist, and portal logs were kept safe.`,
+    });
   }
 
   // POST /api/admin/newsletter/waves/auto-structure
@@ -3631,7 +3676,7 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       return jsonResponse(
         {
           error:
-            'No email provider API key is active on this Cloudflare Pages deployment. Add RESEND_API_KEY, BREVO_API_KEY, or MAILJET_API_KEY + MAILJET_SECRET_KEY under Settings -> Environment variables (for BOTH Production and Preview), then click Deployments -> ••• -> Retry deployment.',
+            'No email provider API key is active on this Cloudflare Pages deployment. Add RESEND_API_KEY, BREVO_API_KEY, SENDPULSE_CLIENT_ID + SENDPULSE_CLIENT_SECRET, MAILERSEND_API_KEY, MAILTRAP_API_KEY, or MAILGUN_API_KEY under Settings -> Environment variables (for BOTH Production and Preview), then click Deployments -> ••• -> Retry deployment.',
         },
         500
       );
@@ -3986,7 +4031,7 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       return jsonResponse(
         {
           error:
-            'No email provider API key is active on this Cloudflare Pages deployment. Add RESEND_API_KEY, BREVO_API_KEY, or MAILJET_API_KEY + MAILJET_SECRET_KEY under Settings -> Environment variables (for BOTH Production and Preview) and click Retry deployment in Cloudflare Deployments.',
+            'No email provider API key is active on this Cloudflare Pages deployment. Add RESEND_API_KEY, BREVO_API_KEY, SENDPULSE_CLIENT_ID + SENDPULSE_CLIENT_SECRET, MAILERSEND_API_KEY, MAILTRAP_API_KEY, or MAILGUN_API_KEY under Settings -> Environment variables (for BOTH Production and Preview) and click Retry deployment in Cloudflare Deployments.',
         },
         500
       );
@@ -4295,7 +4340,7 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       return jsonResponse(
         {
           error:
-            'No email provider API key is configured in Cloudflare Pages variables (RESEND_API_KEY, BREVO_API_KEY, or MAILJET_API_KEY + MAILJET_SECRET_KEY).',
+            'No email provider API key is configured in Cloudflare Pages variables (RESEND_API_KEY, BREVO_API_KEY, SENDPULSE_CLIENT_ID + SENDPULSE_CLIENT_SECRET, MAILERSEND_API_KEY, MAILTRAP_API_KEY, or MAILGUN_API_KEY).',
         },
         500
       );
@@ -4388,7 +4433,7 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       return jsonResponse(
         {
           error:
-            'No email provider API key is configured in Cloudflare Pages variables (RESEND_API_KEY, BREVO_API_KEY, or MAILJET_API_KEY + MAILJET_SECRET_KEY).',
+            'No email provider API key is configured in Cloudflare Pages variables (RESEND_API_KEY, BREVO_API_KEY, SENDPULSE_CLIENT_ID + SENDPULSE_CLIENT_SECRET, MAILERSEND_API_KEY, MAILTRAP_API_KEY, or MAILGUN_API_KEY).',
         },
         500
       );
@@ -4660,15 +4705,7 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
     }
   }
 
-  // GET / POST /api/webhooks/mailjet
-  if (subPath === 'webhooks/mailjet') {
-    if (method === 'GET') {
-      return jsonResponse({ ok: true, provider: 'mailjet' });
-    }
-    if (method === 'POST') {
-      return handleMailjetWebhookRequestD1(request, env);
-    }
-  }
+
 
   // GET | POST /api/cron/drip (optional external Cron / Cloudflare Worker trigger for closed-tab automation)
   if ((method === 'GET' || method === 'POST') && subPath === 'cron/drip') {

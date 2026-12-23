@@ -32,6 +32,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { AnimatedCounter } from './AnimatedCounter';
+import { ConfettiBurst } from './ConfettiBurst';
 import { DailyQuotaMeter } from './DailyQuotaMeter';
 import { EmailPreviewModal } from './EmailPreviewModal';
 import { EmailWavePlanner } from './EmailWavePlanner';
@@ -94,6 +95,7 @@ import {
   SUPPRESSED_SUBSCRIBER_STATUSES,
 } from '../utils/subscriberImport';
 import { apiUrl, readApiJson } from '../utils/apiClient';
+import { EMAIL_PROVIDER_META, EMAIL_PROVIDER_ORDER } from '../utils/emailProviders';
 
 export type AbundantWorkspaceSection =
   | 'all'
@@ -268,6 +270,54 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
   const [batchTagsInput, setBatchTagsInput] = useState('');
   const [isImporting, setIsImporting] = useState(false);
   const [importProgressText, setImportProgressText] = useState('');
+  const [startFreshOpen, setStartFreshOpen] = useState(false);
+  const [startFreshConfirmText, setStartFreshConfirmText] = useState('');
+  const [isResettingAudience, setIsResettingAudience] = useState(false);
+
+  const handleStartFreshReset = async () => {
+    if (startFreshConfirmText.trim() !== 'START FRESH') {
+      showStatusMessage('Type START FRESH exactly to confirm.', 'error');
+      return;
+    }
+    setIsResettingAudience(true);
+    try {
+      const res = await authedFetch('/api/admin/newsletter/reset-audience', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ confirmText: startFreshConfirmText.trim() }),
+      });
+      const parsed = await readApiJson<{
+        ok?: boolean;
+        error?: string;
+        message?: string;
+        emailWaves?: EmailWaveRecord[];
+        campaigns?: NewsletterCampaignRecord[];
+        dripCampaigns?: DripCampaignRecord[];
+      }>(res);
+      if (!parsed.ok) {
+        showStatusMessage(parsed.data.error || `Start Fresh failed (HTTP ${res.status}).`, 'error');
+        return;
+      }
+      setSubscribers([]);
+      setEmailWaves(parsed.data.emailWaves ?? []);
+      setCampaigns(parsed.data.campaigns ?? []);
+      setDripCampaigns(parsed.data.dripCampaigns ?? []);
+      setStartFreshConfirmText('');
+      setStartFreshOpen(false);
+      await onRefreshDashboard();
+      showStatusMessage(
+        parsed.data.message || 'Start Fresh complete. You can now import your new 10,000+ CSV list.',
+        'success'
+      );
+    } catch (err) {
+      showStatusMessage(
+        err instanceof Error ? err.message : 'Network error running Start Fresh.',
+        'error'
+      );
+    } finally {
+      setIsResettingAudience(false);
+    }
+  };
   const [importSummary, setImportSummary] = useState<{
     added: number;
     skippedDuplicate: number;
@@ -466,6 +516,31 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
     failed: number;
     suppressedSkipped: number;
   } | null>(null);
+  const [confettiKey, setConfettiKey] = useState(0);
+  const prevDripStatusesRef = useRef<Map<string, string> | null>(null);
+
+  useEffect(() => {
+    const nextMap = new Map<string, string>();
+    let newlyCompleted = false;
+    for (const d of dripCampaigns) {
+      nextMap.set(d.id, d.status);
+      if (prevDripStatusesRef.current) {
+        const prevStatus = prevDripStatusesRef.current.get(d.id);
+        if (
+          prevStatus &&
+          (prevStatus === 'sending' || prevStatus === 'scheduled') &&
+          d.status === 'completed' &&
+          d.sentCount > 0
+        ) {
+          newlyCompleted = true;
+        }
+      }
+    }
+    prevDripStatusesRef.current = nextMap;
+    if (newlyCompleted) {
+      setConfettiKey((prev) => prev + 1);
+    }
+  }, [dripCampaigns]);
 
   const reportImportFeedback = (text: string, tone: 'success' | 'error' | 'info' = 'info') => {
     setImportActionStatus({ text, tone });
@@ -1644,6 +1719,9 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
           : `Broadcast complete: ${sent} sent${failed > 0 ? `, ${failed} failed` : ''}${
               suppressedSkipped > 0 ? `, ${suppressedSkipped} skipped via suppression check` : ''
             }.${firstBatchError ? ` (${firstBatchError})` : ''}`;
+      if (sent > 0) {
+        setConfettiKey((prev) => prev + 1);
+      }
       reportComposerFeedback(summaryMsg, sent > 0 ? 'success' : 'error');
     } catch (err) {
       reportComposerFeedback(
@@ -2945,6 +3023,57 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
               </div>
             )}
           </section>
+
+              <section className="bg-white dark:bg-[#0F1623] border border-red-200 dark:border-red-900/60 rounded-xl p-4 space-y-3 text-xs">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                  <div className="space-y-0.5 min-w-0">
+                    <h3 className="font-bold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                      <Trash2 className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0" />
+                      <span>Start Fresh (Reset Audience &amp; Waves)</span>
+                    </h3>
+                    <p className="text-[11px] text-slate-600 dark:text-slate-400 leading-snug">
+                      Clears your old contact list, groups, and send history so you can upload a fresh list and split it into groups once. Keeps your accounts, logins, and portal history untouched.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStartFreshOpen((v) => !v);
+                      setStartFreshConfirmText('');
+                    }}
+                    className="w-full sm:w-auto min-h-[38px] sm:min-h-0 px-3 py-1.5 rounded-lg border border-red-300 dark:border-red-800 bg-red-50 dark:bg-red-950/40 hover:bg-red-100 dark:hover:bg-red-900/60 text-red-700 dark:text-red-300 text-[11.5px] font-semibold whitespace-nowrap cursor-pointer shrink-0"
+                  >
+                    {startFreshOpen ? 'Cancel Reset' : 'Start Fresh…'}
+                  </button>
+                </div>
+
+                {startFreshOpen && (
+                  <div className="pt-2.5 border-t border-red-200/80 dark:border-red-900/50 space-y-2.5">
+                    <p className="text-[11px] text-red-800 dark:text-red-300 font-medium">
+                      Only Admin or Owner logins can run this. Type <code>START FRESH</code> below to permanently delete the old audience, waves, and send logs:
+                    </p>
+                    <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                      <input
+                        type="text"
+                        value={startFreshConfirmText}
+                        onChange={(e) => setStartFreshConfirmText(e.target.value)}
+                        placeholder="Type START FRESH"
+                        autoComplete="off"
+                        className="flex-1 h-9 px-3 text-xs rounded-lg border border-red-300 dark:border-red-800 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 font-mono"
+                      />
+                      <button
+                        type="button"
+                        disabled={isResettingAudience || startFreshConfirmText.trim() !== 'START FRESH'}
+                        onClick={() => void handleStartFreshReset()}
+                        className="h-9 px-4 rounded-lg bg-red-600 hover:bg-red-700 disabled:opacity-45 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>{isResettingAudience ? 'Resetting…' : 'Confirm Start Fresh'}</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </section>
             </div>
           )}
 
@@ -3211,17 +3340,17 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                   className="w-full h-8.5 px-2 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded"
                 >
                   <option value="auto">
-                    Balanced Auto ({configuredProviders.length > 0 ? configuredProviders.map((id) => id === 'resend' ? 'Resend' : id === 'brevo' ? 'Brevo' : 'Mailjet').join(' + ') : 'Resend + Brevo + Mailjet'})
+                    Balanced Auto ({configuredProviders.length > 0 ? configuredProviders.map((id) => EMAIL_PROVIDER_META[id]?.label ?? id).join(' + ') : 'All Active Mailers'})
                   </option>
-                  <option value="resend">
-                    Resend Only (100/day){resendQuota?.providers?.resend && !resendQuota.providers.resend.configured ? ' — not set' : ''}
-                  </option>
-                  <option value="brevo">
-                    Brevo Only (300/day){resendQuota?.providers?.brevo && !resendQuota.providers.brevo.configured ? ' — add BREVO_API_KEY' : ''}
-                  </option>
-                  <option value="mailjet">
-                    Mailjet Only (200/day){resendQuota?.providers?.mailjet && !resendQuota.providers.mailjet.configured ? ' — add MAILJET keys' : ''}
-                  </option>
+                  {EMAIL_PROVIDER_ORDER.map((pid) => {
+                    const meta = EMAIL_PROVIDER_META[pid];
+                    const isConfigured = resendQuota?.providers?.[pid]?.configured;
+                    return (
+                      <option key={pid} value={pid}>
+                        {meta.label} Only ({meta.dailyLimit}/day){resendQuota?.providers?.[pid] && !isConfigured ? ' — key not set' : ''}
+                      </option>
+                    );
+                  })}
                 </select>
               </div>
               <div>
@@ -3814,22 +3943,29 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                     </span>
                   </div>
                   <div
-                    className="w-full h-2.5 bg-blue-100/90 dark:bg-slate-800/90 border border-blue-200/70 dark:border-slate-700/80 rounded-full overflow-hidden flex"
+                    className="relative w-full h-2.5 bg-blue-100/90 dark:bg-slate-800/90 border border-blue-200/70 dark:border-slate-700/80 rounded-full wave-progress-pulse-glow"
                     role="progressbar"
                     aria-valuenow={totalPct}
                     aria-valuemin={0}
                     aria-valuemax={100}
                   >
-                    <div
-                      className="h-full bg-gradient-to-r from-[#0F2A44] via-[#0066CC] to-[#2B6CB0] wave-progress-fill wave-progress-stripes wave-progress-shimmer"
-                      style={{ width: `${Math.max(sentPct, totalPct > 0 ? 2 : 0)}%` }}
-                    />
-                    {failedPct > 0 && (
+                    <div className="w-full h-full rounded-full overflow-hidden flex">
                       <div
-                        className="h-full bg-rose-500 wave-progress-fill"
-                        style={{ width: `${failedPct}%` }}
+                        className="h-full bg-gradient-to-r from-[#0F2A44] via-[#0066CC] to-[#2B6CB0] wave-progress-fill wave-progress-stripes wave-progress-shimmer"
+                        style={{ width: `${Math.max(sentPct, totalPct > 0 ? 4 : 3)}%` }}
                       />
-                    )}
+                      {failedPct > 0 && (
+                        <div
+                          className="h-full bg-rose-500 wave-progress-fill"
+                          style={{ width: `${failedPct}%` }}
+                        />
+                      )}
+                    </div>
+                    <span
+                      aria-hidden="true"
+                      className="wave-progress-head-pulse"
+                      style={{ left: `${Math.min(98, Math.max(4, totalPct))}%` }}
+                    />
                   </div>
                 </div>
               );
@@ -3979,7 +4115,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                       This live deployment does not see any Email Provider API key yet.
                     </p>
                     <p className="text-[10.5px] leading-snug">
-                      Add <code>RESEND_API_KEY</code>, <code>BREVO_API_KEY</code>, or <code>MAILJET_API_KEY</code> + <code>MAILJET_SECRET_KEY</code> in Cloudflare Pages &rarr; <strong>Settings &rarr; Environment variables</strong> for <strong>both Production and Preview</strong>, then click <strong>Deployments &rarr; ••• &rarr; Retry deployment</strong>.
+                      Add <code>RESEND_API_KEY</code>, <code>BREVO_API_KEY</code>, <code>SENDPULSE_CLIENT_ID</code> + <code>SENDPULSE_CLIENT_SECRET</code>, <code>MAILERSEND_API_KEY</code>, <code>MAILTRAP_API_KEY</code>, or <code>MAILGUN_API_KEY</code> in Cloudflare Pages &rarr; <strong>Settings &rarr; Environment variables</strong> for <strong>both Production and Preview</strong>, then click <strong>Deployments &rarr; ••• &rarr; Retry deployment</strong>.
                     </p>
                   </div>
                 )}
@@ -4098,10 +4234,10 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
               <div className="min-w-0">
                 <h3 className="text-xs font-bold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
                   <Lock className="w-4 h-4 text-[#0F2A44] dark:text-teal-400 shrink-0" />
-                  <span>One-Click Mailer API Key Diagnostics</span>
+                  <span>Check Connected Email Accounts</span>
                 </h3>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                  Tests live Resend, Brevo, and Mailjet credentials server-side without consuming any daily email quota.
+                  Checks that all your connected email accounts are active without sending any emails.
                 </p>
               </div>
               <button
@@ -4111,12 +4247,12 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                 className="w-full sm:w-auto min-h-[42px] sm:min-h-0 h-auto sm:h-8.5 px-3.5 rounded-lg bg-[#0F2A44] hover:bg-[#173B5E] text-white text-[11.5px] font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-60 cursor-pointer shrink-0 whitespace-nowrap"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${isCheckingProviderKeys ? 'animate-spin' : ''}`} />
-                <span>{isCheckingProviderKeys ? 'Checking Keys...' : 'Verify Mailer Keys (3)'}</span>
+                <span>{isCheckingProviderKeys ? 'Checking Keys...' : `Verify Mailer Keys (${EMAIL_PROVIDER_ORDER.length})`}</span>
               </button>
             </div>
 
             {providerDiagnostics ? (
-              <div className="grid grid-cols-1 sm:grid-cols-3 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 dark:divide-slate-800 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50 overflow-hidden text-xs">
+              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-px bg-slate-200 dark:bg-slate-800 rounded-lg border border-slate-200 dark:border-slate-800 overflow-hidden text-xs">
                 {providerDiagnostics.providers.map((item) => {
                   const statusColor = item.ok
                     ? 'text-emerald-700 dark:text-emerald-400'
@@ -4124,7 +4260,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                     ? 'text-red-700 dark:text-red-400'
                     : 'text-amber-700 dark:text-amber-300';
                   return (
-                    <div key={item.id} className="p-3 space-y-1.5 min-w-0">
+                    <div key={item.id} className="p-3 space-y-1.5 min-w-0 bg-slate-50 dark:bg-slate-900/75">
                       <div className="flex items-center justify-between gap-2">
                         <span className="font-bold text-slate-900 dark:text-slate-100">
                           {item.label}{' '}
@@ -4164,10 +4300,10 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
             ) : (
               <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50 px-3 py-2.5 text-[11px] text-slate-600 dark:text-slate-400 flex flex-wrap items-center justify-between gap-2">
                 <span>
-                  Click <strong>Verify Mailer Keys (3)</strong> to confirm live API access for Resend, Brevo, and Mailjet on this deployment.
+                  Click <strong>Verify Accounts ({EMAIL_PROVIDER_ORDER.length})</strong> to confirm your connected email accounts are working.
                 </span>
                 <span className="font-mono text-[10.5px] tabular-nums text-slate-500 dark:text-slate-400">
-                  {configuredProviders.length}/3 env keys detected
+                  {configuredProviders.length}/{EMAIL_PROVIDER_ORDER.length} connected
                 </span>
               </div>
             )}
@@ -4521,12 +4657,8 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                         <span>
                           Route:{' '}
                           <strong className="text-slate-700 dark:text-slate-300">
-                            {drip.providerRoute === 'brevo'
-                              ? 'Brevo Only'
-                              : drip.providerRoute === 'mailjet'
-                              ? 'Mailjet Only'
-                              : drip.providerRoute === 'resend'
-                              ? 'Resend Only'
+                            {drip.providerRoute && drip.providerRoute !== 'auto'
+                              ? `${EMAIL_PROVIDER_META[drip.providerRoute]?.label ?? drip.providerRoute} Only`
                               : 'Balanced Auto'}
                           </strong>
                         </span>
@@ -4666,10 +4798,12 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                           }
                           className="h-8.5 sm:h-7.5 px-2 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded"
                         >
-                          <option value="auto">Balanced Auto (Resend + Brevo + Mailjet)</option>
-                          <option value="brevo">Brevo Only (300/day)</option>
-                          <option value="mailjet">Mailjet Only (200/day)</option>
-                          <option value="resend">Resend Only (100/day)</option>
+                          <option value="auto">Balanced Auto (All Active Mailers)</option>
+                          {EMAIL_PROVIDER_ORDER.map((pid) => (
+                            <option key={pid} value={pid}>
+                              {EMAIL_PROVIDER_META[pid].label} Only ({EMAIL_PROVIDER_META[pid].dailyLimit}/day)
+                            </option>
+                          ))}
                         </select>
                       </div>
                       <button
@@ -4785,48 +4919,63 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
 
                         {/* Smooth Multi-Segment Animated Progress Bar */}
                         <div
-                          className="w-full h-2.5 bg-slate-100 dark:bg-slate-800/90 rounded-full overflow-hidden flex border border-slate-200/80 dark:border-slate-700/70"
+                          className={`relative w-full h-2.5 bg-slate-100 dark:bg-slate-800/90 rounded-full border border-slate-200/80 dark:border-slate-700/70 ${
+                            isSendingNow
+                              ? 'wave-progress-pulse-glow'
+                              : drip.status === 'completed'
+                              ? 'wave-progress-complete-glow'
+                              : ''
+                          }`}
                           role="progressbar"
                           aria-valuenow={pct}
                           aria-valuemin={0}
                           aria-valuemax={100}
                         >
-                          {sentPct > 0 && (
-                            <div
-                              className={`h-full wave-progress-fill ${
-                                drip.status === 'completed'
-                                  ? 'bg-emerald-500'
-                                  : isSendingNow
-                                  ? 'bg-gradient-to-r from-emerald-600 via-emerald-500 to-teal-500 wave-progress-stripes wave-progress-shimmer'
-                                  : isActiveScheduled
-                                  ? 'bg-gradient-to-r from-[#0F2A44] via-[#0066CC] to-[#2B6CB0] wave-progress-shimmer'
-                                  : 'bg-[#0F2A44]'
-                              }`}
-                              style={{ width: `${sentPct}%` }}
-                            />
-                          )}
-                          {inFlightPct > 0 && (
-                            <div
-                              className="h-full bg-sky-400/90 wave-progress-fill wave-progress-stripes"
-                              style={{ width: `${inFlightPct}%` }}
-                            />
-                          )}
-                          {skippedPct > 0 && (
-                            <div
-                              className="h-full bg-amber-400 wave-progress-fill"
-                              style={{ width: `${skippedPct}%` }}
-                            />
-                          )}
-                          {failedPct > 0 && (
-                            <div
-                              className="h-full bg-rose-500 wave-progress-fill"
-                              style={{ width: `${failedPct}%` }}
-                            />
-                          )}
-                          {isActiveScheduled && sentPct === 0 && inFlightPct === 0 && (
-                            <div
-                              className="h-full bg-[#0066CC]/35 wave-progress-fill wave-progress-shimmer"
-                              style={{ width: '6%' }}
+                          <div className="w-full h-full rounded-full overflow-hidden flex">
+                            {sentPct > 0 && (
+                              <div
+                                className={`h-full wave-progress-fill ${
+                                  drip.status === 'completed'
+                                    ? 'bg-emerald-500'
+                                    : isSendingNow
+                                    ? 'bg-gradient-to-r from-emerald-600 via-emerald-500 to-teal-500 wave-progress-stripes wave-progress-shimmer'
+                                    : isActiveScheduled
+                                    ? 'bg-gradient-to-r from-[#0F2A44] via-[#0066CC] to-[#2B6CB0] wave-progress-shimmer'
+                                    : 'bg-[#0F2A44]'
+                                }`}
+                                style={{ width: `${sentPct}%` }}
+                              />
+                            )}
+                            {inFlightPct > 0 && (
+                              <div
+                                className="h-full bg-sky-400/90 wave-progress-fill wave-progress-stripes"
+                                style={{ width: `${inFlightPct}%` }}
+                              />
+                            )}
+                            {skippedPct > 0 && (
+                              <div
+                                className="h-full bg-amber-400 wave-progress-fill"
+                                style={{ width: `${skippedPct}%` }}
+                              />
+                            )}
+                            {failedPct > 0 && (
+                              <div
+                                className="h-full bg-rose-500 wave-progress-fill"
+                                style={{ width: `${failedPct}%` }}
+                              />
+                            )}
+                            {isActiveScheduled && sentPct === 0 && inFlightPct === 0 && (
+                              <div
+                                className="h-full bg-[#0066CC]/35 wave-progress-fill wave-progress-shimmer"
+                                style={{ width: '6%' }}
+                              />
+                            )}
+                          </div>
+                          {isSendingNow && (
+                            <span
+                              aria-hidden="true"
+                              className="wave-progress-head-pulse"
+                              style={{ left: `${Math.min(98, Math.max(4, pct))}%` }}
                             />
                           )}
                         </div>
@@ -4926,7 +5075,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
               <span>Unattended Cron &amp; Webhook Status</span>
             </h3>
             <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-              While this tab stays open, due waves auto-tick every 15s across Resend, Brevo, and Mailjet. Connect the cron URL below for unattended background waves even when all browser tabs are closed.
+              While this tab stays open, scheduled groups send automatically across your active accounts. Connect the link below to keep sending even when this tab is closed.
             </p>
           </div>
           <button
@@ -4988,7 +5137,6 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
               {[
                 { id: 'wh-resend', label: 'Resend', path: '/api/webhooks/resend' },
                 { id: 'wh-brevo', label: 'Brevo', path: '/api/webhooks/brevo' },
-                { id: 'wh-mailjet', label: 'Mailjet', path: '/api/webhooks/mailjet' },
               ].map((wh) => {
                 const fullUrl =
                   typeof window !== 'undefined' ? `${window.location.origin}${wh.path}` : wh.path;
@@ -5165,7 +5313,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                 </button>
               )}
               <span className="text-[10.5px] text-slate-500 dark:text-slate-400 font-mono">
-                /api/webhooks/resend · brevo · mailjet
+                /api/webhooks/resend · brevo
               </span>
             </div>
           </div>
@@ -5254,6 +5402,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
         onSendTest={handleSendTest}
         onConfirmDispatch={deliveryMode === 'drip' ? handleScheduleDrip : handleBulkBroadcast}
       />
+      <ConfettiBurst triggerKey={confettiKey} />
     </div>
   );
 };

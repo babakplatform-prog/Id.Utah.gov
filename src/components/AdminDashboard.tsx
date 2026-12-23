@@ -2554,7 +2554,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   <p className="text-[11.5px] text-slate-500 dark:text-slate-400">
                     {resendConfigured
                       ? `Email delivery engine is active (${activeSubscribedCount} subscribed). Dispatch newsletters or promotions in bulk.`
-                      : `Set RESEND_API_KEY, BREVO_API_KEY, or MAILJET_API_KEY in server Secrets to send bulk newsletters & promotions (${activeSubscribedCount} subscribed).`}
+                      : `Set RESEND_API_KEY, BREVO_API_KEY, SENDPULSE_CLIENT_ID + SECRET, MAILERSEND_API_KEY, MAILTRAP_API_KEY, or MAILGUN_API_KEY in server Secrets (${activeSubscribedCount} subscribed).`}
                   </p>
                 </div>
                 <button

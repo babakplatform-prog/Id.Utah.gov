@@ -19,6 +19,7 @@ interface WaveScoreboardPanelProps {
   campaigns: NewsletterCampaignRecord[];
   recentPortalVisits: PortalVisitSample[];
   resendQuota: ResendQuotaStatus | null;
+  senderOnlyMode?: boolean;
   onRefresh: () => Promise<void>;
   onOpenHistory?: () => void;
 }
@@ -45,6 +46,7 @@ export const WaveScoreboardPanel: React.FC<WaveScoreboardPanelProps> = ({
   campaigns,
   recentPortalVisits,
   resendQuota,
+  senderOnlyMode = false,
   onRefresh,
   onOpenHistory,
 }) => {
@@ -66,11 +68,6 @@ export const WaveScoreboardPanel: React.FC<WaveScoreboardPanelProps> = ({
     }
   };
 
-  const dailyPct =
-    scoreboard.dailyLimit > 0
-      ? Math.min(100, Math.round((scoreboard.sentLast24h / scoreboard.dailyLimit) * 100))
-      : 0;
-
   return (
     <section
       aria-label="Wave delivery and portal-visit scoreboard"
@@ -84,10 +81,10 @@ export const WaveScoreboardPanel: React.FC<WaveScoreboardPanelProps> = ({
           </div>
           <div className="min-w-0">
             <h3 className="text-sm sm:text-[15px] font-bold text-[#111827] dark:text-white tracking-tight">
-              Wave Delivery &amp; Portal-Visit Scoreboard
+              Delivery &amp; Portal Visits
             </h3>
             <p className="text-xs text-[#6B7280] dark:text-slate-400">
-              Real mailer acceptance paired with claimant portal visits within 3h of each wave.
+              Track how many emails were delivered and how many people visited your portal.
             </p>
           </div>
         </div>
@@ -118,25 +115,22 @@ export const WaveScoreboardPanel: React.FC<WaveScoreboardPanelProps> = ({
       <div className="grid grid-cols-2 lg:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-[#E5E7EB] dark:divide-slate-800 border-b border-[#E5E7EB] dark:border-slate-800">
         <div className="px-4 sm:px-5 py-3.5 space-y-1">
           <div className="text-[11px] font-semibold uppercase tracking-wider text-[#6B7280] dark:text-slate-400">
-            Sent Last 24h
+            Emails Sent Today
           </div>
           <div className="flex items-baseline gap-1.5 tabular-nums">
             <span className="text-xl sm:text-2xl font-bold font-mono text-[#111827] dark:text-white">
               {scoreboard.sentLast24h.toLocaleString()}
             </span>
-            <span className="text-xs font-mono text-[#6B7280] dark:text-slate-400">
-              / {scoreboard.dailyLimit.toLocaleString()}
-            </span>
           </div>
           <div className="text-[11.5px] text-[#6B7280] dark:text-slate-400 tabular-nums">
-            {scoreboard.setsOf150CompletedToday} set
-            {scoreboard.setsOf150CompletedToday === 1 ? '' : 's'} of 150 · {dailyPct}% cap
+            {scoreboard.wavesDispatchedLast24h} group
+            {scoreboard.wavesDispatchedLast24h === 1 ? '' : 's'} sent today
           </div>
         </div>
 
         <div className="px-4 sm:px-5 py-3.5 space-y-1">
           <div className="text-[11px] font-semibold uppercase tracking-wider text-[#6B7280] dark:text-slate-400">
-            Mailer Acceptance
+            Delivered
           </div>
           <div className="flex items-baseline gap-1.5 tabular-nums">
             <span
@@ -154,15 +148,15 @@ export const WaveScoreboardPanel: React.FC<WaveScoreboardPanelProps> = ({
             </span>
           </div>
           <div className="text-[11.5px] text-[#6B7280] dark:text-slate-400 tabular-nums">
-            {scoreboard.wavesDispatchedLast24h} wave
-            {scoreboard.wavesDispatchedLast24h === 1 ? '' : 's'} ·{' '}
-            {scoreboard.failedLast24h.toLocaleString()} failed
+            {scoreboard.failedLast24h > 0
+              ? `${scoreboard.failedLast24h.toLocaleString()} not sent`
+              : 'All sent cleanly'}
           </div>
         </div>
 
         <div className="px-4 sm:px-5 py-3.5 space-y-1">
           <div className="text-[11px] font-semibold uppercase tracking-wider text-[#6B7280] dark:text-slate-400">
-            Portal Visits (24h)
+            Portal Visits
           </div>
           <div className="flex items-baseline gap-1.5 tabular-nums">
             <span className="text-xl sm:text-2xl font-bold font-mono text-[#2563EB] dark:text-blue-400">
@@ -170,13 +164,13 @@ export const WaveScoreboardPanel: React.FC<WaveScoreboardPanelProps> = ({
             </span>
           </div>
           <div className="text-[11.5px] text-[#6B7280] dark:text-slate-400">
-            Verified visitor hits logged
+            Visits in the last 24 hours
           </div>
         </div>
 
         <div className="px-4 sm:px-5 py-3.5 space-y-1">
           <div className="text-[11px] font-semibold uppercase tracking-wider text-[#6B7280] dark:text-slate-400">
-            Portal Sign-Ins (24h)
+            Portal Sign-Ins
           </div>
           <div className="flex items-baseline gap-1.5 tabular-nums">
             <span className="text-xl sm:text-2xl font-bold font-mono text-[#16A34A] dark:text-emerald-400">
@@ -184,7 +178,7 @@ export const WaveScoreboardPanel: React.FC<WaveScoreboardPanelProps> = ({
             </span>
           </div>
           <div className="text-[11.5px] text-[#6B7280] dark:text-slate-400">
-            Sign-in, code &amp; bio events
+            Completed in the last 24 hours
           </div>
         </div>
       </div>
@@ -196,11 +190,10 @@ export const WaveScoreboardPanel: React.FC<WaveScoreboardPanelProps> = ({
             <div className="px-5 py-8 text-center space-y-1.5">
               <Activity className="w-5 h-5 text-[#9CA3AF] dark:text-slate-500 mx-auto" />
               <div className="text-sm font-semibold text-[#111827] dark:text-white">
-                No dispatched waves recorded yet
+                No emails sent yet
               </div>
               <p className="text-xs text-[#6B7280] dark:text-slate-400 max-w-md mx-auto">
-                Launch your first 50-contact wave above and this scoreboard will automatically pair
-                mailer delivery acceptance with real portal visits.
+                Send your first group above and your delivery results and portal visits will show up here.
               </p>
             </div>
           ) : (
@@ -210,11 +203,11 @@ export const WaveScoreboardPanel: React.FC<WaveScoreboardPanelProps> = ({
                 <table className="w-full text-left border-collapse">
                   <thead>
                     <tr className="border-b border-[#E5E7EB] dark:border-slate-800 text-[11px] font-semibold uppercase tracking-wider text-[#6B7280] dark:text-slate-400 bg-[#F9FAFB] dark:bg-slate-900/50">
-                      <th className="py-2.5 pl-5 pr-3">Wave &amp; Subject</th>
-                      <th className="py-2.5 px-3">Mailer</th>
-                      <th className="py-2.5 px-3 text-right">Accepted</th>
-                      <th className="py-2.5 px-3 text-right">Portal Visits (3h)</th>
-                      <th className="py-2.5 pl-3 pr-5 text-right">Dispatched</th>
+                      <th className="py-2.5 pl-5 pr-3">Group &amp; Message</th>
+                      {!senderOnlyMode && <th className="py-2.5 px-3">Account</th>}
+                      <th className="py-2.5 px-3 text-right">Delivered</th>
+                      <th className="py-2.5 px-3 text-right">Portal Visits</th>
+                      <th className="py-2.5 pl-3 pr-5 text-right">Sent</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#E5E7EB] dark:divide-slate-800 text-xs">
@@ -242,9 +235,11 @@ export const WaveScoreboardPanel: React.FC<WaveScoreboardPanelProps> = ({
                             {row.subject}
                           </div>
                         </td>
-                        <td className="py-3 px-3 text-[#374151] dark:text-slate-300 font-medium whitespace-nowrap">
-                          {row.providerSummary}
-                        </td>
+                        {!senderOnlyMode && (
+                          <td className="py-3 px-3 text-[#374151] dark:text-slate-300 font-medium whitespace-nowrap">
+                            {row.providerSummary}
+                          </td>
+                        )}
                         <td className="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap">
                           <span className="font-bold text-[#111827] dark:text-white">
                             {row.sentCount.toLocaleString()}
@@ -302,7 +297,7 @@ export const WaveScoreboardPanel: React.FC<WaveScoreboardPanelProps> = ({
                     </div>
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs tabular-nums pt-0.5">
                       <span className="text-[#4B5563] dark:text-slate-300 font-medium">
-                        {row.providerSummary} ·{' '}
+                        {!senderOnlyMode ? `${row.providerSummary} · ` : ''}
                         <strong className="font-mono text-[#111827] dark:text-white">
                           {row.sentCount}/{row.recipientCount}
                         </strong>{' '}
@@ -326,7 +321,7 @@ export const WaveScoreboardPanel: React.FC<WaveScoreboardPanelProps> = ({
               {onOpenHistory && (
                 <div className="px-4 sm:px-5 py-2.5 border-t border-[#E5E7EB] dark:border-slate-800 bg-[#F9FAFB] dark:bg-slate-900/40 flex items-center justify-between text-xs">
                   <span className="text-[#6B7280] dark:text-slate-400">
-                    Showing latest {scoreboard.rows.length} wave
+                    Showing latest {scoreboard.rows.length} group
                     {scoreboard.rows.length === 1 ? '' : 's'}
                   </span>
                   <button
@@ -334,7 +329,7 @@ export const WaveScoreboardPanel: React.FC<WaveScoreboardPanelProps> = ({
                     onClick={onOpenHistory}
                     className="inline-flex items-center gap-1 font-semibold text-[#2563EB] dark:text-blue-400 hover:underline cursor-pointer"
                   >
-                    <span>Full Receipts Archive</span>
+                    <span>See Full History</span>
                     <ExternalLink className="w-3 h-3" />
                   </button>
                 </div>

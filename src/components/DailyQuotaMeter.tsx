@@ -43,7 +43,7 @@ const SEVERITY_THEMES: Record<QuotaThresholdSeverity, SeverityTheme> = {
     bannerCls: '',
     barCls: 'bg-emerald-600 dark:bg-emerald-500',
     statusTextCls: 'text-emerald-700 dark:text-emerald-400',
-    statusTag: 'Nominal',
+    statusTag: 'Ready',
     Icon: CheckCircle2,
   },
   warning: {
@@ -140,12 +140,12 @@ export const DailyQuotaMeter: React.FC<DailyQuotaMeterProps> = ({
             <div className="space-y-0.5 min-w-0">
               <p className="font-bold text-[12px] leading-snug">
                 {d1QuotaExceeded && summary.severity === 'healthy'
-                  ? 'Database daily read quota active — live polling paused until 00:00 UTC'
+                  ? 'Daily refresh paused until tomorrow'
                   : summary.headline}
               </p>
               <p className="text-[11px] leading-snug opacity-90">
                 {d1QuotaExceeded && summary.severity === 'healthy'
-                  ? 'Cloudflare D1 row-read protection is active. Cached quota readings stay visible and automated dispatches resume cleanly after reset.'
+                  ? 'Recent counts stay visible here and live updates resume automatically after reset.'
                   : summary.guidance}
               </p>
             </div>
@@ -158,8 +158,8 @@ export const DailyQuotaMeter: React.FC<DailyQuotaMeterProps> = ({
               className="w-full sm:w-auto min-h-[38px] sm:min-h-0 px-3 py-1.5 sm:py-1 rounded-md bg-[#0F2A44] hover:bg-[#163b5f] text-white text-[11px] font-semibold whitespace-nowrap cursor-pointer shrink-0"
             >
               {effectiveCombinedLimit >= 500
-                ? 'Use 500/Day Multi-Engine'
-                : 'Switch to Safe 45/Day'}
+                ? 'Use All Connected Accounts'
+                : 'Use Safer Pace'}
             </button>
           )}
         </div>
@@ -184,7 +184,7 @@ export const DailyQuotaMeter: React.FC<DailyQuotaMeterProps> = ({
                 ·
               </span>
               <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                Rolling 24h sending ceiling
+                Daily sending allowance
               </span>
             </>
           )}
@@ -273,7 +273,7 @@ export const DailyQuotaMeter: React.FC<DailyQuotaMeterProps> = ({
 
       {/* Per-Provider Breakdown Strip */}
       {quotaStatus?.providers && (
-        <div className="grid grid-cols-1 sm:grid-cols-3 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 dark:divide-slate-800 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50 overflow-hidden">
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-px bg-slate-200 dark:bg-slate-800 rounded-lg border border-slate-200 dark:border-slate-800 overflow-hidden">
           {EMAIL_PROVIDER_ORDER.map((pid: EmailProviderId) => {
             const p = quotaStatus.providers![pid];
             const pPercent =
@@ -296,7 +296,9 @@ export const DailyQuotaMeter: React.FC<DailyQuotaMeterProps> = ({
               <div
                 key={pid}
                 className={`px-2.5 py-2 space-y-1.5 ${
-                  isSelected ? 'bg-blue-50/60 dark:bg-blue-950/25' : ''
+                  isSelected
+                    ? 'bg-blue-50/80 dark:bg-blue-950/35'
+                    : 'bg-slate-50 dark:bg-slate-900/75'
                 }`}
               >
                 <div className="flex items-center justify-between gap-2 text-[11px]">

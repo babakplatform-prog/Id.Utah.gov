@@ -77,6 +77,10 @@ export function formatProviderLabelSummary(rawProvider: string): string {
   for (const part of parts) {
     if (part === 'resend' && !mapped.includes('Resend')) mapped.push('Resend');
     else if (part === 'brevo' && !mapped.includes('Brevo')) mapped.push('Brevo');
+    else if (part === 'sendpulse' && !mapped.includes('SendPulse')) mapped.push('SendPulse');
+    else if (part === 'mailersend' && !mapped.includes('MailerSend')) mapped.push('MailerSend');
+    else if (part === 'mailtrap' && !mapped.includes('Mailtrap')) mapped.push('Mailtrap');
+    else if (part === 'mailgun' && !mapped.includes('Mailgun')) mapped.push('Mailgun');
     else if (part === 'mailjet' && !mapped.includes('Mailjet')) mapped.push('Mailjet');
   }
   if (mapped.length === 0) return cleaned;

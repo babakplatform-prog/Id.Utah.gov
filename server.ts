@@ -57,6 +57,7 @@ import {
   regenerateVerificationCode,
   registerAccount,
   requeueFailedDripItems,
+  resetNewsletterAudienceAndWaves,
   saveAdminSettings,
   savePortalConfig,
   setAdminDecision,
@@ -133,7 +134,6 @@ import {
 } from './src/utils/preDispatchCheck.ts';
 import {
   parseBrevoWebhookEvents,
-  parseMailjetWebhookEvents,
   renderUnsubscribeHtmlPage,
   verifyResendWebhookSignature,
   verifyUnsubscribeToken,
@@ -2038,6 +2038,53 @@ app.delete('/api/admin/newsletter/waves/:waveKey', (req, res) => {
   });
 });
 
+app.post('/api/admin/newsletter/reset-audience', async (req, res) => {
+  const authCheck = await verifyAdminRequest(req);
+  if (!authCheck.authorized) {
+    res.status(401).json({ error: 'Admin authentication required.' });
+    return;
+  }
+  if (authCheck.user && authCheck.user.role === 'sender') {
+    res.status(403).json({
+      error: 'Only Admin or Owner accounts can run Start Fresh to reset audience and waves.',
+    });
+    return;
+  }
+  const confirmText = String(req.body?.confirmText ?? '').trim();
+  if (confirmText !== 'START FRESH') {
+    res.status(400).json({
+      error: 'Type START FRESH exactly to confirm resetting subscribers, waves, and send history.',
+    });
+    return;
+  }
+  const { deletedCounts } = resetNewsletterAudienceAndWaves();
+  const aggregates = getSubscriberAggregates();
+  const resendQuota = getResendUsage24h();
+  broadcastEvent('newsletter_updated', {
+    subscribers: [],
+    emailWaves: [],
+    campaigns: [],
+    sendLogs: [],
+    dripCampaigns: [],
+    subscriberCounts: aggregates.counts,
+    tagCounts: aggregates.tagCounts,
+    resendQuota,
+  });
+  res.json({
+    ok: true,
+    deletedCounts,
+    subscribers: [],
+    emailWaves: [],
+    campaigns: [],
+    sendLogs: [],
+    dripCampaigns: [],
+    subscriberCounts: aggregates.counts,
+    tagCounts: aggregates.tagCounts,
+    resendQuota,
+    message: `Start Fresh complete. Cleared ${deletedCounts.subscribers.toLocaleString()} subscribers, ${deletedCounts.waves.toLocaleString()} waves, and ${deletedCounts.sendLogs.toLocaleString()} send logs. Your mailer keys, logins, blacklist, and portal logs were kept safe.`,
+  });
+});
+
 app.post('/api/admin/newsletter/import-batch', (req, res) => {
   const rawEntries = Array.isArray(req.body?.entries) ? req.body.entries : [];
   const sourceLabel = String(req.body?.source ?? 'Admin Import').trim().slice(0, 120) || 'Admin Import';
@@ -2629,7 +2676,7 @@ app.post('/api/admin/newsletter/campaigns/prepare', (req, res) => {
   if (!hasAnyEmailProviderConfigured(providerConfig)) {
     res.status(500).json({
       error:
-        'No email provider API key is configured in server Secrets (set RESEND_API_KEY, BREVO_API_KEY, or MAILJET_API_KEY + MAILJET_SECRET_KEY).',
+        'No email provider API key is configured in server Secrets (set RESEND_API_KEY, BREVO_API_KEY, SENDPULSE_CLIENT_ID + SENDPULSE_CLIENT_SECRET, MAILERSEND_API_KEY, MAILTRAP_API_KEY, or MAILGUN_API_KEY).',
     });
     return;
   }
@@ -2722,7 +2769,7 @@ app.post('/api/admin/newsletter/campaigns/send-batch', async (req, res) => {
   if (!hasAnyEmailProviderConfigured(providerConfig)) {
     res.status(500).json({
       error:
-        'No email provider API key is configured in server Secrets (set RESEND_API_KEY, BREVO_API_KEY, or MAILJET_API_KEY + MAILJET_SECRET_KEY).',
+        'No email provider API key is configured in server Secrets (set RESEND_API_KEY, BREVO_API_KEY, SENDPULSE_CLIENT_ID + SENDPULSE_CLIENT_SECRET, MAILERSEND_API_KEY, MAILTRAP_API_KEY, or MAILGUN_API_KEY).',
     });
     return;
   }
@@ -2981,7 +3028,7 @@ app.post('/api/admin/newsletter/send', async (req, res) => {
   if (!hasAnyEmailProviderConfigured(providerConfig)) {
     res.status(500).json({
       error:
-        'No email provider API key is configured in server Secrets. Set RESEND_API_KEY, BREVO_API_KEY, or MAILJET_API_KEY + MAILJET_SECRET_KEY in environment secrets to send campaigns.',
+        'No email provider API key is configured in server Secrets. Set RESEND_API_KEY, BREVO_API_KEY, SENDPULSE_CLIENT_ID + SENDPULSE_CLIENT_SECRET, MAILERSEND_API_KEY, MAILTRAP_API_KEY, or MAILGUN_API_KEY to send campaigns.',
     });
     return;
   }
@@ -3276,7 +3323,7 @@ async function processDripWave(dripId: string, allowPaused = false) {
       failedCount: 0,
       skippedCount: 0,
       errors: [
-        'No email provider API key is configured in server Secrets (set RESEND_API_KEY, BREVO_API_KEY, or MAILJET_API_KEY + MAILJET_SECRET_KEY).',
+        'No email provider API key is configured in server Secrets (set RESEND_API_KEY, BREVO_API_KEY, SENDPULSE_CLIENT_ID + SENDPULSE_CLIENT_SECRET, MAILERSEND_API_KEY, MAILTRAP_API_KEY, or MAILGUN_API_KEY).',
       ],
     };
   }
@@ -3544,7 +3591,7 @@ app.post('/api/admin/newsletter/drip/prepare', (req, res) => {
   if (!hasAnyEmailProviderConfigured(getProcessEmailProviderConfig())) {
     res.status(500).json({
       error:
-        'No email provider API key is configured in server Secrets (set RESEND_API_KEY, BREVO_API_KEY, or MAILJET_API_KEY + MAILJET_SECRET_KEY).',
+        'No email provider API key is configured in server Secrets (set RESEND_API_KEY, BREVO_API_KEY, SENDPULSE_CLIENT_ID + SENDPULSE_CLIENT_SECRET, MAILERSEND_API_KEY, MAILTRAP_API_KEY, or MAILGUN_API_KEY).',
     });
     return;
   }
@@ -3682,7 +3729,7 @@ app.post('/api/admin/newsletter/drip', (req, res) => {
   if (!hasAnyEmailProviderConfigured(getProcessEmailProviderConfig())) {
     res.status(500).json({
       error:
-        'No email provider API key is configured in server Secrets (set RESEND_API_KEY, BREVO_API_KEY, or MAILJET_API_KEY + MAILJET_SECRET_KEY).',
+        'No email provider API key is configured in server Secrets (set RESEND_API_KEY, BREVO_API_KEY, SENDPULSE_CLIENT_ID + SENDPULSE_CLIENT_SECRET, MAILERSEND_API_KEY, MAILTRAP_API_KEY, or MAILGUN_API_KEY).',
     });
     return;
   }
@@ -4174,15 +4221,11 @@ app.post('/webhooks/resend', (req, res) => {
 });
 
 async function handleProviderWebhookHttp(
-  provider: 'brevo' | 'mailjet',
+  provider: 'brevo',
   req: Request,
   res: Response
 ): Promise<void> {
-  const expectedSecret = (
-    provider === 'brevo'
-      ? process.env.BREVO_WEBHOOK_SECRET || ''
-      : process.env.MAILJET_WEBHOOK_SECRET || ''
-  ).trim();
+  const expectedSecret = (process.env.BREVO_WEBHOOK_SECRET || '').trim();
   if (expectedSecret) {
     const supplied =
       String(req.query.token ?? '').trim() ||
@@ -4195,10 +4238,7 @@ async function handleProviderWebhookHttp(
     }
   }
   const rawBody = (req as Request & { rawBody?: string }).rawBody ?? JSON.stringify(req.body ?? {});
-  const events =
-    provider === 'brevo'
-      ? parseBrevoWebhookEvents(req.body)
-      : parseMailjetWebhookEvents(req.body);
+  const events = parseBrevoWebhookEvents(req.body);
   const summary = applyNormalizedWebhookEvents(events, rawBody);
   broadcastEvent('newsletter_updated', {
     subscribers: listNewsletterSubscribers(500),
@@ -4218,19 +4258,6 @@ app.get('/webhooks/brevo', (_req, res) => {
 });
 app.post('/webhooks/brevo', (req, res) => {
   void handleProviderWebhookHttp('brevo', req, res);
-});
-
-app.get('/api/webhooks/mailjet', (_req, res) => {
-  res.json({ ok: true, provider: 'mailjet' });
-});
-app.post('/api/webhooks/mailjet', (req, res) => {
-  void handleProviderWebhookHttp('mailjet', req, res);
-});
-app.get('/webhooks/mailjet', (_req, res) => {
-  res.json({ ok: true, provider: 'mailjet' });
-});
-app.post('/webhooks/mailjet', (req, res) => {
-  void handleProviderWebhookHttp('mailjet', req, res);
 });
 
 // ============================================================================

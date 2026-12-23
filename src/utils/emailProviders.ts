@@ -16,8 +16,13 @@ import { importUnsubscribeSigningKey, signUnsubscribeToken } from './unsubscribe
 export interface EmailProviderConfigMap {
   resendApiKey?: string;
   brevoApiKey?: string;
-  mailjetApiKey?: string;
-  mailjetSecretKey?: string;
+  sendpulseClientId?: string;
+  sendpulseClientSecret?: string;
+  mailersendApiKey?: string;
+  mailtrapApiKey?: string;
+  mailgunApiKey?: string;
+  mailgunDomain?: string;
+  mailgunRegion?: string;
 }
 
 export interface EmailRecipientTarget {
@@ -49,7 +54,14 @@ export interface ProviderBatchDispatchResult {
   providerCounts?: Partial<Record<EmailProviderId, number>>;
 }
 
-export const EMAIL_PROVIDER_ORDER: EmailProviderId[] = ['resend', 'brevo', 'mailjet'];
+export const EMAIL_PROVIDER_ORDER: EmailProviderId[] = [
+  'resend',
+  'brevo',
+  'sendpulse',
+  'mailersend',
+  'mailtrap',
+  'mailgun',
+];
 
 export const EMAIL_PROVIDER_META: Record<
   EmailProviderId,
@@ -57,8 +69,13 @@ export const EMAIL_PROVIDER_META: Record<
 > = {
   resend: { id: 'resend', label: 'Resend', dailyLimit: 100 },
   brevo: { id: 'brevo', label: 'Brevo', dailyLimit: 300 },
-  mailjet: { id: 'mailjet', label: 'Mailjet', dailyLimit: 200 },
+  sendpulse: { id: 'sendpulse', label: 'SendPulse', dailyLimit: 400 },
+  mailersend: { id: 'mailersend', label: 'MailerSend', dailyLimit: 100 },
+  mailtrap: { id: 'mailtrap', label: 'Mailtrap', dailyLimit: 150 },
+  mailgun: { id: 'mailgun', label: 'Mailgun', dailyLimit: 100 },
 };
+
+export const DEFAULT_MAILGUN_DOMAIN = 'mail.departmentofworkforceservices.com.ng';
 
 export function sanitizeProviderCredential(raw?: string): string {
   let cleaned = String(raw ?? '')
@@ -78,26 +95,26 @@ export function sanitizeProviderCredential(raw?: string): string {
 export function normalizeProviderCredentials(env: EmailProviderConfigMap) {
   const resendApiKey = sanitizeProviderCredential(env.resendApiKey).replace(/^Bearer\s+/i, '');
   const brevoApiKey = sanitizeProviderCredential(env.brevoApiKey);
-  let mailjetApiKey = sanitizeProviderCredential(env.mailjetApiKey).replace(/^Basic\s+/i, '');
-  let mailjetSecretKey = sanitizeProviderCredential(env.mailjetSecretKey);
+  const sendpulseClientId = sanitizeProviderCredential(env.sendpulseClientId);
+  const sendpulseClientSecret = sanitizeProviderCredential(env.sendpulseClientSecret);
+  const mailersendApiKey = sanitizeProviderCredential(env.mailersendApiKey).replace(/^Bearer\s+/i, '');
+  const mailtrapApiKey = sanitizeProviderCredential(env.mailtrapApiKey).replace(/^Bearer\s+/i, '');
+  const mailgunApiKey = sanitizeProviderCredential(env.mailgunApiKey);
+  const rawDomain = sanitizeProviderCredential(env.mailgunDomain).toLowerCase();
+  const mailgunDomain = rawDomain || DEFAULT_MAILGUN_DOMAIN;
+  const rawRegion = sanitizeProviderCredential(env.mailgunRegion).toLowerCase();
+  const mailgunRegion: 'us' | 'eu' = rawRegion === 'eu' ? 'eu' : 'us';
 
-  // If someone pasted "API_KEY:SECRET_KEY" into MAILJET_API_KEY, split it cleanly
-  if (mailjetApiKey.includes(':') && !mailjetSecretKey) {
-    const [pubPart, ...secParts] = mailjetApiKey.split(':');
-    mailjetApiKey = pubPart.trim();
-    mailjetSecretKey = secParts.join(':').trim();
-  }
-  const cleanMailjetHex = (val: string) => {
-    const stripped = val.replace(/[\s-]+/g, '');
-    return /^[0-9a-f]{32}$/i.test(stripped) ? stripped : val;
-  };
-  mailjetApiKey = cleanMailjetHex(mailjetApiKey);
-  mailjetSecretKey = cleanMailjetHex(mailjetSecretKey);
   return {
     resendApiKey,
     brevoApiKey,
-    mailjetApiKey,
-    mailjetSecretKey,
+    sendpulseClientId,
+    sendpulseClientSecret,
+    mailersendApiKey,
+    mailtrapApiKey,
+    mailgunApiKey,
+    mailgunDomain,
+    mailgunRegion,
   };
 }
 
@@ -106,9 +123,22 @@ export function isEmailProviderConfigured(
   env: EmailProviderConfigMap
 ): boolean {
   const creds = normalizeProviderCredentials(env);
-  if (provider === 'resend') return Boolean(creds.resendApiKey);
-  if (provider === 'brevo') return Boolean(creds.brevoApiKey);
-  return Boolean(creds.mailjetApiKey && creds.mailjetSecretKey);
+  switch (provider) {
+    case 'resend':
+      return Boolean(creds.resendApiKey);
+    case 'brevo':
+      return Boolean(creds.brevoApiKey);
+    case 'sendpulse':
+      return Boolean(creds.sendpulseClientId && creds.sendpulseClientSecret);
+    case 'mailersend':
+      return Boolean(creds.mailersendApiKey);
+    case 'mailtrap':
+      return Boolean(creds.mailtrapApiKey);
+    case 'mailgun':
+      return Boolean(creds.mailgunApiKey);
+    default:
+      return false;
+  }
 }
 
 export function getConfiguredEmailProviders(env: EmailProviderConfigMap): EmailProviderId[] {
@@ -119,9 +149,14 @@ export function hasAnyEmailProviderConfigured(env: EmailProviderConfigMap): bool
   return getConfiguredEmailProviders(env).length > 0;
 }
 
+export function isEmailProviderId(val: unknown): val is EmailProviderId {
+  const cleaned = String(val ?? '').trim().toLowerCase();
+  return (EMAIL_PROVIDER_ORDER as string[]).includes(cleaned);
+}
+
 export function parsePreferredEmailRoute(raw: unknown): EmailDispatchRoute {
   const cleaned = String(raw ?? 'auto').trim().toLowerCase();
-  if (cleaned === 'resend' || cleaned === 'brevo' || cleaned === 'mailjet') {
+  if (isEmailProviderId(cleaned)) {
     return cleaned;
   }
   return 'auto';
@@ -129,17 +164,24 @@ export function parsePreferredEmailRoute(raw: unknown): EmailDispatchRoute {
 
 export function parseOptionalPrimaryProvider(raw: unknown): EmailProviderId | undefined {
   const cleaned = String(raw ?? '').trim().toLowerCase();
-  if (cleaned === 'resend' || cleaned === 'brevo' || cleaned === 'mailjet') {
+  if (isEmailProviderId(cleaned)) {
     return cleaned;
   }
   return undefined;
 }
 
-export const WAVE_ROTATION_ORDER: EmailProviderId[] = ['resend', 'mailjet', 'brevo'];
+export const WAVE_ROTATION_ORDER: EmailProviderId[] = [
+  'resend',
+  'brevo',
+  'sendpulse',
+  'mailersend',
+  'mailtrap',
+  'mailgun',
+];
 
 /**
- * Assigns a dedicated primary mailer per wave in the preferred Resend -> Mailjet -> Brevo
- * sequence (cycling across healthy configured providers with remaining 24h headroom).
+ * Assigns a dedicated primary mailer per wave across configured providers
+ * (cycling across healthy configured providers with remaining 24h headroom).
  */
 export function assignWaveRotationProviders(
   waveCount: number,
@@ -152,8 +194,16 @@ export function assignWaveRotationProviders(
   }
   const simRemaining: Record<EmailProviderId, number> = {
     resend: quotaStatus?.providers?.resend?.remainingLast24h ?? EMAIL_PROVIDER_META.resend.dailyLimit,
-    mailjet: quotaStatus?.providers?.mailjet?.remainingLast24h ?? EMAIL_PROVIDER_META.mailjet.dailyLimit,
     brevo: quotaStatus?.providers?.brevo?.remainingLast24h ?? EMAIL_PROVIDER_META.brevo.dailyLimit,
+    sendpulse:
+      quotaStatus?.providers?.sendpulse?.remainingLast24h ?? EMAIL_PROVIDER_META.sendpulse.dailyLimit,
+    mailersend:
+      quotaStatus?.providers?.mailersend?.remainingLast24h ??
+      EMAIL_PROVIDER_META.mailersend.dailyLimit,
+    mailtrap:
+      quotaStatus?.providers?.mailtrap?.remainingLast24h ?? EMAIL_PROVIDER_META.mailtrap.dailyLimit,
+    mailgun:
+      quotaStatus?.providers?.mailgun?.remainingLast24h ?? EMAIL_PROVIDER_META.mailgun.dailyLimit,
   };
 
   const result: Array<EmailProviderId | undefined> = [];
@@ -256,7 +306,7 @@ export function evaluateDailyQuotaThreshold(
   const percentUsed = Math.min(100, Math.round((usedLast24h / dailyLimit) * 100));
   const alertEmailsLast24h = Math.max(
     0,
-    route === 'brevo' || route === 'mailjet'
+    route !== 'auto' && route !== 'resend'
       ? 0
       : Number(quotaStatus?.alertEmailsLast24h ?? 0) || 0
   );
@@ -314,7 +364,7 @@ export function evaluateDailyQuotaThreshold(
 
 /**
  * Distributes `totalCount` sends proportionally across all providers with remaining
- * daily quota (e.g. Resend 100/d, Brevo 300/d, Mailjet 200/d), guaranteeing that
+ * daily quota (up to 1,150/day across 6 free HTTPS-API mailers), guaranteeing that
  * every configured provider shares traffic smoothly instead of draining Resend alone.
  */
 export function allocateProviderBatchCounts(
@@ -384,7 +434,7 @@ export function allocateProviderBatchCounts(
 }
 
 /**
- * Verifies live API connectivity for Resend, Brevo, and Mailjet without sending any emails
+ * Verifies live API connectivity for all 7 configured HTTPS-API mailers without sending emails
  * or deducting daily transactional quota.
  */
 export async function probeEmailProvidersHealth(
@@ -611,126 +661,348 @@ export async function probeEmailProvidersHealth(
     }
   };
 
-  const checkMailjet = async (): Promise<EmailProviderDiagnosticItem> => {
-    const meta = EMAIL_PROVIDER_META.mailjet;
-    if (!creds.mailjetApiKey || !creds.mailjetSecretKey) {
+  const checkSendPulse = async (): Promise<EmailProviderDiagnosticItem> => {
+    const meta = EMAIL_PROVIDER_META.sendpulse;
+    if (!creds.sendpulseClientId || !creds.sendpulseClientSecret) {
       return {
-        id: 'mailjet',
+        id: 'sendpulse',
         label: meta.label,
         configured: false,
         ok: false,
         dailyLimit: meta.dailyLimit,
         summary:
-          !creds.mailjetApiKey && !creds.mailjetSecretKey
-            ? 'Missing MAILJET_API_KEY & SECRET'
-            : !creds.mailjetApiKey
-            ? 'Missing MAILJET_API_KEY'
-            : 'Missing MAILJET_SECRET_KEY',
-        detail: 'Both MAILJET_API_KEY and MAILJET_SECRET_KEY are required for +200/day.',
+          !creds.sendpulseClientId && !creds.sendpulseClientSecret
+            ? 'Missing SENDPULSE_CLIENT_ID & SECRET'
+            : !creds.sendpulseClientId
+            ? 'Missing SENDPULSE_CLIENT_ID'
+            : 'Missing SENDPULSE_CLIENT_SECRET',
+        detail: 'Add SENDPULSE_CLIENT_ID and SENDPULSE_CLIENT_SECRET to activate SendPulse (+400/day free).',
       };
     }
-    const fetchSenders = async (pubKey: string, secKey: string) => {
-      const basicAuth = `Basic ${btoa(`${pubKey}:${secKey}`)}`;
-      const resp = await fetch('https://api.mailjet.com/v3/REST/sender', {
+    try {
+      const tokenRes = await fetchSendPulseAccessToken(
+        creds.sendpulseClientId,
+        creds.sendpulseClientSecret,
+        true
+      );
+      if (!tokenRes.ok || !tokenRes.token) {
+        return {
+          id: 'sendpulse',
+          label: meta.label,
+          configured: true,
+          ok: false,
+          httpStatus: tokenRes.status,
+          dailyLimit: meta.dailyLimit,
+          summary: tokenRes.status === 401 ? 'Unauthorized (HTTP 401)' : 'Token check failed',
+          detail: tokenRes.error || 'Verify SENDPULSE_CLIENT_ID and SENDPULSE_CLIENT_SECRET.',
+        };
+      }
+      const domResp = await fetch('https://api.sendpulse.com/smtp/domains', {
         method: 'GET',
         headers: {
-          Authorization: basicAuth,
+          Authorization: `Bearer ${tokenRes.token}`,
           Accept: 'application/json',
         },
         signal: AbortSignal.timeout(7000),
       });
-      const raw = await resp.text().catch(() => '');
-      return { resp, raw };
-    };
-
-    try {
-      let { resp, raw } = await fetchSenders(creds.mailjetApiKey, creds.mailjetSecretKey);
-      let usedSwappedOrder = false;
-
-      // Auto-recover if MAILJET_API_KEY and MAILJET_SECRET_KEY were accidentally swapped
-      if (
-        resp.status === 401 &&
-        creds.mailjetApiKey !== creds.mailjetSecretKey &&
-        creds.mailjetApiKey.length >= 24 &&
-        creds.mailjetSecretKey.length >= 24
-      ) {
-        const swapped = await fetchSenders(creds.mailjetSecretKey, creds.mailjetApiKey);
-        if (swapped.resp.ok) {
-          resp = swapped.resp;
-          raw = swapped.raw;
-          usedSwappedOrder = true;
-        }
-      }
-
-      if (resp.ok) {
-        const json = (() => {
-          try {
-            return JSON.parse(raw) as {
-              Data?: Array<{ Email?: string; Status?: string }>;
-            };
-          } catch {
-            return {};
-          }
-        })();
-        const senders = Array.isArray(json.Data) ? json.Data : [];
-        const active = senders.filter((s) => String(s.Status ?? '').toLowerCase() === 'active');
+      if (domResp.ok) {
+        const list = (await domResp.json().catch(() => [])) as Array<{
+          domain?: string;
+          status?: string;
+        }>;
+        const domains = Array.isArray(list) ? list : [];
         return {
-          id: 'mailjet',
+          id: 'sendpulse',
           label: meta.label,
           configured: true,
           ok: true,
-          httpStatus: resp.status,
+          httpStatus: domResp.status,
           dailyLimit: meta.dailyLimit,
           summary:
-            active.length > 0
-              ? `Connected · ${active.length} active sender${active.length === 1 ? '' : 's'}${usedSwappedOrder ? ' (auto-matched)' : ''}`
-              : `Connected · ${senders.length} sender${senders.length === 1 ? '' : 's'} listed${usedSwappedOrder ? ' (auto-matched)' : ''}`,
-          detail: usedSwappedOrder
-            ? 'Connected automatically (your API Key & Secret Key were swapped and matched automatically). Ready for sending.'
-            : active.map((s) => s.Email).filter(Boolean).slice(0, 3).join(', ') ||
-              'Verify your sending domain/address under Mailjet Sender & Domains if needed.',
+            domains.length > 0
+              ? `Connected · ${domains.length} domain${domains.length === 1 ? '' : 's'}`
+              : 'Connected · OAuth active',
+          detail:
+            domains
+              .map((d) => d.domain)
+              .filter(Boolean)
+              .slice(0, 3)
+              .join(', ') || 'Verify your sender email/domain in SendPulse SMTP settings.',
         };
       }
-      const isAuthErr = resp.status === 401 || resp.status === 403;
-      const sameKeyTwice = creds.mailjetApiKey === creds.mailjetSecretKey;
-      const pubLen = creds.mailjetApiKey.length;
-      const secLen = creds.mailjetSecretKey.length;
-      let authHint =
-        'Both keys are 32 chars, but Mailjet rejected this pair. Open Mailjet -> Account Settings -> API Key Management, regenerate/copy a fresh Secret Key into MAILJET_SECRET_KEY in Cloudflare Pages (Production + Preview), and click Retry deployment.';
-      if (sameKeyTwice) {
-        authHint =
-          'The exact same value was pasted into both MAILJET_API_KEY and MAILJET_SECRET_KEY. Paste your Secret Key into MAILJET_SECRET_KEY in Cloudflare Pages and redeploy.';
-      } else if (pubLen !== 32 || secLen !== 32) {
-        authHint = `Key length mismatch (MAILJET_API_KEY: ${pubLen} chars, MAILJET_SECRET_KEY: ${secLen} chars — Mailjet keys are 32 chars each). Re-copy both from Mailjet -> API Key Management into Cloudflare Pages and redeploy.`;
-      }
       return {
-        id: 'mailjet',
+        id: 'sendpulse',
         label: meta.label,
         configured: true,
-        ok: false,
-        httpStatus: resp.status,
+        ok: true,
+        httpStatus: domResp.status,
         dailyLimit: meta.dailyLimit,
-        summary: isAuthErr
-          ? `Unauthorized (HTTP ${resp.status})`
-          : `Rejected (HTTP ${resp.status})`,
-        detail: isAuthErr
-          ? authHint
-          : extractApiErrorMessage(raw, 'Verify both MAILJET_API_KEY and MAILJET_SECRET_KEY.'),
+        summary: 'Connected · OAuth token active',
+        detail: 'Credentials authenticated cleanly; ready for transactional SMTP API sends.',
       };
     } catch (err) {
       return {
-        id: 'mailjet',
+        id: 'sendpulse',
         label: meta.label,
         configured: true,
         ok: false,
         dailyLimit: meta.dailyLimit,
         summary: 'Network check failed',
-        detail: err instanceof Error ? err.message : 'Unable to reach api.mailjet.com',
+        detail: err instanceof Error ? err.message : 'Unable to reach api.sendpulse.com',
       };
     }
   };
 
-  return Promise.all([checkResend(), checkBrevo(), checkMailjet()]);
+  const checkMailerSend = async (): Promise<EmailProviderDiagnosticItem> => {
+    const meta = EMAIL_PROVIDER_META.mailersend;
+    if (!creds.mailersendApiKey) {
+      return {
+        id: 'mailersend',
+        label: meta.label,
+        configured: false,
+        ok: false,
+        dailyLimit: meta.dailyLimit,
+        summary: 'Missing MAILERSEND_API_KEY',
+        detail: 'Add MAILERSEND_API_KEY (mlsn...) to activate MailerSend (+100/day free, 500/mo).',
+      };
+    }
+    try {
+      const resp = await fetch('https://api.mailersend.com/v1/api-quota', {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${creds.mailersendApiKey}`,
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(7000),
+      });
+      const raw = await resp.text().catch(() => '');
+      if (resp.ok) {
+        const json = (() => {
+          try {
+            return JSON.parse(raw) as { remaining?: number; quota?: number };
+          } catch {
+            return {};
+          }
+        })();
+        const remainingLabel =
+          typeof json.remaining === 'number'
+            ? `Connected · ${json.remaining.toLocaleString()} API calls left`
+            : 'Connected · API token active';
+        return {
+          id: 'mailersend',
+          label: meta.label,
+          configured: true,
+          ok: true,
+          httpStatus: resp.status,
+          dailyLimit: meta.dailyLimit,
+          summary: remainingLabel,
+          detail: 'Ready for live MailerSend Email API dispatch.',
+        };
+      }
+      if (resp.status === 403) {
+        return {
+          id: 'mailersend',
+          label: meta.label,
+          configured: true,
+          ok: true,
+          httpStatus: resp.status,
+          dailyLimit: meta.dailyLimit,
+          summary: 'Connected · Email-only token',
+          detail: 'Token is valid for api.mailersend.com/v1/email (quota endpoint scope restricted).',
+        };
+      }
+      return {
+        id: 'mailersend',
+        label: meta.label,
+        configured: true,
+        ok: false,
+        httpStatus: resp.status,
+        dailyLimit: meta.dailyLimit,
+        summary: resp.status === 401 ? 'Unauthorized (HTTP 401)' : `Rejected (HTTP ${resp.status})`,
+        detail: extractApiErrorMessage(raw, 'Verify MAILERSEND_API_KEY in MailerSend -> API tokens.'),
+      };
+    } catch (err) {
+      return {
+        id: 'mailersend',
+        label: meta.label,
+        configured: true,
+        ok: false,
+        dailyLimit: meta.dailyLimit,
+        summary: 'Network check failed',
+        detail: err instanceof Error ? err.message : 'Unable to reach api.mailersend.com',
+      };
+    }
+  };
+
+  const checkMailtrap = async (): Promise<EmailProviderDiagnosticItem> => {
+    const meta = EMAIL_PROVIDER_META.mailtrap;
+    if (!creds.mailtrapApiKey) {
+      return {
+        id: 'mailtrap',
+        label: meta.label,
+        configured: false,
+        ok: false,
+        dailyLimit: meta.dailyLimit,
+        summary: 'Missing MAILTRAP_API_KEY',
+        detail: 'Add MAILTRAP_API_KEY to activate Mailtrap Email Sending (+150/day free).',
+      };
+    }
+    try {
+      const resp = await fetch('https://mailtrap.io/api/accounts', {
+        method: 'GET',
+        headers: {
+          'Api-Token': creds.mailtrapApiKey,
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(7000),
+      });
+      const raw = await resp.text().catch(() => '');
+      if (resp.ok) {
+        const list = (() => {
+          try {
+            return JSON.parse(raw) as Array<{ name?: string }>;
+          } catch {
+            return [];
+          }
+        })();
+        const firstAcc = Array.isArray(list) ? list[0]?.name : undefined;
+        return {
+          id: 'mailtrap',
+          label: meta.label,
+          configured: true,
+          ok: true,
+          httpStatus: resp.status,
+          dailyLimit: meta.dailyLimit,
+          summary: firstAcc ? `Connected · ${firstAcc}` : 'Connected · Token active',
+          detail: 'Ready for live Mailtrap Email Sending API dispatch.',
+        };
+      }
+      if (resp.status === 403) {
+        return {
+          id: 'mailtrap',
+          label: meta.label,
+          configured: true,
+          ok: true,
+          httpStatus: resp.status,
+          dailyLimit: meta.dailyLimit,
+          summary: 'Connected · Sending-only token',
+          detail: 'Token is valid for send.api.mailtrap.io (account list scope restricted).',
+        };
+      }
+      return {
+        id: 'mailtrap',
+        label: meta.label,
+        configured: true,
+        ok: false,
+        httpStatus: resp.status,
+        dailyLimit: meta.dailyLimit,
+        summary: resp.status === 401 ? 'Unauthorized (HTTP 401)' : `Rejected (HTTP ${resp.status})`,
+        detail: extractApiErrorMessage(raw, 'Verify MAILTRAP_API_KEY in Mailtrap -> Sending Domains -> Integration.'),
+      };
+    } catch (err) {
+      return {
+        id: 'mailtrap',
+        label: meta.label,
+        configured: true,
+        ok: false,
+        dailyLimit: meta.dailyLimit,
+        summary: 'Network check failed',
+        detail: err instanceof Error ? err.message : 'Unable to reach mailtrap.io',
+      };
+    }
+  };
+
+  const checkMailgun = async (): Promise<EmailProviderDiagnosticItem> => {
+    const meta = EMAIL_PROVIDER_META.mailgun;
+    if (!creds.mailgunApiKey) {
+      return {
+        id: 'mailgun',
+        label: meta.label,
+        configured: false,
+        ok: false,
+        dailyLimit: meta.dailyLimit,
+        summary: 'Missing MAILGUN_API_KEY',
+        detail: 'Add MAILGUN_API_KEY (plus optional MAILGUN_DOMAIN & MAILGUN_REGION) for +100/day free.',
+      };
+    }
+    const baseUrl =
+      creds.mailgunRegion === 'eu' ? 'https://api.eu.mailgun.net' : 'https://api.mailgun.net';
+    try {
+      const resp = await fetch(
+        `${baseUrl}/v3/domains/${encodeURIComponent(creds.mailgunDomain)}`,
+        {
+          method: 'GET',
+          headers: {
+            Authorization: `Basic ${btoa(`api:${creds.mailgunApiKey}`)}`,
+            Accept: 'application/json',
+          },
+          signal: AbortSignal.timeout(7000),
+        }
+      );
+      const raw = await resp.text().catch(() => '');
+      if (resp.ok) {
+        const json = (() => {
+          try {
+            return JSON.parse(raw) as { domain?: { name?: string; state?: string } };
+          } catch {
+            return {};
+          }
+        })();
+        const state = json.domain?.state || 'active';
+        return {
+          id: 'mailgun',
+          label: meta.label,
+          configured: true,
+          ok: true,
+          httpStatus: resp.status,
+          dailyLimit: meta.dailyLimit,
+          summary: `Connected · ${creds.mailgunDomain} (${state})`,
+          detail: `Region: ${creds.mailgunRegion.toUpperCase()} · Batched recipient-variables enabled.`,
+        };
+      }
+      if (resp.status === 404) {
+        return {
+          id: 'mailgun',
+          label: meta.label,
+          configured: true,
+          ok: false,
+          httpStatus: 404,
+          dailyLimit: meta.dailyLimit,
+          summary: `Domain not found (${creds.mailgunDomain})`,
+          detail: `Verify MAILGUN_DOMAIN and MAILGUN_REGION (${creds.mailgunRegion.toUpperCase()}) in Cloudflare Pages.`,
+        };
+      }
+      return {
+        id: 'mailgun',
+        label: meta.label,
+        configured: true,
+        ok: false,
+        httpStatus: resp.status,
+        dailyLimit: meta.dailyLimit,
+        summary: resp.status === 401 ? 'Unauthorized (HTTP 401)' : `Rejected (HTTP ${resp.status})`,
+        detail: extractApiErrorMessage(raw, 'Verify MAILGUN_API_KEY and MAILGUN_REGION (us or eu).'),
+      };
+    } catch (err) {
+      return {
+        id: 'mailgun',
+        label: meta.label,
+        configured: true,
+        ok: false,
+        dailyLimit: meta.dailyLimit,
+        summary: 'Network check failed',
+        detail: err instanceof Error ? err.message : `Unable to reach ${baseUrl}`,
+      };
+    }
+  };
+
+  return Promise.all([
+    checkResend(),
+    checkBrevo(),
+    checkSendPulse(),
+    checkMailerSend(),
+    checkMailtrap(),
+    checkMailgun(),
+  ]);
 }
 
 interface PreparedRecipientMessage {
@@ -807,7 +1079,10 @@ export const EMAIL_PROVIDER_MIN_DELAY_MS: Record<EmailProviderId, number> = {
   // Resend enforces 2 requests/sec on standard plans; 600ms keeps sequential chunks safely under limit
   resend: 600,
   brevo: 180,
-  mailjet: 180,
+  sendpulse: 160,
+  mailersend: 200,
+  mailtrap: 180,
+  mailgun: 150,
 };
 
 function resolveProviderChunkDelayMs(provider: EmailProviderId, requestedDelayMs: number): number {
@@ -900,8 +1175,7 @@ export function addSentLogsToQuotaStatus(
   for (const log of logs) {
     if (log.status !== 'sent' && log.status !== 'delivered') continue;
     const rawProv = String(log.provider ?? 'resend').toLowerCase();
-    const prov: EmailProviderId =
-      rawProv === 'brevo' || rawProv === 'mailjet' ? rawProv : 'resend';
+    const prov: EmailProviderId = isEmailProviderId(rawProv) ? rawProv : 'resend';
     addedByProvider[prov] = (addedByProvider[prov] ?? 0) + 1;
   }
 
@@ -918,8 +1192,11 @@ export function addSentLogsToQuotaStatus(
   const envFlags: EmailProviderConfigMap = {
     resendApiKey: quotaStatus.providers?.resend?.configured ? 'configured' : '',
     brevoApiKey: quotaStatus.providers?.brevo?.configured ? 'configured' : '',
-    mailjetApiKey: quotaStatus.providers?.mailjet?.configured ? 'configured' : '',
-    mailjetSecretKey: quotaStatus.providers?.mailjet?.configured ? 'configured' : '',
+    sendpulseClientId: quotaStatus.providers?.sendpulse?.configured ? 'configured' : '',
+    sendpulseClientSecret: quotaStatus.providers?.sendpulse?.configured ? 'configured' : '',
+    mailersendApiKey: quotaStatus.providers?.mailersend?.configured ? 'configured' : '',
+    mailtrapApiKey: quotaStatus.providers?.mailtrap?.configured ? 'configured' : '',
+    mailgunApiKey: quotaStatus.providers?.mailgun?.configured ? 'configured' : '',
   };
   return buildMultiProviderQuotaStatus(
     nextSentCounts,
@@ -1433,208 +1710,180 @@ async function dispatchBrevoMessages(
   };
 }
 
-async function dispatchMailjetMessages(
-  apiKey: string,
-  secretKey: string,
+function utf8ToBase64(input: string): string {
+  const bytes = new TextEncoder().encode(input);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary);
+}
+
+const sendPulseTokenCache = new Map<string, { token: string; expiresAtMs: number }>();
+
+async function fetchSendPulseAccessToken(
+  clientId: string,
+  clientSecret: string,
+  forceRefresh = false
+): Promise<{ ok: boolean; token?: string; status?: number; error?: string }> {
+  const cacheKey = `${clientId}:${clientSecret.slice(0, 6)}`;
+  const now = Date.now();
+  const cached = sendPulseTokenCache.get(cacheKey);
+  if (!forceRefresh && cached && cached.expiresAtMs > now + 60_000) {
+    return { ok: true, token: cached.token };
+  }
+  const resp = await fetch('https://api.sendpulse.com/oauth/access_token', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify({
+      grant_type: 'client_credentials',
+      client_id: clientId,
+      client_secret: clientSecret,
+    }),
+    signal: AbortSignal.timeout(10000),
+  });
+  const raw = await resp.text().catch(() => '');
+  if (!resp.ok) {
+    return {
+      ok: false,
+      status: resp.status,
+      error: extractApiErrorMessage(raw, `SendPulse OAuth HTTP ${resp.status}`),
+    };
+  }
+  const json = (() => {
+    try {
+      return JSON.parse(raw) as { access_token?: string; expires_in?: number };
+    } catch {
+      return {};
+    }
+  })();
+  if (!json.access_token) {
+    return { ok: false, status: resp.status, error: 'SendPulse returned no access_token.' };
+  }
+  const ttlMs = Math.max(300, Number(json.expires_in ?? 3600) - 300) * 1000;
+  sendPulseTokenCache.set(cacheKey, { token: json.access_token, expiresAtMs: now + ttlMs });
+  return { ok: true, token: json.access_token };
+}
+
+async function runBoundedIndividualDispatch(
+  provider: EmailProviderId,
+  providerLabel: string,
+  dailyLimitLabel: string,
   messages: PreparedRecipientMessage[],
-  options: { campaignId: string; waveTag?: string; delayMs: number }
+  options: { campaignId: string; waveTag?: string; delayMs: number; concurrency?: number },
+  sendOne: (
+    item: PreparedRecipientMessage
+  ) => Promise<{
+    resp: Response | null;
+    rawText: string;
+    isDailyQuota: boolean;
+    errorMessage: string;
+  }>,
+  extractMessageId: (json: Record<string, unknown>, resp?: Response) => string
 ): Promise<ProviderBatchDispatchResult> {
   let sentCount = 0;
   let failedCount = 0;
   let dailyQuotaExceeded = false;
   let authFailed = false;
   let providerUnavailable = false;
+  let haltRemaining = false;
   const errors: string[] = [];
-  const logs: MultiProviderSendLogItem[] = [];
-  let activeBasicAuth = `Basic ${btoa(`${apiKey}:${secretKey}`)}`;
-  let triedSwappedAuth = false;
-  const canTrySwappedAuth =
-    apiKey !== secretKey && apiKey.length >= 24 && secretKey.length >= 24;
-  const chunkDelayMs = resolveProviderChunkDelayMs('mailjet', options.delayMs);
-  const mailjetQuotaMatcher = (status: number, bodyText: string) =>
-    status === 402 ||
-    (status === 429 && bodyText.toLowerCase().includes('daily'));
+  const logsByIndex: Array<MultiProviderSendLogItem | undefined> = new Array(messages.length);
+  const concurrency = Math.max(1, Math.min(5, options.concurrency ?? 5));
+  const chunkDelayMs = resolveProviderChunkDelayMs(provider, options.delayMs);
 
-  try {
-    // Mailjet v3.1 supports up to 50 personalized messages per HTTP request
-    for (let i = 0; i < messages.length; i += 50) {
-      if (i > 0) {
-        await sleepWithJitter(chunkDelayMs, 50);
-      }
-      const chunk = messages.slice(i, i + 50);
-      const sendChunkPayload = JSON.stringify({
-        Messages: chunk.map((m) => ({
-          From: {
-            Email: m.fromEmail,
-            Name: m.fromName,
-          },
-          ReplyTo: {
-            Email: m.replyTo,
-          },
-          To: [
-            {
-              Email: m.recipient.email,
-              ...(m.recipient.name ? { Name: m.recipient.name } : {}),
-            },
-          ],
-          Subject: m.resendPayload.subject,
-          TextPart: m.resendPayload.text,
-          HTMLPart: m.resendPayload.html,
-          Headers: {
-            'List-Unsubscribe': `<${m.unsubUrl}>`,
-            'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
-          },
-        })),
-      });
-
-      const runMailjetFetch = (authHeader: string) =>
-        fetchWithRateLimitRetry(
-          () =>
-            fetch('https://api.mailjet.com/v3.1/send', {
-              method: 'POST',
-              headers: {
-                Authorization: authHeader,
-                'Content-Type': 'application/json',
-              },
-              body: sendChunkPayload,
-              signal: AbortSignal.timeout(20000),
-            }),
-          {
-            providerLabel: 'Mailjet',
-            maxRetries: 2,
-            baseDelayMs: 650,
-            extraQuotaMatcher: mailjetQuotaMatcher,
-          }
-        );
-
-      let attemptRes = await runMailjetFetch(activeBasicAuth);
-      // Auto-recover on the first chunk if MAILJET_API_KEY and MAILJET_SECRET_KEY were swapped
-      if (attemptRes.resp?.status === 401 && !triedSwappedAuth && canTrySwappedAuth) {
-        triedSwappedAuth = true;
-        const swappedHeader = `Basic ${btoa(`${secretKey}:${apiKey}`)}`;
-        const swappedAttempt = await runMailjetFetch(swappedHeader);
-        if (swappedAttempt.resp?.ok) {
-          activeBasicAuth = swappedHeader;
-          attemptRes = swappedAttempt;
-        }
-      }
-
-      if (attemptRes.resp?.ok) {
-        const json = (await attemptRes.resp.json().catch(() => ({}))) as {
-          Messages?: Array<{
-            Status?: string;
-            To?: Array<{ MessageID?: string | number; MessageUUID?: string }>;
-            Errors?: Array<{ ErrorMessage?: string; ErrorCode?: string }>;
-          }>;
-        };
-        if (Array.isArray(json.Messages)) {
-          chunk.forEach((m, idx) => {
-            const entry = json.Messages?.[idx];
-            if (entry && String(entry.Status ?? '').toLowerCase() === 'success') {
-              sentCount += 1;
-              const msgId = String(
-                entry.To?.[0]?.MessageUUID ?? entry.To?.[0]?.MessageID ?? ''
-              );
-              logs.push({
-                campaignId: options.campaignId,
-                subscriberId: m.recipient.id,
-                recipientEmail: m.recipient.email,
-                resendMessageId: msgId,
-                provider: 'mailjet',
-                status: 'sent',
-                waveTag: m.recipient.waveTag || options.waveTag || '',
-              });
-            } else {
-              failedCount += 1;
-              const msgErr =
-                entry?.Errors?.[0]?.ErrorMessage ||
-                entry?.Errors?.[0]?.ErrorCode ||
-                'Mailjet rejected message';
-              if (isQuotaErrorText(200, msgErr)) {
-                dailyQuotaExceeded = true;
-              }
-              if (!errors.includes(`Mailjet: ${msgErr}`)) errors.push(`Mailjet: ${msgErr}`);
-              logs.push({
-                campaignId: options.campaignId,
-                subscriberId: m.recipient.id,
-                recipientEmail: m.recipient.email,
-                resendMessageId: '',
-                provider: 'mailjet',
-                status: 'failed',
-                waveTag: m.recipient.waveTag || options.waveTag || '',
-              });
-            }
-          });
-          if (dailyQuotaExceeded) {
-            const afterRemaining = messages.slice(i + 50);
-            if (afterRemaining.length > 0) {
-              failedCount += afterRemaining.length;
-              afterRemaining.forEach((m) => {
-                logs.push({
-                  campaignId: options.campaignId,
-                  subscriberId: m.recipient.id,
-                  recipientEmail: m.recipient.email,
-                  resendMessageId: '',
-                  provider: 'mailjet',
-                  status: 'failed',
-                  waveTag: m.recipient.waveTag || options.waveTag || '',
-                });
-              });
-            }
-            break;
-          }
-          continue;
-        }
-      }
-
-      const status = attemptRes.resp?.status ?? 0;
-      const isAuth = status === 401 || status === 403;
-      if (attemptRes.isDailyQuota || isAuth) {
-        if (attemptRes.isDailyQuota) {
-          dailyQuotaExceeded = true;
-          errors.push('Mailjet daily quota (200/day) reached.');
-        } else {
-          authFailed = true;
-          errors.push(
-            `Mailjet HTTP ${status}: API key authentication failed (verify MAILJET_API_KEY & MAILJET_SECRET_KEY).`
-          );
-        }
-        const remaining = messages.slice(i);
-        failedCount += remaining.length;
-        remaining.forEach((m) => {
-          logs.push({
-            campaignId: options.campaignId,
-            subscriberId: m.recipient.id,
-            recipientEmail: m.recipient.email,
-            resendMessageId: '',
-            provider: 'mailjet',
-            status: 'failed',
-            waveTag: m.recipient.waveTag || options.waveTag || '',
-          });
-        });
-        break;
-      }
-
-      if (!attemptRes.resp || status >= 500) providerUnavailable = true;
-      failedCount += chunk.length;
-      const statusLabel = attemptRes.resp ? `HTTP ${attemptRes.resp.status}: ` : '';
-      errors.push(`Mailjet ${statusLabel}${attemptRes.errorMessage}`);
-      chunk.forEach((m) => {
-        logs.push({
+  for (let i = 0; i < messages.length; ) {
+    if (haltRemaining) {
+      for (let j = i; j < messages.length; j++) {
+        const m = messages[j];
+        failedCount += 1;
+        logsByIndex[j] = {
           campaignId: options.campaignId,
           subscriberId: m.recipient.id,
           recipientEmail: m.recipient.email,
           resendMessageId: '',
-          provider: 'mailjet',
+          provider,
           status: 'failed',
           waveTag: m.recipient.waveTag || options.waveTag || '',
-        });
-      });
+        };
+      }
+      break;
     }
-  } catch (err) {
-    providerUnavailable = true;
-    failedCount = messages.length - sentCount;
-    errors.push(err instanceof Error ? err.message : 'Network error contacting Mailjet.');
+    if (i > 0) {
+      await sleepWithJitter(chunkDelayMs, 50);
+    }
+    // Canary probe first message singly so HTTP 401/403/quota disables provider after 1 call
+    const stepSize = i === 0 ? 1 : concurrency;
+    const slice = messages.slice(i, i + stepSize);
+    const baseIndex = i;
+    i += slice.length;
+    await Promise.all(
+      slice.map(async (item, offset) => {
+        const idx = baseIndex + offset;
+        try {
+          const attemptRes = await sendOne(item);
+          if (attemptRes.resp?.ok) {
+            const json = (await attemptRes.resp.json().catch(() => ({}))) as Record<string, unknown>;
+            sentCount += 1;
+            logsByIndex[idx] = {
+              campaignId: options.campaignId,
+              subscriberId: item.recipient.id,
+              recipientEmail: item.recipient.email,
+              resendMessageId: extractMessageId(json, attemptRes.resp),
+              provider,
+              status: 'sent',
+              waveTag: item.recipient.waveTag || options.waveTag || '',
+            };
+          } else {
+            failedCount += 1;
+            const status = attemptRes.resp?.status ?? 0;
+            if (attemptRes.isDailyQuota) {
+              dailyQuotaExceeded = true;
+              haltRemaining = true;
+              const msg = `${providerLabel} daily quota (${dailyLimitLabel}) reached.`;
+              if (!errors.includes(msg)) errors.push(msg);
+            } else {
+              if (status === 401 || status === 403) {
+                authFailed = true;
+                haltRemaining = true;
+              } else if (!attemptRes.resp || status >= 500) {
+                providerUnavailable = true;
+              }
+              const statusLabel = attemptRes.resp ? `HTTP ${attemptRes.resp.status}: ` : '';
+              const msg = `${providerLabel} ${statusLabel}${attemptRes.errorMessage}`;
+              if (!errors.includes(msg)) errors.push(msg);
+            }
+            logsByIndex[idx] = {
+              campaignId: options.campaignId,
+              subscriberId: item.recipient.id,
+              recipientEmail: item.recipient.email,
+              resendMessageId: '',
+              provider,
+              status: 'failed',
+              waveTag: item.recipient.waveTag || options.waveTag || '',
+            };
+          }
+        } catch (err) {
+          failedCount += 1;
+          providerUnavailable = true;
+          const msg =
+            err instanceof Error ? err.message : `Network error contacting ${providerLabel}.`;
+          if (!errors.includes(msg)) errors.push(msg);
+          logsByIndex[idx] = {
+            campaignId: options.campaignId,
+            subscriberId: item.recipient.id,
+            recipientEmail: item.recipient.email,
+            resendMessageId: '',
+            provider,
+            status: 'failed',
+            waveTag: item.recipient.waveTag || options.waveTag || '',
+          };
+        }
+      })
+    );
   }
 
   return {
@@ -1644,10 +1893,438 @@ async function dispatchMailjetMessages(
     authFailed,
     providerUnavailable,
     errors,
-    logs,
-    providersUsed: sentCount > 0 ? ['mailjet'] : [],
-    providerCounts: sentCount > 0 ? { mailjet: sentCount } : {},
+    logs: logsByIndex.filter((l): l is MultiProviderSendLogItem => Boolean(l)),
+    providersUsed: sentCount > 0 ? [provider] : [],
+    providerCounts: sentCount > 0 ? { [provider]: sentCount } : {},
   };
+}
+
+async function dispatchSendPulseMessages(
+  clientId: string,
+  clientSecret: string,
+  messages: PreparedRecipientMessage[],
+  options: { campaignId: string; waveTag?: string; delayMs: number }
+): Promise<ProviderBatchDispatchResult> {
+  let tokenRes: { ok: boolean; token?: string; status?: number; error?: string };
+  try {
+    tokenRes = await fetchSendPulseAccessToken(clientId, clientSecret);
+  } catch (err) {
+    return {
+      sentCount: 0,
+      failedCount: messages.length,
+      providerUnavailable: true,
+      errors: [err instanceof Error ? err.message : 'Network error contacting SendPulse OAuth.'],
+      logs: messages.map((m) => ({
+        campaignId: options.campaignId,
+        subscriberId: m.recipient.id,
+        recipientEmail: m.recipient.email,
+        resendMessageId: '',
+        provider: 'sendpulse',
+        status: 'failed',
+        waveTag: m.recipient.waveTag || options.waveTag || '',
+      })),
+      providersUsed: [],
+    };
+  }
+  if (!tokenRes.ok || !tokenRes.token) {
+    return {
+      sentCount: 0,
+      failedCount: messages.length,
+      authFailed: tokenRes.status === 401 || tokenRes.status === 403,
+      providerUnavailable: !tokenRes.status || tokenRes.status >= 500,
+      errors: [`SendPulse OAuth failed: ${tokenRes.error || 'Verify client ID & secret.'}`],
+      logs: messages.map((m) => ({
+        campaignId: options.campaignId,
+        subscriberId: m.recipient.id,
+        recipientEmail: m.recipient.email,
+        resendMessageId: '',
+        provider: 'sendpulse',
+        status: 'failed',
+        waveTag: m.recipient.waveTag || options.waveTag || '',
+      })),
+      providersUsed: [],
+    };
+  }
+
+  const accessToken = tokenRes.token;
+  return runBoundedIndividualDispatch(
+    'sendpulse',
+    'SendPulse',
+    '400/day',
+    messages,
+    { ...options, concurrency: 5 },
+    (item) =>
+      fetchWithRateLimitRetry(
+        () =>
+          fetch('https://api.sendpulse.com/smtp/emails', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${accessToken}`,
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+            },
+            body: JSON.stringify({
+              email: {
+                html: utf8ToBase64(item.resendPayload.html),
+                text: item.resendPayload.text,
+                subject: item.resendPayload.subject,
+                from: { name: item.fromName, email: item.fromEmail },
+                to: [
+                  {
+                    email: item.recipient.email,
+                    ...(item.recipient.name ? { name: item.recipient.name } : {}),
+                  },
+                ],
+                headers: {
+                  'Reply-To': item.replyTo,
+                  'List-Unsubscribe': `<${item.unsubUrl}>`,
+                  'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
+                },
+              },
+            }),
+            signal: AbortSignal.timeout(15000),
+          }),
+        { providerLabel: 'SendPulse', maxRetries: 2, baseDelayMs: 600 }
+      ),
+    (json) => String(json.id ?? '')
+  );
+}
+
+async function dispatchMailerSendMessages(
+  apiKey: string,
+  messages: PreparedRecipientMessage[],
+  options: { campaignId: string; waveTag?: string; delayMs: number }
+): Promise<ProviderBatchDispatchResult> {
+  return runBoundedIndividualDispatch(
+    'mailersend',
+    'MailerSend',
+    '100/day',
+    messages,
+    { ...options, concurrency: 5 },
+    (item) =>
+      fetchWithRateLimitRetry(
+        () =>
+          fetch('https://api.mailersend.com/v1/email', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${apiKey}`,
+              'Content-Type': 'application/json',
+              'X-Requested-With': 'XMLHttpRequest',
+              Accept: 'application/json',
+            },
+            body: JSON.stringify({
+              from: { email: item.fromEmail, name: item.fromName },
+              reply_to: { email: item.replyTo },
+              to: [
+                {
+                  email: item.recipient.email,
+                  ...(item.recipient.name ? { name: item.recipient.name } : {}),
+                },
+              ],
+              subject: item.resendPayload.subject,
+              html: item.resendPayload.html,
+              text: item.resendPayload.text,
+              headers: [
+                { name: 'List-Unsubscribe', value: `<${item.unsubUrl}>` },
+                { name: 'List-Unsubscribe-Post', value: 'List-Unsubscribe=One-Click' },
+              ],
+            }),
+            signal: AbortSignal.timeout(15000),
+          }),
+        {
+          providerLabel: 'MailerSend',
+          maxRetries: 2,
+          baseDelayMs: 650,
+          extraQuotaMatcher: (status, body) =>
+            status === 422 && body.toLowerCase().includes('limit'),
+        }
+      ),
+    (json, resp) =>
+      String(
+        resp?.headers?.get('x-message-id') ??
+          json.message_id ??
+          json.id ??
+          ''
+      )
+  );
+}
+
+async function dispatchMailtrapMessages(
+  apiKey: string,
+  messages: PreparedRecipientMessage[],
+  options: { campaignId: string; waveTag?: string; delayMs: number }
+): Promise<ProviderBatchDispatchResult> {
+  return runBoundedIndividualDispatch(
+    'mailtrap',
+    'Mailtrap',
+    '150/day',
+    messages,
+    { ...options, concurrency: 5 },
+    (item) =>
+      fetchWithRateLimitRetry(
+        () =>
+          fetch('https://send.api.mailtrap.io/api/send', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${apiKey}`,
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+            },
+            body: JSON.stringify({
+              from: { email: item.fromEmail, name: item.fromName },
+              reply_to: { email: item.replyTo },
+              to: [
+                {
+                  email: item.recipient.email,
+                  ...(item.recipient.name ? { name: item.recipient.name } : {}),
+                },
+              ],
+              subject: item.resendPayload.subject,
+              html: item.resendPayload.html,
+              text: item.resendPayload.text,
+              headers: {
+                'List-Unsubscribe': `<${item.unsubUrl}>`,
+                'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
+              },
+            }),
+            signal: AbortSignal.timeout(15000),
+          }),
+        { providerLabel: 'Mailtrap', maxRetries: 2, baseDelayMs: 600 }
+      ),
+    (json) => {
+      const ids = Array.isArray(json.message_ids) ? (json.message_ids as string[]) : [];
+      return String(ids[0] ?? '');
+    }
+  );
+}
+
+function extractUnsubToken(unsubUrl: string): string {
+  try {
+    const parsed = new URL(unsubUrl);
+    return parsed.searchParams.get('token') || '';
+  } catch {
+    return '';
+  }
+}
+
+async function dispatchMailgunMessages(
+  apiKey: string,
+  domain: string,
+  region: 'us' | 'eu',
+  messages: PreparedRecipientMessage[],
+  options: { campaignId: string; waveTag?: string; delayMs: number }
+): Promise<ProviderBatchDispatchResult> {
+  const baseUrl = region === 'eu' ? 'https://api.eu.mailgun.net' : 'https://api.mailgun.net';
+  const authHeader = `Basic ${btoa(`api:${apiKey}`)}`;
+  const endpoint = `${baseUrl}/v3/${encodeURIComponent(domain)}/messages`;
+
+  // Attempt single-request batched send via Mailgun recipient-variables (up to 50 recipients/request)
+  // This keeps Cloudflare Workers subrequest usage tiny!
+  const first = messages[0];
+  const canBatchCheck = (chunk: PreparedRecipientMessage[]) => {
+    if (chunk.length <= 1) return false;
+    const baseUnsub = chunk[0].unsubUrl;
+    const baseHtml = chunk[0].resendPayload.html.split(baseUnsub).join('__UNSUB_PLACEHOLDER__');
+    const baseText = chunk[0].resendPayload.text.split(baseUnsub).join('__UNSUB_PLACEHOLDER__');
+    const baseSubj = chunk[0].resendPayload.subject;
+    return chunk.every((m) => {
+      if (!extractUnsubToken(m.unsubUrl)) return false;
+      return (
+        m.resendPayload.subject === baseSubj &&
+        m.resendPayload.html.split(m.unsubUrl).join('__UNSUB_PLACEHOLDER__') === baseHtml &&
+        m.resendPayload.text.split(m.unsubUrl).join('__UNSUB_PLACEHOLDER__') === baseText
+      );
+    });
+  };
+
+  if (canBatchCheck(messages.slice(0, 50))) {
+    let sentCount = 0;
+    let failedCount = 0;
+    let dailyQuotaExceeded = false;
+    let authFailed = false;
+    let providerUnavailable = false;
+    const errors: string[] = [];
+    const logs: MultiProviderSendLogItem[] = [];
+
+    for (let i = 0; i < messages.length; i += 50) {
+      if (i > 0) await sleepWithJitter(resolveProviderChunkDelayMs('mailgun', options.delayMs), 40);
+      const chunk = messages.slice(i, i + 50);
+      if (!canBatchCheck(chunk)) {
+        const sub = await dispatchMailgunIndividual(
+          endpoint,
+          authHeader,
+          chunk,
+          options
+        );
+        sentCount += sub.sentCount;
+        failedCount += sub.failedCount;
+        if (sub.dailyQuotaExceeded) dailyQuotaExceeded = true;
+        if (sub.authFailed) authFailed = true;
+        if (sub.providerUnavailable) providerUnavailable = true;
+        errors.push(...sub.errors);
+        logs.push(...sub.logs);
+        if (dailyQuotaExceeded || authFailed) {
+          const rest = messages.slice(i + 50);
+          failedCount += rest.length;
+          rest.forEach((m) =>
+            logs.push({
+              campaignId: options.campaignId,
+              subscriberId: m.recipient.id,
+              recipientEmail: m.recipient.email,
+              resendMessageId: '',
+              provider: 'mailgun',
+              status: 'failed',
+              waveTag: m.recipient.waveTag || options.waveTag || '',
+            })
+          );
+          break;
+        }
+        continue;
+      }
+
+      const recipientVars: Record<string, { unsub_token: string }> = {};
+      chunk.forEach((m) => {
+        recipientVars[m.recipient.email] = { unsub_token: extractUnsubToken(m.unsubUrl) };
+      });
+      const templateUrl = `${CANONICAL_SITE_URL}/unsubscribe?token=%recipient.unsub_token%`;
+      const form = new URLSearchParams();
+      form.set('from', `${first.fromName} <${first.fromEmail}>`);
+      form.set('h:Reply-To', first.replyTo);
+      chunk.forEach((m) => form.append('to', m.recipient.email));
+      form.set('subject', chunk[0].resendPayload.subject);
+      form.set('html', chunk[0].resendPayload.html.split(chunk[0].unsubUrl).join(templateUrl));
+      form.set('text', chunk[0].resendPayload.text.split(chunk[0].unsubUrl).join(templateUrl));
+      form.set('h:List-Unsubscribe', `<${templateUrl}>`);
+      form.set('h:List-Unsubscribe-Post', 'List-Unsubscribe=One-Click');
+      form.set('recipient-variables', JSON.stringify(recipientVars));
+
+      const attemptRes = await fetchWithRateLimitRetry(
+        () =>
+          fetch(endpoint, {
+            method: 'POST',
+            headers: {
+              Authorization: authHeader,
+              'Content-Type': 'application/x-www-form-urlencoded',
+              Accept: 'application/json',
+            },
+            body: form.toString(),
+            signal: AbortSignal.timeout(20000),
+          }),
+        { providerLabel: 'Mailgun', maxRetries: 2, baseDelayMs: 650 }
+      );
+
+      if (attemptRes.resp?.ok) {
+        const json = (await attemptRes.resp.json().catch(() => ({}))) as { id?: string };
+        sentCount += chunk.length;
+        chunk.forEach((m) =>
+          logs.push({
+            campaignId: options.campaignId,
+            subscriberId: m.recipient.id,
+            recipientEmail: m.recipient.email,
+            resendMessageId: String(json.id ?? ''),
+            provider: 'mailgun',
+            status: 'sent',
+            waveTag: m.recipient.waveTag || options.waveTag || '',
+          })
+        );
+      } else {
+        const status = attemptRes.resp?.status ?? 0;
+        const isAuth = status === 401 || status === 403;
+        if (attemptRes.isDailyQuota || isAuth) {
+          if (attemptRes.isDailyQuota) {
+            dailyQuotaExceeded = true;
+            errors.push('Mailgun daily quota (100/day) reached.');
+          } else {
+            authFailed = true;
+            errors.push(`Mailgun HTTP ${status}: ${attemptRes.errorMessage}`);
+          }
+          const rest = messages.slice(i);
+          failedCount += rest.length;
+          rest.forEach((m) =>
+            logs.push({
+              campaignId: options.campaignId,
+              subscriberId: m.recipient.id,
+              recipientEmail: m.recipient.email,
+              resendMessageId: '',
+              provider: 'mailgun',
+              status: 'failed',
+              waveTag: m.recipient.waveTag || options.waveTag || '',
+            })
+          );
+          break;
+        }
+        if (!attemptRes.resp || status >= 500) providerUnavailable = true;
+        failedCount += chunk.length;
+        errors.push(`Mailgun batch HTTP ${status}: ${attemptRes.errorMessage}`);
+        chunk.forEach((m) =>
+          logs.push({
+            campaignId: options.campaignId,
+            subscriberId: m.recipient.id,
+            recipientEmail: m.recipient.email,
+            resendMessageId: '',
+            provider: 'mailgun',
+            status: 'failed',
+            waveTag: m.recipient.waveTag || options.waveTag || '',
+          })
+        );
+      }
+    }
+
+    return {
+      sentCount,
+      failedCount,
+      dailyQuotaExceeded,
+      authFailed,
+      providerUnavailable,
+      errors,
+      logs,
+      providersUsed: sentCount > 0 ? ['mailgun'] : [],
+      providerCounts: sentCount > 0 ? { mailgun: sentCount } : {},
+    };
+  }
+
+  return dispatchMailgunIndividual(endpoint, authHeader, messages, options);
+}
+
+async function dispatchMailgunIndividual(
+  endpoint: string,
+  authHeader: string,
+  messages: PreparedRecipientMessage[],
+  options: { campaignId: string; waveTag?: string; delayMs: number }
+): Promise<ProviderBatchDispatchResult> {
+  return runBoundedIndividualDispatch(
+    'mailgun',
+    'Mailgun',
+    '100/day',
+    messages,
+    { ...options, concurrency: 5 },
+    (item) => {
+      const form = new URLSearchParams();
+      form.set('from', `${item.fromName} <${item.fromEmail}>`);
+      form.set('h:Reply-To', item.replyTo);
+      form.set('to', item.recipient.email);
+      form.set('subject', item.resendPayload.subject);
+      form.set('html', item.resendPayload.html);
+      form.set('text', item.resendPayload.text);
+      form.set('h:List-Unsubscribe', `<${item.unsubUrl}>`);
+      form.set('h:List-Unsubscribe-Post', 'List-Unsubscribe=One-Click');
+      return fetchWithRateLimitRetry(
+        () =>
+          fetch(endpoint, {
+            method: 'POST',
+            headers: {
+              Authorization: authHeader,
+              'Content-Type': 'application/x-www-form-urlencoded',
+              Accept: 'application/json',
+            },
+            body: form.toString(),
+            signal: AbortSignal.timeout(15000),
+          }),
+        { providerLabel: 'Mailgun', maxRetries: 2, baseDelayMs: 600 }
+      );
+    },
+    (json) => String(json.id ?? '')
+  );
 }
 
 async function runSingleProviderDispatch(
@@ -1657,18 +2334,36 @@ async function runSingleProviderDispatch(
   options: { campaignId: string; waveTag?: string; delayMs: number }
 ): Promise<ProviderBatchDispatchResult> {
   const creds = normalizeProviderCredentials(env);
-  if (provider === 'resend') {
-    return dispatchResendMessages(creds.resendApiKey, messages, options);
+  switch (provider) {
+    case 'resend':
+      return dispatchResendMessages(creds.resendApiKey, messages, options);
+    case 'brevo':
+      return dispatchBrevoMessages(creds.brevoApiKey, messages, options);
+    case 'sendpulse':
+      return dispatchSendPulseMessages(
+        creds.sendpulseClientId,
+        creds.sendpulseClientSecret,
+        messages,
+        options
+      );
+    case 'mailersend':
+      return dispatchMailerSendMessages(creds.mailersendApiKey, messages, options);
+    case 'mailtrap':
+      return dispatchMailtrapMessages(creds.mailtrapApiKey, messages, options);
+    case 'mailgun':
+      return dispatchMailgunMessages(
+        creds.mailgunApiKey,
+        creds.mailgunDomain,
+        creds.mailgunRegion,
+        messages,
+        options
+      );
   }
-  if (provider === 'brevo') {
-    return dispatchBrevoMessages(creds.brevoApiKey, messages, options);
-  }
-  return dispatchMailjetMessages(creds.mailjetApiKey, creds.mailjetSecretKey, messages, options);
 }
 
 /**
- * Dispatches emails across configured providers (Resend -> Brevo -> Mailjet) with
- * automatic daily-quota overflow, plus fallback whenever a provider returns HTTP 429 quota exceeded.
+ * Dispatches emails across up to 6 configured HTTPS-API mailers (1,150/day free tiers)
+ * with automatic daily-quota overflow and seamless failover on HTTP 401/429/5xx.
  */
 export async function dispatchWithProviderOverflow(options: {
   env: EmailProviderConfigMap;
@@ -1710,7 +2405,7 @@ export async function dispatchWithProviderOverflow(options: {
       failedCount: options.recipients.length,
       dailyQuotaExceeded: false,
       errors: [
-        'No email provider API key is configured. Set RESEND_API_KEY (and optionally BREVO_API_KEY / MAILJET_API_KEY + MAILJET_SECRET_KEY) in environment variables.',
+        'No email provider API key is configured. Set RESEND_API_KEY, BREVO_API_KEY, SENDPULSE_CLIENT_ID + SENDPULSE_CLIENT_SECRET, MAILERSEND_API_KEY, MAILTRAP_API_KEY, or MAILGUN_API_KEY in environment variables.',
       ],
       logs: [],
       providersUsed: [],
@@ -1853,7 +2548,7 @@ export async function dispatchWithProviderOverflow(options: {
     }
   };
 
-  // Phase 1: Dedicated primaryProvider (e.g. Wave 1 -> Resend, Wave 2 -> Mailjet, Wave 3 -> Brevo) OR proportional parallel split
+  // Phase 1: Dedicated primaryProvider (wave rotation) OR proportional parallel split
   const dedicatedPrimary =
     options.primaryProvider && configured.includes(options.primaryProvider)
       ? options.primaryProvider
@@ -1883,7 +2578,7 @@ export async function dispatchWithProviderOverflow(options: {
     }
   }
 
-  // Phase 2: Fast failover recovery across remaining healthy providers (handles Mailjet 401, mid-batch 429, or 5xx seamlessly)
+  // Phase 2: Fast failover recovery across remaining healthy providers (handles 401, mid-batch 429, or 5xx seamlessly)
   for (let round = 0; round < configured.length && pendingQueue.length > 0; round++) {
     const healthyRemaining: Partial<Record<EmailProviderId, number>> = {};
     let healthyTotal = 0;
