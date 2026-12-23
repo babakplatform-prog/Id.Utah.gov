@@ -3058,13 +3058,23 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
 
   // POST /api/admin/newsletter/waves/auto-structure
   if (method === 'POST' && subPath === 'admin/newsletter/waves/auto-structure') {
+    const authCheck = await verifyAdminRequestD1(request, db, env, d1QuotaExceeded);
+    if (!authCheck.authorized) {
+      return jsonResponse({ error: 'Admin authentication required.' }, 401);
+    }
     const body = await readJsonBody(request);
+    const onlyUnassigned = Boolean(body.onlyUnassigned);
+    if (authCheck.user && authCheck.user.role === 'sender' && !onlyUnassigned) {
+      return jsonResponse(
+        { error: 'Only Admin or Owner accounts can re-split the entire contact list into groups.' },
+        403
+      );
+    }
     const strategy = body.strategy === 'fixed_size' ? 'fixed_size' : 'progressive_warmup';
     const rawFixed = body.fixedSize ?? body.fixedBatchSize;
     const fixedSize = rawFixed !== undefined ? Number(rawFixed) : 50;
     const recommendedIntervalMinutes =
       body.recommendedIntervalMinutes !== undefined ? Number(body.recommendedIntervalMinutes) : 45;
-    const onlyUnassigned = Boolean(body.onlyUnassigned);
     const replaceExistingWaveTags = body.replaceExistingWaveTags !== false;
 
     const result = await autoStructureEmailWavesD1(db, {

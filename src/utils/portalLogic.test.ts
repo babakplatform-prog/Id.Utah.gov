@@ -79,6 +79,15 @@ import {
   visitorAlertToLiveEvent,
 } from './adminNotifications';
 import {
+  estimateImportWrites,
+  estimateResetWrites,
+  estimateSendWrites,
+  estimateSplitWrites,
+  evaluateWriteGuardSummary,
+  getUtcResetInfo,
+  shouldRequireHeavyWriteConfirm,
+} from './writeQuotaGuard';
+import {
   buildFlaggedRecipientsCsv,
   checkEmailSyntax,
   evaluateRecipientsPreDispatch,
@@ -1868,6 +1877,40 @@ test('computeNextSetReminderState handles idle, cooling countdown, and ready-to-
   assert.equal(readyAfterFired.shouldFireAlert, false);
   assert.equal(formatPacingCountdown(45_000), '45s');
   assert.equal(formatPacingCountdown(125_000), '2m 05s');
+});
+
+test('writeQuotaGuard estimates writes, computes UTC reset countdown, and classifies thresholds accurately', () => {
+  assert.equal(estimateSplitWrites(10_000), 30_000);
+  assert.equal(estimateImportWrites(10_000), 40_000);
+  assert.equal(estimateResetWrites(10_000, 1_000), 32_000);
+  assert.equal(estimateSendWrites(50), 150);
+
+  const now = new Date('2026-12-23T18:30:00.000Z');
+  const reset = getUtcResetInfo(now);
+  assert.equal(reset.nextResetIso, '2026-12-24T00:00:00.000Z');
+  assert.equal(reset.resetCountdown, '5h 30m');
+
+  assert.equal(
+    evaluateWriteGuardSummary({ utcDate: '2026-12-23', estimatedRowsWritten: 10_000, events: [] }, false, now).severity,
+    'healthy'
+  );
+  assert.equal(
+    evaluateWriteGuardSummary({ utcDate: '2026-12-23', estimatedRowsWritten: 65_000, events: [] }, false, now).severity,
+    'warning'
+  );
+  assert.equal(
+    evaluateWriteGuardSummary({ utcDate: '2026-12-23', estimatedRowsWritten: 89_000, events: [] }, false, now).severity,
+    'critical'
+  );
+  assert.equal(
+    evaluateWriteGuardSummary({ utcDate: '2026-12-23', estimatedRowsWritten: 10_000, events: [] }, true, now).severity,
+    'exhausted'
+  );
+
+  assert.equal(shouldRequireHeavyWriteConfirm(150, 10_000, false), false);
+  assert.equal(shouldRequireHeavyWriteConfirm(30_000, 0, false), true);
+  assert.equal(shouldRequireHeavyWriteConfirm(500, 74_800, false), true);
+  assert.equal(shouldRequireHeavyWriteConfirm(100, 0, true), true);
 });
 
 

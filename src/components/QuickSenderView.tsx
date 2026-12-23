@@ -1557,10 +1557,15 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
 
           {confirmResplit && (
             <div className="rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 p-3 text-xs text-amber-900 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2">
-              <span>
-                Re-organize all {activeSubscriberCount.toLocaleString()} contacts into clean groups
-                while keeping everyone’s sent status?
-              </span>
+              <div className="space-y-0.5">
+                <div>
+                  Re-organize all {activeSubscriberCount.toLocaleString()} contacts into clean groups
+                  while keeping everyone’s sent status?
+                </div>
+                <div className="text-[11px] opacity-90">
+                  Tip: Only re-group once after adding new contacts—repeating this often uses extra daily capacity.
+                </div>
+              </div>
               <div className="flex items-center gap-2">
                 <button
                   type="button"

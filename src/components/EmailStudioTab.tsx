@@ -34,6 +34,7 @@ import {
 import { AnimatedCounter } from './AnimatedCounter';
 import { ConfettiBurst } from './ConfettiBurst';
 import { DailyQuotaMeter } from './DailyQuotaMeter';
+import { DatabaseWriteGuardCard } from './DatabaseWriteGuardCard';
 import { EmailPreviewModal } from './EmailPreviewModal';
 import { EmailWavePlanner } from './EmailWavePlanner';
 import { PreDispatchCheckPanel } from './PreDispatchCheckPanel';
@@ -96,6 +97,11 @@ import {
 } from '../utils/subscriberImport';
 import { apiUrl, readApiJson } from '../utils/apiClient';
 import { EMAIL_PROVIDER_META, EMAIL_PROVIDER_ORDER } from '../utils/emailProviders';
+import {
+  estimateImportWrites,
+  estimateResetWrites,
+  recordDailyWriteGuardEvent,
+} from '../utils/writeQuotaGuard';
 
 export type AbundantWorkspaceSection =
   | 'all'
@@ -297,6 +303,13 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
       if (!parsed.ok) {
         showStatusMessage(parsed.data.error || `Start Fresh failed (HTTP ${res.status}).`, 'error');
         return;
+      }
+      const estResetRows = estimateResetWrites(
+        subscriberCounts?.total ?? subscribers.length,
+        sendLogs.length
+      );
+      if (estResetRows > 0) {
+        recordDailyWriteGuardEvent('reset', 'Start Fresh audience reset', estResetRows);
       }
       setSubscribers([]);
       setEmailWaves(parsed.data.emailWaves ?? []);
@@ -1177,6 +1190,13 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
         rejectedRows: allRejected,
       };
       setImportSummary(summary);
+      if (summary.added > 0) {
+        recordDailyWriteGuardEvent(
+          'import',
+          `Imported ${summary.added.toLocaleString()} contacts`,
+          estimateImportWrites(summary.added)
+        );
+      }
       reportImportFeedback(
         `Import complete: ${summary.added} added, ${summary.skippedDuplicate} duplicates, ${summary.skippedSuppressed} suppressed preserved, ${summary.rejectedInvalid} invalid.`,
         summary.added > 0 ? 'success' : 'info'
@@ -1321,7 +1341,15 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
       if (Array.isArray(data.tagCounts)) setTagCounts?.(data.tagCounts);
       setDirReloadSeq((s) => s + 1);
       setImportUrl('');
-      reportImportFeedback(data.message || `Imported ${data.added ?? 0} subscribers.`, 'success');
+      const urlAdded = Number(data.added ?? 0);
+      if (urlAdded > 0) {
+        recordDailyWriteGuardEvent(
+          'import',
+          `Imported ${urlAdded.toLocaleString()} contacts (URL)`,
+          estimateImportWrites(urlAdded)
+        );
+      }
+      reportImportFeedback(data.message || `Imported ${urlAdded} subscribers.`, 'success');
     } catch (err) {
       reportImportFeedback(err instanceof Error ? err.message : 'Network error fetching subscriber URL.', 'error');
     } finally {
@@ -1349,6 +1377,14 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
       if (data.subscriberCounts) setSubscriberCounts?.(data.subscriberCounts);
       if (Array.isArray(data.tagCounts)) setTagCounts?.(data.tagCounts);
       setDirReloadSeq((s) => s + 1);
+      const syncedCount = Array.isArray(data.subscribers) ? data.subscribers.length : 0;
+      if (syncedCount > 0) {
+        recordDailyWriteGuardEvent(
+          'import',
+          'Synced contacts from Resend',
+          estimateImportWrites(Math.min(syncedCount, 200))
+        );
+      }
       reportImportFeedback(data.message || 'Synced subscribers from Resend.', 'success');
     } catch (err) {
       reportImportFeedback(
@@ -3024,6 +3060,8 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
             )}
           </section>
 
+              <DatabaseWriteGuardCard d1QuotaExceeded={d1QuotaExceeded} />
+
               <section className="bg-white dark:bg-[#0F1623] border border-red-200 dark:border-red-900/60 rounded-xl p-4 space-y-3 text-xs">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
                   <div className="space-y-0.5 min-w-0">
@@ -3051,6 +3089,16 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                   <div className="pt-2.5 border-t border-red-200/80 dark:border-red-900/50 space-y-2.5">
                     <p className="text-[11px] text-red-800 dark:text-red-300 font-medium">
                       Only Admin or Owner logins can run this. Type <code>START FRESH</code> below to permanently delete the old audience, waves, and send logs:
+                    </p>
+                    <p className="text-[11px] text-amber-900 dark:text-amber-200 bg-amber-50 dark:bg-amber-950/35 border border-amber-200 dark:border-amber-800/70 rounded-lg px-2.5 py-1.5 leading-snug">
+                      <strong>Heavy daily-limit action:</strong> Clearing this list uses roughly{' '}
+                      <strong>
+                        {estimateResetWrites(
+                          subscriberCounts?.total ?? subscribers.length,
+                          sendLogs.length
+                        ).toLocaleString()}
+                      </strong>{' '}
+                      database writes. If you already imported or split today, wait until after 00:00 UTC reset before running this.
                     </p>
                     <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
                       <input
@@ -4228,6 +4276,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
             d1QuotaExceeded={d1QuotaExceeded}
             onRefreshQuota={() => void refreshLiveQuota()}
           />
+          <DatabaseWriteGuardCard d1QuotaExceeded={d1QuotaExceeded} compact />
           {/* ONE-CLICK PROVIDER KEY DIAGNOSTICS */}
           <section className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-3">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">

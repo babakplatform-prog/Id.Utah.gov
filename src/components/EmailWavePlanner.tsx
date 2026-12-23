@@ -37,6 +37,12 @@ import {
 } from '../utils/subscriberImport';
 import { parseXlsxBufferToRows } from '../utils/xlsxReader';
 import { readApiJson } from '../utils/apiClient';
+import {
+  estimateSplitWrites,
+  readDailyWriteGuardState,
+  recordDailyWriteGuardEvent,
+  shouldRequireHeavyWriteConfirm,
+} from '../utils/writeQuotaGuard';
 
 interface EmailWavePlannerProps {
   emailWaves: EmailWaveRecord[];
@@ -100,6 +106,7 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
   const [autoIntervalMinutes, setAutoIntervalMinutes] = useState(15);
   const [onlyUnassigned, setOnlyUnassigned] = useState(false);
   const [isAutoStructuring, setIsAutoStructuring] = useState(false);
+  const [confirmHeavySplit, setConfirmHeavySplit] = useState(false);
 
   const [expandedWaveKey, setExpandedWaveKey] = useState<string | null>(null);
   const [busyDeleteKey, setBusyDeleteKey] = useState<string | null>(null);
@@ -488,6 +495,17 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
       });
       return;
     }
+    const estimatedRows = estimateSplitWrites(autoCandidateCount);
+    const guardState = readDailyWriteGuardState();
+    const needsConfirm = shouldRequireHeavyWriteConfirm(
+      estimatedRows,
+      guardState.estimatedRowsWritten
+    );
+    if (needsConfirm && !confirmHeavySplit) {
+      setConfirmHeavySplit(true);
+      return;
+    }
+    setConfirmHeavySplit(false);
     setIsAutoStructuring(true);
     try {
       const res = await authedFetch('/api/admin/newsletter/waves/auto-structure', {
@@ -513,6 +531,11 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
         setPlannerFeedback({ text: data.error || 'Failed to structure waves.', tone: 'error' });
         return;
       }
+      recordDailyWriteGuardEvent(
+        'split',
+        `Split ${autoCandidateCount.toLocaleString()} contacts into groups`,
+        estimatedRows
+      );
       if (Array.isArray(data.emailWaves)) {
         onWavesUpdated(data.emailWaves, data.subscribers, data.subscriberCounts, data.tagCounts);
       }
@@ -1150,17 +1173,48 @@ export const EmailWavePlanner: React.FC<EmailWavePlannerProps> = ({
               </div>
             </div>
 
-            <button
-              type="button"
-              disabled={isAutoStructuring || autoCandidateCount === 0}
-              onClick={handleAutoStructure}
-              className="w-full h-8.5 px-3 rounded bg-[#0066CC] hover:bg-[#0052A3] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-50 cursor-pointer"
-            >
-              <Sparkles className="w-3.5 h-3.5" />
-              {isAutoStructuring
-                ? 'Creating Groups...'
-                : `Split ${autoCandidateCount.toLocaleString()} Contacts into Groups`}
-            </button>
+            {confirmHeavySplit && (
+              <div className="rounded-md border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/35 p-2.5 text-[11px] text-amber-950 dark:text-amber-200 space-y-2">
+                <p className="leading-snug">
+                  <strong>Daily write limit warning:</strong> Splitting{' '}
+                  <strong>{autoCandidateCount.toLocaleString()}</strong> contacts uses roughly{' '}
+                  <strong>{estimateSplitWrites(autoCandidateCount).toLocaleString()}</strong>{' '}
+                  database writes (~{Math.min(100, Math.round((estimateSplitWrites(autoCandidateCount) / 100_000) * 100))}%
+                  of the free daily limit). Only run this once after importing new contacts.
+                </p>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={isAutoStructuring}
+                    onClick={handleAutoStructure}
+                    className="h-8 px-3 rounded bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-semibold cursor-pointer"
+                  >
+                    Yes, Split Now
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmHeavySplit(false)}
+                    className="h-8 px-3 rounded border border-amber-300 dark:border-amber-700 text-[11px] font-semibold cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {!confirmHeavySplit && (
+              <button
+                type="button"
+                disabled={isAutoStructuring || autoCandidateCount === 0}
+                onClick={handleAutoStructure}
+                className="w-full h-8.5 px-3 rounded bg-[#0066CC] hover:bg-[#0052A3] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 disabled:opacity-50 cursor-pointer"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                {isAutoStructuring
+                  ? 'Creating Groups...'
+                  : `Split ${autoCandidateCount.toLocaleString()} Contacts into Groups`}
+              </button>
+            )}
           </div>
           )}
         </div>
