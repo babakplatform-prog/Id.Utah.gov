@@ -4163,7 +4163,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                       This live deployment does not see any Email Provider API key yet.
                     </p>
                     <p className="text-[10.5px] leading-snug">
-                      Add <code>RESEND_API_KEY</code>, <code>BREVO_API_KEY</code>, <code>SENDPULSE_CLIENT_ID</code> + <code>SENDPULSE_CLIENT_SECRET</code>, <code>MAILERSEND_API_KEY</code>, <code>MAILTRAP_API_KEY</code>, or <code>MAILGUN_API_KEY</code> in Cloudflare Pages &rarr; <strong>Settings &rarr; Environment variables</strong> for <strong>both Production and Preview</strong>, then click <strong>Deployments &rarr; ••• &rarr; Retry deployment</strong>.
+                      Add <code>RESEND_API_KEY</code>, <code>BREVO_API_KEY</code>, <code>ELASTICEMAIL_API_KEY</code>, <code>MAILERSEND_API_KEY</code>, <code>MAILTRAP_API_KEY</code>, or <code>MAILGUN_API_KEY</code> in Cloudflare Pages &rarr; <strong>Settings &rarr; Environment variables</strong> for <strong>both Production and Preview</strong>, then click <strong>Deployments &rarr; ••• &rarr; Retry deployment</strong>.
                     </p>
                   </div>
                 )}

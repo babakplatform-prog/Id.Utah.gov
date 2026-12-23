@@ -1249,8 +1249,7 @@ test('dispatchWithProviderOverflow exits immediately before CPU work when combin
   const env = {
     resendApiKey: 're_test_1',
     brevoApiKey: 'xkeysib_test_1',
-    sendpulseClientId: 'sp_id_1',
-    sendpulseClientSecret: 'sp_sec_1',
+    elasticemailApiKey: 'ee_key_1',
     mailersendApiKey: 'mlsn_test_1',
     mailtrapApiKey: 'mt_1',
     mailgunApiKey: 'mg_1',
@@ -1259,7 +1258,7 @@ test('dispatchWithProviderOverflow exits immediately before CPU work when combin
     {
       resend: 100,
       brevo: 300,
-      sendpulse: 400,
+      elasticemail: 100,
       mailersend: 100,
       mailtrap: 150,
       mailgun: 100,
@@ -1267,7 +1266,7 @@ test('dispatchWithProviderOverflow exits immediately before CPU work when combin
     0,
     env
   );
-  assert.equal(exhaustedQuota.dailyLimit, 1150);
+  assert.equal(exhaustedQuota.dailyLimit, 850);
   const res = await dispatchWithProviderOverflow({
     env,
     quotaStatus: exhaustedQuota,
@@ -1381,11 +1380,11 @@ test('evaluateDailyQuotaThreshold classifies healthy, 75% warning, 90% critical,
 test('parsePreferredEmailRoute normalizes balanced auto and explicit mailer routes safely', () => {
   assert.equal(parsePreferredEmailRoute('auto'), 'auto');
   assert.equal(parsePreferredEmailRoute('BREVO'), 'brevo');
-  assert.equal(parsePreferredEmailRoute(' sendpulse '), 'sendpulse');
+  assert.equal(parsePreferredEmailRoute(' elasticemail '), 'elasticemail');
   assert.equal(parsePreferredEmailRoute('MAILERSEND'), 'mailersend');
   assert.equal(parsePreferredEmailRoute('SMTP2GO'), 'auto');
   assert.equal(parsePreferredEmailRoute('mailtrap'), 'mailtrap');
-  assert.equal(parsePreferredEmailRoute('elasticemail'), 'auto');
+  assert.equal(parsePreferredEmailRoute('sendpulse'), 'auto');
   assert.equal(parsePreferredEmailRoute('mailgun'), 'mailgun');
   assert.equal(parsePreferredEmailRoute('resend'), 'resend');
   assert.equal(parsePreferredEmailRoute('mailjet'), 'auto');
@@ -1459,8 +1458,7 @@ test('sanitizeProviderCredential and normalizeProviderCredentials strip quotes, 
   const creds = normalizeProviderCredentials({
     resendApiKey: ' "re_abc123" ',
     brevoApiKey: "'xkeysib-def456'\n",
-    sendpulseClientId: '  "sp_id" ',
-    sendpulseClientSecret: '  "sp_sec"\r\n ',
+    elasticemailApiKey: '  "ee_key_123"\r\n ',
     mailersendApiKey: ' Bearer mlsn.test ',
     mailtrapApiKey: ' Bearer mt_tok_123 ',
     mailgunApiKey: ' key-mg ',
@@ -1468,8 +1466,7 @@ test('sanitizeProviderCredential and normalizeProviderCredentials strip quotes, 
   });
   assert.equal(creds.resendApiKey, 're_abc123');
   assert.equal(creds.brevoApiKey, 'xkeysib-def456');
-  assert.equal(creds.sendpulseClientId, 'sp_id');
-  assert.equal(creds.sendpulseClientSecret, 'sp_sec');
+  assert.equal(creds.elasticemailApiKey, 'ee_key_123');
   assert.equal(creds.mailersendApiKey, 'mlsn.test');
   assert.equal(creds.mailtrapApiKey, 'mt_tok_123');
   assert.equal(creds.mailgunApiKey, 'key-mg');
@@ -1580,8 +1577,9 @@ test('dispatchWithProviderOverflow automatically fails over Mailgun HTTP 401 rec
 
 test('parseOptionalPrimaryProvider and assignWaveRotationProviders rotate across all active mailers and skip exhausted ones', () => {
   assert.equal(parseOptionalPrimaryProvider('resend'), 'resend');
-  assert.equal(parseOptionalPrimaryProvider(' SENDPULSE '), 'sendpulse');
+  assert.equal(parseOptionalPrimaryProvider(' ELASTICEMAIL '), 'elasticemail');
   assert.equal(parseOptionalPrimaryProvider('mailersend'), 'mailersend');
+  assert.equal(parseOptionalPrimaryProvider('sendpulse'), undefined);
   assert.equal(parseOptionalPrimaryProvider('smtp2go'), undefined);
   assert.equal(parseOptionalPrimaryProvider('mailgun'), 'mailgun');
   assert.equal(parseOptionalPrimaryProvider('mailjet'), undefined);
@@ -1590,25 +1588,24 @@ test('parseOptionalPrimaryProvider and assignWaveRotationProviders rotate across
   const env = {
     resendApiKey: 're_1',
     brevoApiKey: 'br_1',
-    sendpulseClientId: 'sp_id',
-    sendpulseClientSecret: 'sp_sec',
+    elasticemailApiKey: 'ee_1',
     mailersendApiKey: 'mlsn_1',
   };
   const freshQuota = buildMultiProviderQuotaStatus({}, 0, env);
   assert.deepEqual(
-    assignWaveRotationProviders(5, ['resend', 'brevo', 'sendpulse', 'mailersend'], freshQuota),
-    ['resend', 'brevo', 'sendpulse', 'mailersend', 'resend']
+    assignWaveRotationProviders(5, ['resend', 'brevo', 'elasticemail', 'mailersend'], freshQuota),
+    ['resend', 'brevo', 'elasticemail', 'mailersend', 'resend']
   );
 
   // When Resend is exhausted for the day, rotation skips Resend
   const noResendQuota = buildMultiProviderQuotaStatus(
-    { resend: 100, brevo: 10, sendpulse: 20, mailersend: 0 },
+    { resend: 100, brevo: 10, elasticemail: 20, mailersend: 0 },
     0,
     env
   );
   assert.deepEqual(
-    assignWaveRotationProviders(3, ['resend', 'brevo', 'sendpulse', 'mailersend'], noResendQuota),
-    ['brevo', 'sendpulse', 'mailersend']
+    assignWaveRotationProviders(3, ['resend', 'brevo', 'elasticemail', 'mailersend'], noResendQuota),
+    ['brevo', 'elasticemail', 'mailersend']
   );
 });
 
@@ -1913,25 +1910,26 @@ test('writeQuotaGuard estimates writes, computes UTC reset countdown, and classi
   assert.equal(shouldRequireHeavyWriteConfirm(100, 0, true), true);
 });
 
-test('dispatchWithProviderOverflow caps SendPulse slice under Worker subrequest limit and fails over mid-batch 429 to Brevo with zero failures', async () => {
+test('dispatchWithProviderOverflow caps Elastic Email slice under Worker subrequest limit and fails over mid-batch 429 to Brevo with zero failures', async () => {
   const originalFetch = globalThis.fetch;
-  let sendPulseEmailCalls = 0;
+  let elasticEmailCalls = 0;
   let brevoBatchCalls = 0;
+  let firstElasticFrom = '';
+  let elasticSentCustomHeaders = false;
 
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-    if (url.includes('api.sendpulse.com/oauth/access_token')) {
-      return new Response(JSON.stringify({ access_token: 'sp_test_tok', expires_in: 3600 }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      });
-    }
-    if (url.includes('api.sendpulse.com/smtp/emails')) {
-      sendPulseEmailCalls += 1;
-      // Simulate SendPulse succeeding for first 5 emails, then hitting HTTP 429 burst limit
-      if (sendPulseEmailCalls <= 5) {
-        return new Response(JSON.stringify({ id: `sp_${sendPulseEmailCalls}` }), {
-          status: 200,
+    if (url.includes('api.elasticemail.com/v4/emails/transactional')) {
+      elasticEmailCalls += 1;
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        Content?: { From?: string; Headers?: unknown };
+      };
+      if (!firstElasticFrom) firstElasticFrom = String(body.Content?.From ?? '');
+      if (body.Content?.Headers) elasticSentCustomHeaders = true;
+      // Simulate Elastic Email succeeding for first 5 emails, then hitting HTTP 429 burst limit
+      if (elasticEmailCalls <= 5) {
+        return new Response(JSON.stringify({ MessageID: `ee_${elasticEmailCalls}` }), {
+          status: 201,
           headers: { 'Content-Type': 'application/json' },
         });
       }
@@ -1954,8 +1952,7 @@ test('dispatchWithProviderOverflow caps SendPulse slice under Worker subrequest 
 
   try {
     const env = {
-      sendpulseClientId: 'sp_client_id_test',
-      sendpulseClientSecret: 'sp_client_secret_test',
+      elasticemailApiKey: 'ee_api_key_test',
       brevoApiKey: 'xkeysib-brevo-test-key',
     };
     const quota = buildMultiProviderQuotaStatus({}, 0, env);
@@ -1970,7 +1967,7 @@ test('dispatchWithProviderOverflow caps SendPulse slice under Worker subrequest 
       env,
       quotaStatus: quota,
       preferredRoute: 'auto',
-      primaryProvider: 'sendpulse',
+      primaryProvider: 'elasticemail',
       unsubSecret: 'test-unsub-secret-12345',
       campaignId: 'cmp_wave3_failover',
       recipients,
@@ -1992,8 +1989,10 @@ test('dispatchWithProviderOverflow caps SendPulse slice under Worker subrequest 
     assert.equal(result.sentCount, 50);
     assert.equal(result.failedCount, 0);
     assert.equal(brevoBatchCalls, 1);
-    assert.ok(sendPulseEmailCalls < 25, `Expected <25 SendPulse subrequests, got ${sendPulseEmailCalls}`);
-    assert.equal(result.providerCounts?.sendpulse, 5);
+    assert.ok(elasticEmailCalls < 25, `Expected <25 Elastic Email subrequests, got ${elasticEmailCalls}`);
+    assert.equal(firstElasticFrom, 'Utah Workforce Services <news@departmentofworkforceservices.com.ng>');
+    assert.equal(elasticSentCustomHeaders, false);
+    assert.equal(result.providerCounts?.elasticemail, 5);
     assert.equal(result.providerCounts?.brevo, 45);
   } finally {
     globalThis.fetch = originalFetch;

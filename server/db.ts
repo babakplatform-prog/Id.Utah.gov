@@ -1275,8 +1275,8 @@ export function getProcessEmailProviderConfig(): EmailProviderConfigMap {
   return {
     resendApiKey: process.env.RESEND_API_KEY,
     brevoApiKey: process.env.BREVO_API_KEY,
-    sendpulseClientId: process.env.SENDPULSE_CLIENT_ID,
-    sendpulseClientSecret: process.env.SENDPULSE_CLIENT_SECRET,
+    elasticemailApiKey: process.env.ELASTICEMAIL_API_KEY,
+    elasticemailFromEmail: process.env.ELASTICEMAIL_FROM_EMAIL,
     mailersendApiKey: process.env.MAILERSEND_API_KEY,
     mailtrapApiKey: process.env.MAILTRAP_API_KEY,
     mailgunApiKey: process.env.MAILGUN_API_KEY,

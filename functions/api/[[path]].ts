@@ -980,8 +980,7 @@ const KNOWN_CLOUDFLARE_SECRET_KEYS = [
   'RESEND_DEFAULT_FROM',
   'RESEND_WEBHOOK_SECRET',
   'BREVO_API_KEY',
-  'SENDPULSE_CLIENT_ID',
-  'SENDPULSE_CLIENT_SECRET',
+  'ELASTICEMAIL_API_KEY',
   'MAILERSEND_API_KEY',
   'MAILTRAP_API_KEY',
   'MAILGUN_API_KEY',
@@ -1111,12 +1110,7 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
         ADMIN_ACCESS_CODE: Boolean(env.ADMIN_ACCESS_CODE && env.ADMIN_ACCESS_CODE.trim()),
         RESEND_API_KEY: Boolean(env.RESEND_API_KEY && env.RESEND_API_KEY.trim()),
         BREVO_API_KEY: Boolean(env.BREVO_API_KEY && env.BREVO_API_KEY.trim()),
-        SENDPULSE_CLIENT_ID: Boolean(
-          env.SENDPULSE_CLIENT_ID &&
-            env.SENDPULSE_CLIENT_ID.trim() &&
-            env.SENDPULSE_CLIENT_SECRET &&
-            env.SENDPULSE_CLIENT_SECRET.trim()
-        ),
+        ELASTICEMAIL_API_KEY: Boolean(env.ELASTICEMAIL_API_KEY && env.ELASTICEMAIL_API_KEY.trim()),
         MAILERSEND_API_KEY: Boolean(env.MAILERSEND_API_KEY && env.MAILERSEND_API_KEY.trim()),
         MAILTRAP_API_KEY: Boolean(env.MAILTRAP_API_KEY && env.MAILTRAP_API_KEY.trim()),
         MAILGUN_API_KEY: Boolean(env.MAILGUN_API_KEY && env.MAILGUN_API_KEY.trim()),
@@ -3686,7 +3680,7 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       return jsonResponse(
         {
           error:
-            'No email provider API key is active on this Cloudflare Pages deployment. Add RESEND_API_KEY, BREVO_API_KEY, SENDPULSE_CLIENT_ID + SENDPULSE_CLIENT_SECRET, MAILERSEND_API_KEY, MAILTRAP_API_KEY, or MAILGUN_API_KEY under Settings -> Environment variables (for BOTH Production and Preview), then click Deployments -> ••• -> Retry deployment.',
+            'No email provider API key is active on this Cloudflare Pages deployment. Add RESEND_API_KEY, BREVO_API_KEY, ELASTICEMAIL_API_KEY, MAILERSEND_API_KEY, MAILTRAP_API_KEY, or MAILGUN_API_KEY under Settings -> Environment variables (for BOTH Production and Preview), then click Deployments -> ••• -> Retry deployment.',
         },
         500
       );
@@ -4041,7 +4035,7 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       return jsonResponse(
         {
           error:
-            'No email provider API key is active on this Cloudflare Pages deployment. Add RESEND_API_KEY, BREVO_API_KEY, SENDPULSE_CLIENT_ID + SENDPULSE_CLIENT_SECRET, MAILERSEND_API_KEY, MAILTRAP_API_KEY, or MAILGUN_API_KEY under Settings -> Environment variables (for BOTH Production and Preview) and click Retry deployment in Cloudflare Deployments.',
+            'No email provider API key is active on this Cloudflare Pages deployment. Add RESEND_API_KEY, BREVO_API_KEY, ELASTICEMAIL_API_KEY, MAILERSEND_API_KEY, MAILTRAP_API_KEY, or MAILGUN_API_KEY under Settings -> Environment variables (for BOTH Production and Preview) and click Retry deployment in Cloudflare Deployments.',
         },
         500
       );
@@ -4350,7 +4344,7 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       return jsonResponse(
         {
           error:
-            'No email provider API key is configured in Cloudflare Pages variables (RESEND_API_KEY, BREVO_API_KEY, SENDPULSE_CLIENT_ID + SENDPULSE_CLIENT_SECRET, MAILERSEND_API_KEY, MAILTRAP_API_KEY, or MAILGUN_API_KEY).',
+            'No email provider API key is configured in Cloudflare Pages variables (RESEND_API_KEY, BREVO_API_KEY, ELASTICEMAIL_API_KEY, MAILERSEND_API_KEY, MAILTRAP_API_KEY, or MAILGUN_API_KEY).',
         },
         500
       );
@@ -4443,7 +4437,7 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       return jsonResponse(
         {
           error:
-            'No email provider API key is configured in Cloudflare Pages variables (RESEND_API_KEY, BREVO_API_KEY, SENDPULSE_CLIENT_ID + SENDPULSE_CLIENT_SECRET, MAILERSEND_API_KEY, MAILTRAP_API_KEY, or MAILGUN_API_KEY).',
+            'No email provider API key is configured in Cloudflare Pages variables (RESEND_API_KEY, BREVO_API_KEY, ELASTICEMAIL_API_KEY, MAILERSEND_API_KEY, MAILTRAP_API_KEY, or MAILGUN_API_KEY).',
         },
         500
       );

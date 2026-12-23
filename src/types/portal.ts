@@ -160,7 +160,7 @@ export interface SubscriberTagCount {
 export type EmailProviderId =
   | 'resend'
   | 'brevo'
-  | 'sendpulse'
+  | 'elasticemail'
   | 'mailersend'
   | 'mailtrap'
   | 'mailgun';

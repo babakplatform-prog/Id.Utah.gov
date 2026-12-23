@@ -16,8 +16,8 @@ import { importUnsubscribeSigningKey, signUnsubscribeToken } from './unsubscribe
 export interface EmailProviderConfigMap {
   resendApiKey?: string;
   brevoApiKey?: string;
-  sendpulseClientId?: string;
-  sendpulseClientSecret?: string;
+  elasticemailApiKey?: string;
+  elasticemailFromEmail?: string;
   mailersendApiKey?: string;
   mailtrapApiKey?: string;
   mailgunApiKey?: string;
@@ -56,7 +56,7 @@ export interface ProviderBatchDispatchResult {
 }
 
 const INDIVIDUAL_CALL_PROVIDERS = new Set<EmailProviderId>([
-  'sendpulse',
+  'elasticemail',
   'mailersend',
   'mailtrap',
 ]);
@@ -65,7 +65,7 @@ const INDIVIDUAL_PROVIDER_SAFE_SLICE_MAX = 15;
 export const EMAIL_PROVIDER_ORDER: EmailProviderId[] = [
   'resend',
   'brevo',
-  'sendpulse',
+  'elasticemail',
   'mailersend',
   'mailtrap',
   'mailgun',
@@ -77,7 +77,7 @@ export const EMAIL_PROVIDER_META: Record<
 > = {
   resend: { id: 'resend', label: 'Resend', dailyLimit: 100 },
   brevo: { id: 'brevo', label: 'Brevo', dailyLimit: 300 },
-  sendpulse: { id: 'sendpulse', label: 'SendPulse', dailyLimit: 400 },
+  elasticemail: { id: 'elasticemail', label: 'Elastic Email', dailyLimit: 100 },
   mailersend: { id: 'mailersend', label: 'MailerSend', dailyLimit: 100 },
   mailtrap: { id: 'mailtrap', label: 'Mailtrap', dailyLimit: 150 },
   mailgun: { id: 'mailgun', label: 'Mailgun', dailyLimit: 100 },
@@ -103,8 +103,8 @@ export function sanitizeProviderCredential(raw?: string): string {
 export function normalizeProviderCredentials(env: EmailProviderConfigMap) {
   const resendApiKey = sanitizeProviderCredential(env.resendApiKey).replace(/^Bearer\s+/i, '');
   const brevoApiKey = sanitizeProviderCredential(env.brevoApiKey);
-  const sendpulseClientId = sanitizeProviderCredential(env.sendpulseClientId);
-  const sendpulseClientSecret = sanitizeProviderCredential(env.sendpulseClientSecret);
+  const elasticemailApiKey = sanitizeProviderCredential(env.elasticemailApiKey);
+  const elasticemailFromEmail = sanitizeProviderCredential(env.elasticemailFromEmail).toLowerCase();
   const mailersendApiKey = sanitizeProviderCredential(env.mailersendApiKey).replace(/^Bearer\s+/i, '');
   const mailtrapApiKey = sanitizeProviderCredential(env.mailtrapApiKey).replace(/^Bearer\s+/i, '');
   const mailgunApiKey = sanitizeProviderCredential(env.mailgunApiKey);
@@ -116,14 +116,28 @@ export function normalizeProviderCredentials(env: EmailProviderConfigMap) {
   return {
     resendApiKey,
     brevoApiKey,
-    sendpulseClientId,
-    sendpulseClientSecret,
+    elasticemailApiKey,
+    elasticemailFromEmail,
     mailersendApiKey,
     mailtrapApiKey,
     mailgunApiKey,
     mailgunDomain,
     mailgunRegion,
   };
+}
+
+export function resolveElasticEmailFromEmail(
+  fromEmail: string,
+  overrideFromEmail?: string
+): string {
+  const explicit = sanitizeProviderCredential(overrideFromEmail).toLowerCase();
+  if (explicit && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(explicit)) {
+    return explicit;
+  }
+  const normalized = String(fromEmail ?? '').trim().toLowerCase();
+  // Elastic Email verifies the direct root domain (e.g. departmentofworkforceservices.com.ng)
+  // while the other 5 mailers send from the mail. subdomain.
+  return normalized.replace(/@mail\./i, '@');
 }
 
 export function isEmailProviderConfigured(
@@ -136,8 +150,8 @@ export function isEmailProviderConfigured(
       return Boolean(creds.resendApiKey);
     case 'brevo':
       return Boolean(creds.brevoApiKey);
-    case 'sendpulse':
-      return Boolean(creds.sendpulseClientId && creds.sendpulseClientSecret);
+    case 'elasticemail':
+      return Boolean(creds.elasticemailApiKey);
     case 'mailersend':
       return Boolean(creds.mailersendApiKey);
     case 'mailtrap':
@@ -181,7 +195,7 @@ export function parseOptionalPrimaryProvider(raw: unknown): EmailProviderId | un
 export const WAVE_ROTATION_ORDER: EmailProviderId[] = [
   'resend',
   'brevo',
-  'sendpulse',
+  'elasticemail',
   'mailersend',
   'mailtrap',
   'mailgun',
@@ -203,8 +217,9 @@ export function assignWaveRotationProviders(
   const simRemaining: Record<EmailProviderId, number> = {
     resend: quotaStatus?.providers?.resend?.remainingLast24h ?? EMAIL_PROVIDER_META.resend.dailyLimit,
     brevo: quotaStatus?.providers?.brevo?.remainingLast24h ?? EMAIL_PROVIDER_META.brevo.dailyLimit,
-    sendpulse:
-      quotaStatus?.providers?.sendpulse?.remainingLast24h ?? EMAIL_PROVIDER_META.sendpulse.dailyLimit,
+    elasticemail:
+      quotaStatus?.providers?.elasticemail?.remainingLast24h ??
+      EMAIL_PROVIDER_META.elasticemail.dailyLimit,
     mailersend:
       quotaStatus?.providers?.mailersend?.remainingLast24h ??
       EMAIL_PROVIDER_META.mailersend.dailyLimit,
@@ -669,94 +684,96 @@ export async function probeEmailProvidersHealth(
     }
   };
 
-  const checkSendPulse = async (): Promise<EmailProviderDiagnosticItem> => {
-    const meta = EMAIL_PROVIDER_META.sendpulse;
-    if (!creds.sendpulseClientId || !creds.sendpulseClientSecret) {
+  const checkElasticEmail = async (): Promise<EmailProviderDiagnosticItem> => {
+    const meta = EMAIL_PROVIDER_META.elasticemail;
+    if (!creds.elasticemailApiKey) {
       return {
-        id: 'sendpulse',
+        id: 'elasticemail',
         label: meta.label,
         configured: false,
         ok: false,
         dailyLimit: meta.dailyLimit,
-        summary:
-          !creds.sendpulseClientId && !creds.sendpulseClientSecret
-            ? 'Missing SENDPULSE_CLIENT_ID & SECRET'
-            : !creds.sendpulseClientId
-            ? 'Missing SENDPULSE_CLIENT_ID'
-            : 'Missing SENDPULSE_CLIENT_SECRET',
-        detail: 'Add SENDPULSE_CLIENT_ID and SENDPULSE_CLIENT_SECRET to activate SendPulse (+400/day free).',
+        summary: 'Missing ELASTICEMAIL_API_KEY',
+        detail: 'Add ELASTICEMAIL_API_KEY to activate Elastic Email (+100/day free).',
       };
     }
     try {
-      const tokenRes = await fetchSendPulseAccessToken(
-        creds.sendpulseClientId,
-        creds.sendpulseClientSecret,
-        true
-      );
-      if (!tokenRes.ok || !tokenRes.token) {
-        return {
-          id: 'sendpulse',
-          label: meta.label,
-          configured: true,
-          ok: false,
-          httpStatus: tokenRes.status,
-          dailyLimit: meta.dailyLimit,
-          summary: tokenRes.status === 401 ? 'Unauthorized (HTTP 401)' : 'Token check failed',
-          detail: tokenRes.error || 'Verify SENDPULSE_CLIENT_ID and SENDPULSE_CLIENT_SECRET.',
-        };
-      }
-      const domResp = await fetch('https://api.sendpulse.com/smtp/domains', {
+      const domResp = await fetch('https://api.elasticemail.com/v4/domains', {
         method: 'GET',
         headers: {
-          Authorization: `Bearer ${tokenRes.token}`,
+          'X-ElasticEmail-ApiKey': creds.elasticemailApiKey,
           Accept: 'application/json',
         },
         signal: AbortSignal.timeout(7000),
       });
       if (domResp.ok) {
         const list = (await domResp.json().catch(() => [])) as Array<{
+          Domain?: string;
           domain?: string;
-          status?: string;
         }>;
         const domains = Array.isArray(list) ? list : [];
+        const names = domains
+          .map((d) => d.Domain || d.domain)
+          .filter((x): x is string => Boolean(x));
         return {
-          id: 'sendpulse',
+          id: 'elasticemail',
           label: meta.label,
           configured: true,
           ok: true,
           httpStatus: domResp.status,
           dailyLimit: meta.dailyLimit,
           summary:
-            domains.length > 0
-              ? `Connected · ${domains.length} domain${domains.length === 1 ? '' : 's'}`
-              : 'Connected · OAuth active',
+            names.length > 0
+              ? `Connected · ${names.length} domain${names.length === 1 ? '' : 's'}`
+              : 'Connected · API key active',
           detail:
-            domains
-              .map((d) => d.domain)
-              .filter(Boolean)
-              .slice(0, 3)
-              .join(', ') || 'Verify your sender email/domain in SendPulse SMTP settings.',
+            names.slice(0, 3).join(', ') ||
+            'Ready for Elastic Email v4 transactional API dispatch.',
         };
       }
+      if (domResp.status === 403) {
+        const acctResp = await fetch('https://api.elasticemail.com/v4/account', {
+          method: 'GET',
+          headers: {
+            'X-ElasticEmail-ApiKey': creds.elasticemailApiKey,
+            Accept: 'application/json',
+          },
+          signal: AbortSignal.timeout(6000),
+        });
+        if (acctResp.ok || acctResp.status === 403) {
+          return {
+            id: 'elasticemail',
+            label: meta.label,
+            configured: true,
+            ok: true,
+            httpStatus: acctResp.status,
+            dailyLimit: meta.dailyLimit,
+            summary: 'Connected · Sending key active',
+            detail: 'Key is authorized for Elastic Email HTTP transactional sending.',
+          };
+        }
+      }
+      const raw = await domResp.text().catch(() => '');
       return {
-        id: 'sendpulse',
+        id: 'elasticemail',
         label: meta.label,
         configured: true,
-        ok: true,
+        ok: false,
         httpStatus: domResp.status,
         dailyLimit: meta.dailyLimit,
-        summary: 'Connected · OAuth token active',
-        detail: 'Credentials authenticated cleanly; ready for transactional SMTP API sends.',
+        summary:
+          domResp.status === 401 ? 'Unauthorized (HTTP 401)' : `Rejected (HTTP ${domResp.status})`,
+        detail: extractApiErrorMessage(raw, 'Verify ELASTICEMAIL_API_KEY in Cloudflare Pages.'),
       };
     } catch (err) {
       return {
-        id: 'sendpulse',
+        id: 'elasticemail',
         label: meta.label,
         configured: true,
         ok: false,
         dailyLimit: meta.dailyLimit,
         summary: 'Network check failed',
-        detail: err instanceof Error ? err.message : 'Unable to reach api.sendpulse.com',
+        detail: err instanceof Error ? err.message : 'Unable to reach api.elasticemail.com',
       };
     }
   };
@@ -1006,7 +1023,7 @@ export async function probeEmailProvidersHealth(
   return Promise.all([
     checkResend(),
     checkBrevo(),
-    checkSendPulse(),
+    checkElasticEmail(),
     checkMailerSend(),
     checkMailtrap(),
     checkMailgun(),
@@ -1087,7 +1104,7 @@ export const EMAIL_PROVIDER_MIN_DELAY_MS: Record<EmailProviderId, number> = {
   // Resend enforces 2 requests/sec on standard plans; 600ms keeps sequential chunks safely under limit
   resend: 600,
   brevo: 180,
-  sendpulse: 160,
+  elasticemail: 180,
   mailersend: 200,
   mailtrap: 180,
   mailgun: 150,
@@ -1200,8 +1217,7 @@ export function addSentLogsToQuotaStatus(
   const envFlags: EmailProviderConfigMap = {
     resendApiKey: quotaStatus.providers?.resend?.configured ? 'configured' : '',
     brevoApiKey: quotaStatus.providers?.brevo?.configured ? 'configured' : '',
-    sendpulseClientId: quotaStatus.providers?.sendpulse?.configured ? 'configured' : '',
-    sendpulseClientSecret: quotaStatus.providers?.sendpulse?.configured ? 'configured' : '',
+    elasticemailApiKey: quotaStatus.providers?.elasticemail?.configured ? 'configured' : '',
     mailersendApiKey: quotaStatus.providers?.mailersend?.configured ? 'configured' : '',
     mailtrapApiKey: quotaStatus.providers?.mailtrap?.configured ? 'configured' : '',
     mailgunApiKey: quotaStatus.providers?.mailgun?.configured ? 'configured' : '',
@@ -1718,64 +1734,6 @@ async function dispatchBrevoMessages(
   };
 }
 
-function utf8ToBase64(input: string): string {
-  const bytes = new TextEncoder().encode(input);
-  let binary = '';
-  for (let i = 0; i < bytes.length; i++) {
-    binary += String.fromCharCode(bytes[i]);
-  }
-  return btoa(binary);
-}
-
-const sendPulseTokenCache = new Map<string, { token: string; expiresAtMs: number }>();
-
-async function fetchSendPulseAccessToken(
-  clientId: string,
-  clientSecret: string,
-  forceRefresh = false
-): Promise<{ ok: boolean; token?: string; status?: number; error?: string }> {
-  const cacheKey = `${clientId}:${clientSecret.slice(0, 6)}`;
-  const now = Date.now();
-  const cached = sendPulseTokenCache.get(cacheKey);
-  if (!forceRefresh && cached && cached.expiresAtMs > now + 60_000) {
-    return { ok: true, token: cached.token };
-  }
-  const resp = await fetch('https://api.sendpulse.com/oauth/access_token', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Accept: 'application/json',
-    },
-    body: JSON.stringify({
-      grant_type: 'client_credentials',
-      client_id: clientId,
-      client_secret: clientSecret,
-    }),
-    signal: AbortSignal.timeout(10000),
-  });
-  const raw = await resp.text().catch(() => '');
-  if (!resp.ok) {
-    return {
-      ok: false,
-      status: resp.status,
-      error: extractApiErrorMessage(raw, `SendPulse OAuth HTTP ${resp.status}`),
-    };
-  }
-  const json = (() => {
-    try {
-      return JSON.parse(raw) as { access_token?: string; expires_in?: number };
-    } catch {
-      return {};
-    }
-  })();
-  if (!json.access_token) {
-    return { ok: false, status: resp.status, error: 'SendPulse returned no access_token.' };
-  }
-  const ttlMs = Math.max(300, Number(json.expires_in ?? 3600) - 300) * 1000;
-  sendPulseTokenCache.set(cacheKey, { token: json.access_token, expiresAtMs: now + ttlMs });
-  return { ok: true, token: json.access_token };
-}
-
 async function runBoundedIndividualDispatch(
   provider: EmailProviderId,
   providerLabel: string,
@@ -1921,94 +1879,49 @@ async function runBoundedIndividualDispatch(
   };
 }
 
-async function dispatchSendPulseMessages(
-  clientId: string,
-  clientSecret: string,
+async function dispatchElasticEmailMessages(
+  apiKey: string,
   messages: PreparedRecipientMessage[],
-  options: { campaignId: string; waveTag?: string; delayMs: number }
+  options: { campaignId: string; waveTag?: string; delayMs: number },
+  overrideFromEmail?: string
 ): Promise<ProviderBatchDispatchResult> {
-  let tokenRes: { ok: boolean; token?: string; status?: number; error?: string };
-  try {
-    tokenRes = await fetchSendPulseAccessToken(clientId, clientSecret);
-  } catch (err) {
-    return {
-      sentCount: 0,
-      failedCount: messages.length,
-      providerUnavailable: true,
-      errors: [err instanceof Error ? err.message : 'Network error contacting SendPulse OAuth.'],
-      logs: messages.map((m) => ({
-        campaignId: options.campaignId,
-        subscriberId: m.recipient.id,
-        recipientEmail: m.recipient.email,
-        resendMessageId: '',
-        provider: 'sendpulse',
-        status: 'failed',
-        waveTag: m.recipient.waveTag || options.waveTag || '',
-      })),
-      providersUsed: [],
-    };
-  }
-  if (!tokenRes.ok || !tokenRes.token) {
-    return {
-      sentCount: 0,
-      failedCount: messages.length,
-      authFailed: tokenRes.status === 401 || tokenRes.status === 403,
-      providerUnavailable: !tokenRes.status || tokenRes.status >= 500,
-      errors: [`SendPulse OAuth failed: ${tokenRes.error || 'Verify client ID & secret.'}`],
-      logs: messages.map((m) => ({
-        campaignId: options.campaignId,
-        subscriberId: m.recipient.id,
-        recipientEmail: m.recipient.email,
-        resendMessageId: '',
-        provider: 'sendpulse',
-        status: 'failed',
-        waveTag: m.recipient.waveTag || options.waveTag || '',
-      })),
-      providersUsed: [],
-    };
-  }
-
-  const accessToken = tokenRes.token;
   return runBoundedIndividualDispatch(
-    'sendpulse',
-    'SendPulse',
-    '400/day',
+    'elasticemail',
+    'Elastic Email',
+    '100/day',
     messages,
     { ...options, concurrency: 5 },
-    (item) =>
-      fetchWithRateLimitRetry(
+    (item) => {
+      const elasticFrom = resolveElasticEmailFromEmail(item.fromEmail, overrideFromEmail);
+      return fetchWithRateLimitRetry(
         () =>
-          fetch('https://api.sendpulse.com/smtp/emails', {
+          fetch('https://api.elasticemail.com/v4/emails/transactional', {
             method: 'POST',
             headers: {
-              Authorization: `Bearer ${accessToken}`,
+              'X-ElasticEmail-ApiKey': apiKey,
               'Content-Type': 'application/json',
               Accept: 'application/json',
             },
             body: JSON.stringify({
-              email: {
-                html: utf8ToBase64(item.resendPayload.html),
-                text: item.resendPayload.text,
-                subject: item.resendPayload.subject,
-                from: { name: item.fromName, email: item.fromEmail },
-                to: [
-                  {
-                    email: item.recipient.email,
-                    ...(item.recipient.name ? { name: item.recipient.name } : {}),
-                  },
+              Recipients: {
+                To: [item.recipient.email],
+              },
+              Content: {
+                From: `${item.fromName} <${elasticFrom}>`,
+                ReplyTo: item.replyTo,
+                Subject: item.resendPayload.subject,
+                Body: [
+                  { ContentType: 'HTML', Content: item.resendPayload.html, Charset: 'utf-8' },
+                  { ContentType: 'PlainText', Content: item.resendPayload.text, Charset: 'utf-8' },
                 ],
-                headers: {
-                  'Reply-To': item.replyTo,
-                  'List-Unsubscribe': `<${item.unsubUrl}>`,
-                  'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
-                },
               },
             }),
             signal: AbortSignal.timeout(15000),
           }),
-        { providerLabel: 'SendPulse', maxRetries: 1, baseDelayMs: 500 }
-      ),
-    (json) => String(json.id ?? '')
+        { providerLabel: 'Elastic Email', maxRetries: 1, baseDelayMs: 500 }
+      );
+    },
+    (json) => String(json.MessageID ?? json.TransactionID ?? json.messageId ?? json.transactionId ?? '')
   );
 }
 
@@ -2361,12 +2274,12 @@ async function runSingleProviderDispatch(
       return dispatchResendMessages(creds.resendApiKey, messages, options);
     case 'brevo':
       return dispatchBrevoMessages(creds.brevoApiKey, messages, options);
-    case 'sendpulse':
-      return dispatchSendPulseMessages(
-        creds.sendpulseClientId,
-        creds.sendpulseClientSecret,
+    case 'elasticemail':
+      return dispatchElasticEmailMessages(
+        creds.elasticemailApiKey,
         messages,
-        options
+        options,
+        creds.elasticemailFromEmail
       );
     case 'mailersend':
       return dispatchMailerSendMessages(creds.mailersendApiKey, messages, options);
@@ -2384,7 +2297,7 @@ async function runSingleProviderDispatch(
 }
 
 /**
- * Dispatches emails across up to 6 configured HTTPS-API mailers (1,150/day free tiers)
+ * Dispatches emails across up to 6 configured HTTPS-API mailers (850/day free tiers)
  * with automatic daily-quota overflow and seamless failover on HTTP 401/429/5xx.
  */
 export async function dispatchWithProviderOverflow(options: {
@@ -2427,7 +2340,7 @@ export async function dispatchWithProviderOverflow(options: {
       failedCount: options.recipients.length,
       dailyQuotaExceeded: false,
       errors: [
-        'No email provider API key is configured. Set RESEND_API_KEY, BREVO_API_KEY, SENDPULSE_CLIENT_ID + SENDPULSE_CLIENT_SECRET, MAILERSEND_API_KEY, MAILTRAP_API_KEY, or MAILGUN_API_KEY in environment variables.',
+        'No email provider API key is configured. Set RESEND_API_KEY, BREVO_API_KEY, ELASTICEMAIL_API_KEY, MAILERSEND_API_KEY, MAILTRAP_API_KEY, or MAILGUN_API_KEY in environment variables.',
       ],
       logs: [],
       providersUsed: [],

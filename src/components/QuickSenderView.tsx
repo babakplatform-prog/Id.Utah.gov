@@ -166,7 +166,7 @@ const TEMPLATE_VISUALS: Record<
 const PROVIDER_LABELS: Record<EmailProviderId, string> = {
   resend: 'Resend',
   brevo: 'Brevo',
-  sendpulse: 'SendPulse',
+  elasticemail: 'Elastic Email',
   mailersend: 'MailerSend',
   mailtrap: 'Mailtrap',
   mailgun: 'Mailgun',

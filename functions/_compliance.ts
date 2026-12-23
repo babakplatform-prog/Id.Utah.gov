@@ -89,8 +89,8 @@ export interface PagesEnv {
   RESEND_WEBHOOK_SECRET?: string;
   BREVO_WEBHOOK_SECRET?: string;
   BREVO_API_KEY?: string;
-  SENDPULSE_CLIENT_ID?: string;
-  SENDPULSE_CLIENT_SECRET?: string;
+  ELASTICEMAIL_API_KEY?: string;
+  ELASTICEMAIL_FROM_EMAIL?: string;
   MAILERSEND_API_KEY?: string;
   MAILTRAP_API_KEY?: string;
   MAILGUN_API_KEY?: string;
@@ -111,8 +111,8 @@ export function getEmailProviderConfigD1(env: PagesEnv): EmailProviderConfigMap 
   return {
     resendApiKey: env.RESEND_API_KEY,
     brevoApiKey: env.BREVO_API_KEY,
-    sendpulseClientId: env.SENDPULSE_CLIENT_ID,
-    sendpulseClientSecret: env.SENDPULSE_CLIENT_SECRET,
+    elasticemailApiKey: env.ELASTICEMAIL_API_KEY,
+    elasticemailFromEmail: env.ELASTICEMAIL_FROM_EMAIL,
     mailersendApiKey: env.MAILERSEND_API_KEY,
     mailtrapApiKey: env.MAILTRAP_API_KEY,
     mailgunApiKey: env.MAILGUN_API_KEY,
@@ -2118,7 +2118,7 @@ export async function runDripWaveD1(
       sentCount: 0,
       failedCount: 0,
       skippedCount: 0,
-      errors: ['No email provider API key (RESEND_API_KEY, BREVO_API_KEY, SENDPULSE_CLIENT_ID + SENDPULSE_CLIENT_SECRET, MAILERSEND_API_KEY, MAILTRAP_API_KEY, or MAILGUN_API_KEY) is configured in Cloudflare Pages variables.'],
+      errors: ['No email provider API key (RESEND_API_KEY, BREVO_API_KEY, ELASTICEMAIL_API_KEY, MAILERSEND_API_KEY, MAILTRAP_API_KEY, or MAILGUN_API_KEY) is configured in Cloudflare Pages variables.'],
     };
   }
   if (!unsubSecret) {

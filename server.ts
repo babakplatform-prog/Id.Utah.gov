@@ -2676,7 +2676,7 @@ app.post('/api/admin/newsletter/campaigns/prepare', (req, res) => {
   if (!hasAnyEmailProviderConfigured(providerConfig)) {
     res.status(500).json({
       error:
-        'No email provider API key is configured in server Secrets (set RESEND_API_KEY, BREVO_API_KEY, SENDPULSE_CLIENT_ID + SENDPULSE_CLIENT_SECRET, MAILERSEND_API_KEY, MAILTRAP_API_KEY, or MAILGUN_API_KEY).',
+        'No email provider API key is configured in server Secrets (set RESEND_API_KEY, BREVO_API_KEY, ELASTICEMAIL_API_KEY, MAILERSEND_API_KEY, MAILTRAP_API_KEY, or MAILGUN_API_KEY).',
     });
     return;
   }
@@ -2769,7 +2769,7 @@ app.post('/api/admin/newsletter/campaigns/send-batch', async (req, res) => {
   if (!hasAnyEmailProviderConfigured(providerConfig)) {
     res.status(500).json({
       error:
-        'No email provider API key is configured in server Secrets (set RESEND_API_KEY, BREVO_API_KEY, SENDPULSE_CLIENT_ID + SENDPULSE_CLIENT_SECRET, MAILERSEND_API_KEY, MAILTRAP_API_KEY, or MAILGUN_API_KEY).',
+        'No email provider API key is configured in server Secrets (set RESEND_API_KEY, BREVO_API_KEY, ELASTICEMAIL_API_KEY, MAILERSEND_API_KEY, MAILTRAP_API_KEY, or MAILGUN_API_KEY).',
     });
     return;
   }
@@ -3028,7 +3028,7 @@ app.post('/api/admin/newsletter/send', async (req, res) => {
   if (!hasAnyEmailProviderConfigured(providerConfig)) {
     res.status(500).json({
       error:
-        'No email provider API key is configured in server Secrets. Set RESEND_API_KEY, BREVO_API_KEY, SENDPULSE_CLIENT_ID + SENDPULSE_CLIENT_SECRET, MAILERSEND_API_KEY, MAILTRAP_API_KEY, or MAILGUN_API_KEY to send campaigns.',
+        'No email provider API key is configured in server Secrets. Set RESEND_API_KEY, BREVO_API_KEY, ELASTICEMAIL_API_KEY, MAILERSEND_API_KEY, MAILTRAP_API_KEY, or MAILGUN_API_KEY to send campaigns.',
     });
     return;
   }
@@ -3323,7 +3323,7 @@ async function processDripWave(dripId: string, allowPaused = false) {
       failedCount: 0,
       skippedCount: 0,
       errors: [
-        'No email provider API key is configured in server Secrets (set RESEND_API_KEY, BREVO_API_KEY, SENDPULSE_CLIENT_ID + SENDPULSE_CLIENT_SECRET, MAILERSEND_API_KEY, MAILTRAP_API_KEY, or MAILGUN_API_KEY).',
+        'No email provider API key is configured in server Secrets (set RESEND_API_KEY, BREVO_API_KEY, ELASTICEMAIL_API_KEY, MAILERSEND_API_KEY, MAILTRAP_API_KEY, or MAILGUN_API_KEY).',
       ],
     };
   }
@@ -3591,7 +3591,7 @@ app.post('/api/admin/newsletter/drip/prepare', (req, res) => {
   if (!hasAnyEmailProviderConfigured(getProcessEmailProviderConfig())) {
     res.status(500).json({
       error:
-        'No email provider API key is configured in server Secrets (set RESEND_API_KEY, BREVO_API_KEY, SENDPULSE_CLIENT_ID + SENDPULSE_CLIENT_SECRET, MAILERSEND_API_KEY, MAILTRAP_API_KEY, or MAILGUN_API_KEY).',
+        'No email provider API key is configured in server Secrets (set RESEND_API_KEY, BREVO_API_KEY, ELASTICEMAIL_API_KEY, MAILERSEND_API_KEY, MAILTRAP_API_KEY, or MAILGUN_API_KEY).',
     });
     return;
   }
@@ -3729,7 +3729,7 @@ app.post('/api/admin/newsletter/drip', (req, res) => {
   if (!hasAnyEmailProviderConfigured(getProcessEmailProviderConfig())) {
     res.status(500).json({
       error:
-        'No email provider API key is configured in server Secrets (set RESEND_API_KEY, BREVO_API_KEY, SENDPULSE_CLIENT_ID + SENDPULSE_CLIENT_SECRET, MAILERSEND_API_KEY, MAILTRAP_API_KEY, or MAILGUN_API_KEY).',
+        'No email provider API key is configured in server Secrets (set RESEND_API_KEY, BREVO_API_KEY, ELASTICEMAIL_API_KEY, MAILERSEND_API_KEY, MAILTRAP_API_KEY, or MAILGUN_API_KEY).',
     });
     return;
   }

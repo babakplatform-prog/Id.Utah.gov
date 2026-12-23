@@ -2016,13 +2016,13 @@ export interface BatchAutomationPreset {
 export const BATCH_AUTOMATION_PRESETS: BatchAutomationPreset[] = [
   {
     id: 'multi_daily',
-    label: 'Multi-Engine 1,100/Day',
-    badge: '1,150/d Stack',
+    label: 'Multi-Engine 800/Day',
+    badge: '850/d Stack',
     waveSize: 50,
     intervalMinutes: 1440,
-    dailyMaxEstimate: 1050,
-    bestFor: 'Resend + Brevo + SendPulse + MailerSend + Mailtrap + Mailgun',
-    rationale: 'Rotates across up to 6 free HTTPS-API mailers (1,150/day total ceiling) with 50/wave batches and headroom for inbox tests and alerts.',
+    dailyMaxEstimate: 800,
+    bestFor: 'Resend + Brevo + Elastic Email + MailerSend + Mailtrap + Mailgun',
+    rationale: 'Rotates across up to 6 free HTTPS-API mailers (850/day total ceiling) with 50/wave batches and headroom for inbox tests and alerts.',
   },
   {
     id: 'free_daily',

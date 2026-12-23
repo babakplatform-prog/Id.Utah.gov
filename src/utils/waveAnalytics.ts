@@ -77,6 +77,7 @@ export function formatProviderLabelSummary(rawProvider: string): string {
   for (const part of parts) {
     if (part === 'resend' && !mapped.includes('Resend')) mapped.push('Resend');
     else if (part === 'brevo' && !mapped.includes('Brevo')) mapped.push('Brevo');
+    else if (part === 'elasticemail' && !mapped.includes('Elastic Email')) mapped.push('Elastic Email');
     else if (part === 'sendpulse' && !mapped.includes('SendPulse')) mapped.push('SendPulse');
     else if (part === 'mailersend' && !mapped.includes('MailerSend')) mapped.push('MailerSend');
     else if (part === 'mailtrap' && !mapped.includes('Mailtrap')) mapped.push('Mailtrap');
