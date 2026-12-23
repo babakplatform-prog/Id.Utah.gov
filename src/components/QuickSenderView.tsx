@@ -48,6 +48,10 @@ import {
   evaluateDailyQuotaThreshold,
 } from '../utils/emailProviders';
 import { readApiJson } from '../utils/apiClient';
+import {
+  estimateSendWrites,
+  recordDailyWriteGuardEvent,
+} from '../utils/writeQuotaGuard';
 import { AnimatedCounter } from './AnimatedCounter';
 import { ConfettiBurst } from './ConfettiBurst';
 import { SetPacingReminderCard } from './SetPacingReminderCard';
@@ -75,6 +79,7 @@ interface QuickSenderViewProps {
   }) => void;
   onRefreshWorkspace: () => Promise<void>;
   onOpenSection: (section: 'audience' | 'waves' | 'history' | 'deliverability' | 'compose') => void;
+  onD1QuotaExceeded?: () => void;
   showStatusMessage: (text: string, tone?: 'success' | 'error' | 'info') => void;
 }
 
@@ -105,6 +110,7 @@ interface WaveDeliveryReceipt {
   sampleDeliveries: Array<{ email: string; provider: EmailProviderId; messageId: string }>;
   campaignId?: string;
   dailyQuotaExceeded?: boolean;
+  d1QuotaExceeded?: boolean;
   message?: string;
 }
 
@@ -191,6 +197,7 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
   onAudienceRefreshed,
   onRefreshWorkspace,
   onOpenSection,
+  onD1QuotaExceeded,
   showStatusMessage,
 }) => {
   const defaultTemplate = EMAIL_COMPOSER_TEMPLATES[0];
@@ -683,6 +690,7 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
     let wavesCompleted = 0;
     let hadFailover = false;
     let stoppedForQuota = false;
+    let stoppedForD1Quota = false;
     const aggregateProviderCounts: Partial<Record<EmailProviderId, number>> = {};
     const aggregateMonitorDeliveries: MonitorDeliveryItem[] = [];
 
@@ -690,15 +698,18 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
       const wave = selectedWaves[idx];
       const assignedPrimary = waveAssignedProviders[idx];
 
-      if (stoppedForQuota) {
+      if (stoppedForQuota || stoppedForD1Quota) {
         setReceipts((prev) =>
           prev.map((r, i) =>
             i === idx
               ? {
                   ...r,
                   status: 'failed',
-                  message: 'Paused cleanly because combined 24h daily quota was reached.',
-                  dailyQuotaExceeded: true,
+                  message: stoppedForD1Quota
+                    ? 'Paused automatically until the daily reset (00:00 UTC).'
+                    : 'Paused cleanly because combined 24h daily quota was reached.',
+                  dailyQuotaExceeded: stoppedForQuota,
+                  d1QuotaExceeded: stoppedForD1Quota,
                 }
               : r
           )
@@ -744,6 +755,7 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
           alreadySentSkipped?: number;
           skippedAllAlreadySent?: boolean;
           dailyQuotaExceeded?: boolean;
+          d1QuotaExceeded?: boolean;
           providersUsed?: EmailProviderId[];
           providerCounts?: Partial<Record<EmailProviderId, number>>;
           errors?: string[];
@@ -764,7 +776,8 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
         }
 
         if (!parsed.ok) {
-          const isQuota = Boolean(parsed.data.dailyQuotaExceeded) || res.status === 429;
+          const isD1Quota = Boolean(parsed.data.d1QuotaExceeded) || res.status === 503;
+          const isQuota = !isD1Quota && (Boolean(parsed.data.dailyQuotaExceeded) || res.status === 429);
           const errText = parsed.data.error || `HTTP ${res.status} dispatch failure`;
           const lowerErr = errText.toLowerCase();
           if (lowerErr.includes('401')) {
@@ -776,6 +789,10 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
                 prev.includes(matchedProvider) ? prev : [...prev, matchedProvider]
               );
             }
+          }
+          if (isD1Quota) {
+            stoppedForD1Quota = true;
+            onD1QuotaExceeded?.();
           }
           if (isQuota) stoppedForQuota = true;
           const waveExpected = getWavePendingCount(wave) + parsedPersonalMonitors.valid.length;
@@ -789,6 +806,7 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
                     failedCount: waveExpected,
                     durationMs: elapsed,
                     dailyQuotaExceeded: isQuota,
+                    d1QuotaExceeded: isD1Quota,
                     errors: [errText],
                     message: errText,
                     campaignId: parsed.data.campaign?.id,
@@ -831,7 +849,14 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
 
         totalSentAll += sent;
         totalFailedAll += failed;
-        if (sent > 0) wavesCompleted += 1;
+        if (sent > 0) {
+          wavesCompleted += 1;
+          recordDailyWriteGuardEvent(
+            'send',
+            `Sent ${wave.label || wave.waveKey} (${sent} emails)`,
+            estimateSendWrites(sent)
+          );
+        }
 
         const countsObj = parsed.data.providerCounts ?? {};
         for (const [provKey, countVal] of Object.entries(countsObj)) {
@@ -2261,13 +2286,15 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
                         (rc.errors.length > 0 || rc.message) && (
                           <div
                             className={`ml-7 rounded-lg border px-3 py-2 text-[11.5px] ${
-                              rc.dailyQuotaExceeded && rc.errors.length === 0
+                              rc.d1QuotaExceeded || (rc.dailyQuotaExceeded && rc.errors.length === 0)
                                 ? 'bg-amber-50/80 dark:bg-amber-950/35 border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-200'
                                 : 'bg-red-50/70 dark:bg-red-950/30 border-red-200/80 dark:border-red-900/70 text-[#991B1B] dark:text-red-300'
                             }`}
                           >
                             {senderOnlyMode
-                              ? rc.dailyQuotaExceeded
+                              ? rc.d1QuotaExceeded
+                                ? 'Paused for today — daily sending opens again automatically after midnight UTC (00:00 UTC).'
+                                : rc.dailyQuotaExceeded
                                 ? 'Today’s sending allowance is full for now. Please try again later.'
                                 : 'Some emails could not be sent right now. Tap Try Again to resend them.'
                               : rc.errors[0] || rc.message}

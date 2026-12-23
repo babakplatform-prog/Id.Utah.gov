@@ -48,11 +48,19 @@ export interface ProviderBatchDispatchResult {
   dailyQuotaExceeded?: boolean;
   authFailed?: boolean;
   providerUnavailable?: boolean;
+  rateLimited?: boolean;
   errors: string[];
   logs: MultiProviderSendLogItem[];
   providersUsed: EmailProviderId[];
   providerCounts?: Partial<Record<EmailProviderId, number>>;
 }
+
+const INDIVIDUAL_CALL_PROVIDERS = new Set<EmailProviderId>([
+  'sendpulse',
+  'mailersend',
+  'mailtrap',
+]);
+const INDIVIDUAL_PROVIDER_SAFE_SLICE_MAX = 15;
 
 export const EMAIL_PROVIDER_ORDER: EmailProviderId[] = [
   'resend',
@@ -1789,7 +1797,9 @@ async function runBoundedIndividualDispatch(
   let dailyQuotaExceeded = false;
   let authFailed = false;
   let providerUnavailable = false;
+  let rateLimited = false;
   let haltRemaining = false;
+  let consecutiveFailures = 0;
   const errors: string[] = [];
   const logsByIndex: Array<MultiProviderSendLogItem | undefined> = new Array(messages.length);
   const concurrency = Math.max(1, Math.min(5, options.concurrency ?? 5));
@@ -1815,7 +1825,7 @@ async function runBoundedIndividualDispatch(
     if (i > 0) {
       await sleepWithJitter(chunkDelayMs, 50);
     }
-    // Canary probe first message singly so HTTP 401/403/quota disables provider after 1 call
+    // Canary probe first message singly so HTTP 401/403/quota/429 disables provider after 1 call
     const stepSize = i === 0 ? 1 : concurrency;
     const slice = messages.slice(i, i + stepSize);
     const baseIndex = i;
@@ -1828,6 +1838,7 @@ async function runBoundedIndividualDispatch(
           if (attemptRes.resp?.ok) {
             const json = (await attemptRes.resp.json().catch(() => ({}))) as Record<string, unknown>;
             sentCount += 1;
+            consecutiveFailures = 0;
             logsByIndex[idx] = {
               campaignId: options.campaignId,
               subscriberId: item.recipient.id,
@@ -1839,6 +1850,7 @@ async function runBoundedIndividualDispatch(
             };
           } else {
             failedCount += 1;
+            consecutiveFailures += 1;
             const status = attemptRes.resp?.status ?? 0;
             if (attemptRes.isDailyQuota) {
               dailyQuotaExceeded = true;
@@ -1849,8 +1861,15 @@ async function runBoundedIndividualDispatch(
               if (status === 401 || status === 403) {
                 authFailed = true;
                 haltRemaining = true;
+              } else if (status === 429) {
+                rateLimited = true;
+                haltRemaining = true;
               } else if (!attemptRes.resp || status >= 500) {
                 providerUnavailable = true;
+                haltRemaining = true;
+              } else if (consecutiveFailures >= 2) {
+                providerUnavailable = true;
+                haltRemaining = true;
               }
               const statusLabel = attemptRes.resp ? `HTTP ${attemptRes.resp.status}: ` : '';
               const msg = `${providerLabel} ${statusLabel}${attemptRes.errorMessage}`;
@@ -1868,7 +1887,9 @@ async function runBoundedIndividualDispatch(
           }
         } catch (err) {
           failedCount += 1;
+          consecutiveFailures += 1;
           providerUnavailable = true;
+          haltRemaining = true;
           const msg =
             err instanceof Error ? err.message : `Network error contacting ${providerLabel}.`;
           if (!errors.includes(msg)) errors.push(msg);
@@ -1892,6 +1913,7 @@ async function runBoundedIndividualDispatch(
     dailyQuotaExceeded,
     authFailed,
     providerUnavailable,
+    rateLimited,
     errors,
     logs: logsByIndex.filter((l): l is MultiProviderSendLogItem => Boolean(l)),
     providersUsed: sentCount > 0 ? [provider] : [],
@@ -1984,7 +2006,7 @@ async function dispatchSendPulseMessages(
             }),
             signal: AbortSignal.timeout(15000),
           }),
-        { providerLabel: 'SendPulse', maxRetries: 2, baseDelayMs: 600 }
+        { providerLabel: 'SendPulse', maxRetries: 1, baseDelayMs: 500 }
       ),
     (json) => String(json.id ?? '')
   );
@@ -2033,8 +2055,8 @@ async function dispatchMailerSendMessages(
           }),
         {
           providerLabel: 'MailerSend',
-          maxRetries: 2,
-          baseDelayMs: 650,
+          maxRetries: 1,
+          baseDelayMs: 550,
           extraQuotaMatcher: (status, body) =>
             status === 422 && body.toLowerCase().includes('limit'),
         }
@@ -2089,7 +2111,7 @@ async function dispatchMailtrapMessages(
             }),
             signal: AbortSignal.timeout(15000),
           }),
-        { providerLabel: 'Mailtrap', maxRetries: 2, baseDelayMs: 600 }
+        { providerLabel: 'Mailtrap', maxRetries: 1, baseDelayMs: 500 }
       ),
     (json) => {
       const ids = Array.isArray(json.message_ids) ? (json.message_ids as string[]) : [];
@@ -2487,8 +2509,18 @@ export async function dispatchWithProviderOverflow(options: {
   const providersUsedSet = new Set<EmailProviderId>();
   const providerCounts: Partial<Record<EmailProviderId, number>> = {};
   const disabledProviders = new Set<EmailProviderId>();
+  const sliceCappedInThisRequest = new Set<EmailProviderId>();
   let anyProviderHitQuota = false;
   let totalSent = 0;
+
+  const hasOtherHealthyProvider = (excludeProvider: EmailProviderId): boolean =>
+    configured.some(
+      (id) =>
+        id !== excludeProvider &&
+        !disabledProviders.has(id) &&
+        !sliceCappedInThisRequest.has(id) &&
+        (remainingQuotaMap.get(id) ?? 0) > 0
+    );
 
   const runAllocationSlice = async (
     provider: EmailProviderId,
@@ -2513,6 +2545,7 @@ export async function dispatchWithProviderOverflow(options: {
       res.dailyQuotaExceeded ||
         res.authFailed ||
         res.providerUnavailable ||
+        res.rateLimited ||
         (res.sentCount === 0 && res.failedCount === batchForProvider.length)
     );
 
@@ -2520,7 +2553,12 @@ export async function dispatchWithProviderOverflow(options: {
       anyProviderHitQuota = true;
       remainingQuotaMap.set(provider, 0);
       disabledProviders.add(provider);
-    } else if (res.authFailed || res.providerUnavailable || shouldFailoverAllUnsent) {
+    } else if (
+      res.authFailed ||
+      res.providerUnavailable ||
+      res.rateLimited ||
+      shouldFailoverAllUnsent
+    ) {
       remainingQuotaMap.set(provider, 0);
       disabledProviders.add(provider);
     }
@@ -2555,22 +2593,48 @@ export async function dispatchWithProviderOverflow(options: {
       : undefined;
 
   if (dedicatedPrimary) {
-    const primaryCap = remainingQuotaMap.get(dedicatedPrimary) ?? 0;
-    if (primaryCap > 0 && pendingQueue.length > 0) {
-      const batchForPrimary = pendingQueue.splice(0, primaryCap);
+    const rawPrimaryCap = remainingQuotaMap.get(dedicatedPrimary) ?? 0;
+    // Keep individual-call mailers safely below Cloudflare Workers' 50-subrequest limit when backup mailers exist
+    const subrequestSafeCap =
+      INDIVIDUAL_CALL_PROVIDERS.has(dedicatedPrimary) &&
+      pendingQueue.length > INDIVIDUAL_PROVIDER_SAFE_SLICE_MAX &&
+      hasOtherHealthyProvider(dedicatedPrimary)
+        ? Math.min(rawPrimaryCap, INDIVIDUAL_PROVIDER_SAFE_SLICE_MAX)
+        : rawPrimaryCap;
+
+    if (subrequestSafeCap > 0 && pendingQueue.length > 0) {
+      if (subrequestSafeCap < Math.min(rawPrimaryCap, pendingQueue.length)) {
+        sliceCappedInThisRequest.add(dedicatedPrimary);
+      }
+      const batchForPrimary = pendingQueue.splice(0, subrequestSafeCap);
       await runAllocationSlice(dedicatedPrimary, batchForPrimary);
     }
   } else {
     const remainingObj: Partial<Record<EmailProviderId, number>> = {};
     for (const id of configured) {
-      remainingObj[id] = remainingQuotaMap.get(id) ?? 0;
+      const rem = remainingQuotaMap.get(id) ?? 0;
+      const capped =
+        INDIVIDUAL_CALL_PROVIDERS.has(id) &&
+        pendingQueue.length > INDIVIDUAL_PROVIDER_SAFE_SLICE_MAX &&
+        hasOtherHealthyProvider(id)
+          ? Math.min(rem, INDIVIDUAL_PROVIDER_SAFE_SLICE_MAX)
+          : rem;
+      remainingObj[id] = capped;
     }
     const balancedPlan = allocateProviderBatchCounts(pendingQueue.length, remainingObj, configured);
     const phase1Tasks = balancedPlan
-      .map((slice) => ({
-        provider: slice.provider,
-        batch: pendingQueue.splice(0, slice.count),
-      }))
+      .map((slice) => {
+        if (
+          INDIVIDUAL_CALL_PROVIDERS.has(slice.provider) &&
+          slice.count >= INDIVIDUAL_PROVIDER_SAFE_SLICE_MAX
+        ) {
+          sliceCappedInThisRequest.add(slice.provider);
+        }
+        return {
+          provider: slice.provider,
+          batch: pendingQueue.splice(0, slice.count),
+        };
+      })
       .filter((task) => task.batch.length > 0);
 
     if (phase1Tasks.length > 0) {
@@ -2578,30 +2642,60 @@ export async function dispatchWithProviderOverflow(options: {
     }
   }
 
-  // Phase 2: Fast failover recovery across remaining healthy providers (handles 401, mid-batch 429, or 5xx seamlessly)
-  for (let round = 0; round < configured.length && pendingQueue.length > 0; round++) {
+  // Phase 2: Fast failover recovery across remaining healthy providers (prefers 1-subrequest batch mailers first)
+  for (let round = 0; round < configured.length + 1 && pendingQueue.length > 0; round++) {
     const healthyRemaining: Partial<Record<EmailProviderId, number>> = {};
+    const eligibleProviders: EmailProviderId[] = [];
     let healthyTotal = 0;
-    for (const id of configured) {
-      if (disabledProviders.has(id)) continue;
-      const cap = remainingQuotaMap.get(id) ?? 0;
+
+    // First prefer batch-capable providers (1 subrequest for 50 emails) before individual-call mailers
+    const orderedCandidates = [
+      ...configured.filter((id) => !INDIVIDUAL_CALL_PROVIDERS.has(id)),
+      ...configured.filter((id) => INDIVIDUAL_CALL_PROVIDERS.has(id)),
+    ];
+
+    for (const id of orderedCandidates) {
+      if (disabledProviders.has(id) || sliceCappedInThisRequest.has(id)) continue;
+      const rem = remainingQuotaMap.get(id) ?? 0;
+      if (rem <= 0) continue;
+      const cap =
+        INDIVIDUAL_CALL_PROVIDERS.has(id) &&
+        pendingQueue.length > INDIVIDUAL_PROVIDER_SAFE_SLICE_MAX &&
+        hasOtherHealthyProvider(id)
+          ? Math.min(rem, INDIVIDUAL_PROVIDER_SAFE_SLICE_MAX)
+          : rem;
       if (cap > 0) {
         healthyRemaining[id] = cap;
+        eligibleProviders.push(id);
         healthyTotal += cap;
       }
     }
     if (healthyTotal <= 0) break;
 
+    const batchProvidersAvailable = eligibleProviders.filter(
+      (id) => !INDIVIDUAL_CALL_PROVIDERS.has(id)
+    );
+    const targetPool =
+      batchProvidersAvailable.length > 0 ? batchProvidersAvailable : eligibleProviders;
+
     const recoveryPlan = allocateProviderBatchCounts(
       pendingQueue.length,
       healthyRemaining,
-      configured.filter((id) => !disabledProviders.has(id))
+      targetPool
     );
     const recoveryTasks = recoveryPlan
-      .map((slice) => ({
-        provider: slice.provider,
-        batch: pendingQueue.splice(0, slice.count),
-      }))
+      .map((slice) => {
+        if (
+          INDIVIDUAL_CALL_PROVIDERS.has(slice.provider) &&
+          slice.count >= INDIVIDUAL_PROVIDER_SAFE_SLICE_MAX
+        ) {
+          sliceCappedInThisRequest.add(slice.provider);
+        }
+        return {
+          provider: slice.provider,
+          batch: pendingQueue.splice(0, slice.count),
+        };
+      })
       .filter((task) => task.batch.length > 0);
 
     if (recoveryTasks.length === 0) break;

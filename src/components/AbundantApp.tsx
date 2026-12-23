@@ -1225,6 +1225,7 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
               }}
               onRefreshWorkspace={() => fetchAbundantWorkspace(false)}
               onOpenSection={(target) => selectSection(target)}
+              onD1QuotaExceeded={() => setD1QuotaExceeded(true)}
               showStatusMessage={showStatusMessage}
             />
           ) : (

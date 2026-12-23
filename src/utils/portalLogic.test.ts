@@ -1913,6 +1913,93 @@ test('writeQuotaGuard estimates writes, computes UTC reset countdown, and classi
   assert.equal(shouldRequireHeavyWriteConfirm(100, 0, true), true);
 });
 
+test('dispatchWithProviderOverflow caps SendPulse slice under Worker subrequest limit and fails over mid-batch 429 to Brevo with zero failures', async () => {
+  const originalFetch = globalThis.fetch;
+  let sendPulseEmailCalls = 0;
+  let brevoBatchCalls = 0;
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.includes('api.sendpulse.com/oauth/access_token')) {
+      return new Response(JSON.stringify({ access_token: 'sp_test_tok', expires_in: 3600 }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.includes('api.sendpulse.com/smtp/emails')) {
+      sendPulseEmailCalls += 1;
+      // Simulate SendPulse succeeding for first 5 emails, then hitting HTTP 429 burst limit
+      if (sendPulseEmailCalls <= 5) {
+        return new Response(JSON.stringify({ id: `sp_${sendPulseEmailCalls}` }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ message: 'Rate limit exceeded' }), {
+        status: 429,
+        headers: { 'Content-Type': 'application/json', 'retry-after': '0' },
+      });
+    }
+    if (url.includes('api.brevo.com/v3/smtp/email')) {
+      brevoBatchCalls += 1;
+      const body = JSON.parse(String(init?.body ?? '{}')) as { messageVersions?: unknown[] };
+      const count = Array.isArray(body.messageVersions) ? body.messageVersions.length : 1;
+      return new Response(
+        JSON.stringify({ messageIds: Array.from({ length: count }, (_, i) => `brevo_${i + 1}`) }),
+        { status: 201, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response('{}', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const env = {
+      sendpulseClientId: 'sp_client_id_test',
+      sendpulseClientSecret: 'sp_client_secret_test',
+      brevoApiKey: 'xkeysib-brevo-test-key',
+    };
+    const quota = buildMultiProviderQuotaStatus({}, 0, env);
+    const recipients = Array.from({ length: 50 }, (_, i) => ({
+      id: `sub_${i + 1}`,
+      email: `claimant${i + 1}@example.com`,
+      name: `Claimant ${i + 1}`,
+      waveTag: 'wave-3',
+    }));
+
+    const result = await dispatchWithProviderOverflow({
+      env,
+      quotaStatus: quota,
+      preferredRoute: 'auto',
+      primaryProvider: 'sendpulse',
+      unsubSecret: 'test-unsub-secret-12345',
+      campaignId: 'cmp_wave3_failover',
+      recipients,
+      fromName: 'Utah Workforce Services',
+      fromEmail: 'news@mail.departmentofworkforceservices.com.ng',
+      replyTo: 'support@departmentofworkforceservices.com.ng',
+      subject: 'Claimant Portal Update',
+      previewText: 'Review your status',
+      bodyText: 'Please review your benefit status in the portal.',
+      physicalAddress: '140 E 300 S, Salt Lake City, UT 84111',
+      campaignType: 'newsletter',
+      ctaLabel: 'Open Portal',
+      ctaUrl: 'https://departmentofworkforceservices.com.ng',
+      waveTag: 'wave-3',
+      isTest: false,
+      delayMs: 0,
+    });
+
+    assert.equal(result.sentCount, 50);
+    assert.equal(result.failedCount, 0);
+    assert.equal(brevoBatchCalls, 1);
+    assert.ok(sendPulseEmailCalls < 25, `Expected <25 SendPulse subrequests, got ${sendPulseEmailCalls}`);
+    assert.equal(result.providerCounts?.sendpulse, 5);
+    assert.equal(result.providerCounts?.brevo, 45);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 
 
 
