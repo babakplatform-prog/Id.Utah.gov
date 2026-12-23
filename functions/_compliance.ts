@@ -1422,26 +1422,24 @@ export async function handleResendWebhookRequestD1(
         existingLog && (existingLog.status === 'sent' || existingLog.status === 'delivered')
       );
     }
-    const sendCountIncrement = alreadyCountedOnSend ? 0 : 1;
-    for (const email of cleanEmails) {
-      statements.push(
-        db
-          .prepare(
-            'UPDATE newsletter_subscribers SET last_sent_at = ?, send_count = send_count + ?, updated_at = ? WHERE email = ?'
-          )
-          .bind(now, sendCountIncrement, now, email),
-        db
-          .prepare(
-            'UPDATE subscribers SET last_sent_at = ?, send_count = send_count + ?, updated_at = ? WHERE email = ?'
-          )
-          .bind(now, sendCountIncrement, now, email)
-      );
-      updatedCount += 1;
+    if (!alreadyCountedOnSend) {
+      for (const email of cleanEmails) {
+        statements.push(
+          db
+            .prepare(
+              'UPDATE newsletter_subscribers SET last_sent_at = ?, send_count = send_count + 1, updated_at = ? WHERE email = ?'
+            )
+            .bind(now, now, email)
+        );
+        updatedCount += 1;
+      }
     }
     if (messageId) {
       statements.push(
         db
-          .prepare("UPDATE newsletter_send_logs SET status = 'delivered' WHERE resend_message_id = ?")
+          .prepare(
+            "UPDATE newsletter_send_logs SET status = 'delivered' WHERE resend_message_id = ? AND status != 'delivered'"
+          )
           .bind(messageId)
       );
     }
@@ -1590,26 +1588,24 @@ async function applyNormalizedWebhookEventsD1(
           existingLog && (existingLog.status === 'sent' || existingLog.status === 'delivered')
         );
       }
-      const sendCountIncrement = alreadyCountedOnSend ? 0 : 1;
-      for (const email of cleanEmails) {
-        statements.push(
-          db
-            .prepare(
-              'UPDATE newsletter_subscribers SET last_sent_at = ?, send_count = send_count + ?, updated_at = ? WHERE email = ?'
-            )
-            .bind(now, sendCountIncrement, now, email),
-          db
-            .prepare(
-              'UPDATE subscribers SET last_sent_at = ?, send_count = send_count + ?, updated_at = ? WHERE email = ?'
-            )
-            .bind(now, sendCountIncrement, now, email)
-        );
-        updatedCount += 1;
+      if (!alreadyCountedOnSend) {
+        for (const email of cleanEmails) {
+          statements.push(
+            db
+              .prepare(
+                'UPDATE newsletter_subscribers SET last_sent_at = ?, send_count = send_count + 1, updated_at = ? WHERE email = ?'
+              )
+              .bind(now, now, email)
+          );
+          updatedCount += 1;
+        }
       }
       if (messageId) {
         statements.push(
           db
-            .prepare("UPDATE newsletter_send_logs SET status = 'delivered' WHERE resend_message_id = ?")
+            .prepare(
+              "UPDATE newsletter_send_logs SET status = 'delivered' WHERE resend_message_id = ? AND status != 'delivered'"
+            )
             .bind(messageId)
         );
       }

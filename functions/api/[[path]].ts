@@ -190,7 +190,7 @@ async function ensureColumn(db: D1Database, table: string, column: string, defin
   }
 }
 
-const CURRENT_SCHEMA_VERSION = '2026-12-19c';
+const CURRENT_SCHEMA_VERSION = '2026-12-22a';
 
 async function ensureSchema(db: D1Database, env: PagesEnv): Promise<void> {
   if (schemaInitialized) return;
@@ -376,7 +376,7 @@ async function ensureSchema(db: D1Database, env: PagesEnv): Promise<void> {
     db.prepare('CREATE INDEX IF NOT EXISTS idx_newsletter_subscribers_status_created ON newsletter_subscribers (status, created_at ASC)'),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_newsletter_subscribers_unsubscribe_token ON newsletter_subscribers (unsubscribe_token)'),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_newsletter_campaigns_created_at ON newsletter_campaigns (created_at DESC)'),
-    db.prepare('CREATE INDEX IF NOT EXISTS idx_newsletter_send_logs_sent_at ON newsletter_send_logs (sent_at DESC)'),
+    db.prepare('DROP INDEX IF EXISTS idx_newsletter_send_logs_sent_at'),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_newsletter_send_logs_sent_status ON newsletter_send_logs (sent_at DESC, status, provider)'),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_newsletter_send_logs_resend_msg_id ON newsletter_send_logs (resend_message_id)'),
     db.prepare('CREATE INDEX IF NOT EXISTS idx_drip_campaigns_created_at ON drip_campaigns (created_at DESC)'),
