@@ -29,6 +29,7 @@ import type {
   EmailProviderDiagnosticItem,
   EmailProviderId,
   EmailWaveRecord,
+  MailerRoutingPolicy,
   NewsletterCampaignRecord,
   NewsletterSubscriberRecord,
   PortalVisitSample,
@@ -66,6 +67,7 @@ interface QuickSenderViewProps {
   recentPortalVisits: PortalVisitSample[];
   resendQuota: ResendQuotaStatus | null;
   setResendQuota: React.Dispatch<React.SetStateAction<ResendQuotaStatus | null>>;
+  mailerPolicy?: MailerRoutingPolicy | null;
   activeSubscriberCount: number;
   resendConfigured: boolean;
   configuredProviders: EmailProviderId[];
@@ -189,6 +191,7 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
   recentPortalVisits,
   resendQuota,
   setResendQuota,
+  mailerPolicy,
   activeSubscriberCount,
   resendConfigured,
   configuredProviders,
@@ -293,8 +296,8 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
     );
     const healthyConfigured = configuredProviders.filter((id) => !unhealthyIds.has(id));
     const pool = healthyConfigured.length > 0 ? healthyConfigured : configuredProviders;
-    return assignWaveRotationProviders(selectedWaves.length, pool, resendQuota);
-  }, [routingMode, selectedWaves.length, configuredProviders, providerChecks, resendQuota]);
+    return assignWaveRotationProviders(selectedWaves.length, pool, resendQuota, mailerPolicy);
+  }, [routingMode, selectedWaves.length, configuredProviders, providerChecks, resendQuota, mailerPolicy]);
 
   const getWaveRawPendingCount = (wave: EmailWaveRecord) => {
     const active = wave.activeCount || 0;

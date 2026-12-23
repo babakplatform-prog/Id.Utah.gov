@@ -98,12 +98,16 @@ import {
   addSentLogsToQuotaStatus,
   allocateProviderBatchCounts,
   assignWaveRotationProviders,
+  buildMailerPolicyPreset,
   buildMultiProviderQuotaStatus,
+  computeEffectiveMailerPoolSummary,
+  createDefaultMailerRoutingPolicy,
   dispatchWithProviderOverflow,
   evaluateDailyQuotaThreshold,
   fetchWithRateLimitRetry,
   isQuotaErrorText,
   isTransientRateLimitOrUpstreamStatus,
+  normalizeMailerRoutingPolicy,
   normalizeProviderCredentials,
   parseOptionalPrimaryProvider,
   parsePreferredEmailRoute,
@@ -1994,6 +1998,147 @@ test('dispatchWithProviderOverflow caps Elastic Email slice under Worker subrequ
     assert.equal(elasticSentCustomHeaders, false);
     assert.equal(result.providerCounts?.elasticemail, 5);
     assert.equal(result.providerCounts?.brevo, 45);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('MailerRoutingPolicy protects warm-up mailers from bulk blasts, skips paused mailers, and enforces dynamic route pins', async () => {
+  const def = createDefaultMailerRoutingPolicy();
+  assert.equal(def.providers.elasticemail.mode, 'warmup');
+  assert.equal(def.providers.elasticemail.dailyCap, 15);
+  assert.equal(def.providers.elasticemail.maxPerBatch, 10);
+
+  const pauseNew = buildMailerPolicyPreset('pause_new');
+  assert.equal(pauseNew.providers.elasticemail.mode, 'paused');
+  assert.equal(pauseNew.providers.elasticemail.dailyCap, 0);
+
+  const env = {
+    resendApiKey: 're_test_123',
+    brevoApiKey: 'xkeysib-test-123',
+    elasticemailApiKey: 'ee_test_123',
+  };
+  const quota = buildMultiProviderQuotaStatus({}, 0, env);
+  const summary = computeEffectiveMailerPoolSummary(quota, pauseNew);
+  assert.equal(summary.pausedCount, 1);
+  assert.equal(summary.activeCount, 2);
+  assert.equal(summary.totalSafeDailyCap, 75 + 225);
+
+  // Wave rotation must skip paused Elastic Email
+  const waveAssignments = assignWaveRotationProviders(
+    4,
+    ['resend', 'brevo', 'elasticemail'],
+    quota,
+    pauseNew
+  );
+  assert.equal(waveAssignments.includes('elasticemail'), false);
+
+  // Dispatch with Elastic Email in warmup (max 5/batch) + Resend paused + Brevo active
+  const originalFetch = globalThis.fetch;
+  let resendCalls = 0;
+  let elasticCalls = 0;
+  let brevoCount = 0;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.includes('api.resend.com')) {
+      resendCalls += 1;
+      return new Response(JSON.stringify({ data: [] }), { status: 200 });
+    }
+    if (url.includes('api.elasticemail.com/v4/emails/transactional')) {
+      elasticCalls += 1;
+      return new Response(JSON.stringify({ MessageID: `ee_${elasticCalls}` }), { status: 201 });
+    }
+    if (url.includes('api.brevo.com/v3/smtp/email')) {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { messageVersions?: unknown[] };
+      const count = Array.isArray(body.messageVersions) ? body.messageVersions.length : 1;
+      brevoCount += count;
+      return new Response(
+        JSON.stringify({ messageIds: Array.from({ length: count }, (_, i) => `b_${i + 1}`) }),
+        { status: 201 }
+      );
+    }
+    return new Response('{}', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const customPolicy = normalizeMailerRoutingPolicy({
+      defaultRoute: 'auto',
+      autoBenchOnError: true,
+      providers: {
+        resend: { mode: 'paused', dailyCap: 0, maxPerBatch: 50, pacingMs: 0 },
+        brevo: { mode: 'active', dailyCap: 200, maxPerBatch: 50, pacingMs: 0 },
+        elasticemail: { mode: 'warmup', dailyCap: 10, maxPerBatch: 5, pacingMs: 0 },
+      },
+    });
+    const recipients = Array.from({ length: 20 }, (_, i) => ({
+      id: `sub_${i + 1}`,
+      email: `user${i + 1}@example.com`,
+      name: `User ${i + 1}`,
+      waveTag: 'wave-1',
+    }));
+
+    // Smart Auto run: paused Resend gets 0, warm-up Elastic Email gets <= 5, Brevo handles the rest
+    const autoRes = await dispatchWithProviderOverflow({
+      env,
+      quotaStatus: quota,
+      preferredRoute: 'auto',
+      primaryProvider: 'elasticemail',
+      mailerPolicy: customPolicy,
+      unsubSecret: 'test-unsub-secret-12345',
+      campaignId: 'cmp_policy_auto',
+      recipients,
+      fromName: 'Utah Workforce Services',
+      fromEmail: 'news@mail.departmentofworkforceservices.com.ng',
+      replyTo: 'support@departmentofworkforceservices.com.ng',
+      subject: 'Update',
+      previewText: 'Notice',
+      bodyText: 'Please review your account.',
+      physicalAddress: '140 E 300 S, Salt Lake City, UT 84111',
+      campaignType: 'newsletter',
+      ctaLabel: 'Open Portal',
+      ctaUrl: 'https://departmentofworkforceservices.com.ng',
+      isTest: false,
+      delayMs: 0,
+    });
+
+    assert.equal(resendCalls, 0);
+    assert.equal(elasticCalls, 5);
+    assert.equal(brevoCount, 15);
+    assert.equal(autoRes.sentCount, 20);
+    assert.equal(autoRes.failedCount, 0);
+
+    // Pinned Warm-Up run: holds back excess above maxPerBatch (5) so new mailer cannot blast bulk
+    elasticCalls = 0;
+    const pinnedWarmupPolicy = normalizeMailerRoutingPolicy({
+      ...customPolicy,
+      defaultRoute: 'elasticemail',
+    });
+    const pinnedRes = await dispatchWithProviderOverflow({
+      env,
+      quotaStatus: quota,
+      preferredRoute: 'auto',
+      mailerPolicy: pinnedWarmupPolicy,
+      unsubSecret: 'test-unsub-secret-12345',
+      campaignId: 'cmp_policy_pinned',
+      recipients,
+      fromName: 'Utah Workforce Services',
+      fromEmail: 'news@mail.departmentofworkforceservices.com.ng',
+      replyTo: 'support@departmentofworkforceservices.com.ng',
+      subject: 'Update',
+      previewText: 'Notice',
+      bodyText: 'Please review your account.',
+      physicalAddress: '140 E 300 S, Salt Lake City, UT 84111',
+      campaignType: 'newsletter',
+      ctaLabel: 'Open Portal',
+      ctaUrl: 'https://departmentofworkforceservices.com.ng',
+      isTest: false,
+      delayMs: 0,
+    });
+
+    assert.equal(elasticCalls, 5);
+    assert.equal(pinnedRes.sentCount, 5);
+    assert.equal(pinnedRes.failedCount, 15);
+    assert.ok(pinnedRes.errors.some((e) => e.includes('Warm-Up mode')));
   } finally {
     globalThis.fetch = originalFetch;
   }

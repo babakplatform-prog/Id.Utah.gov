@@ -187,6 +187,24 @@ export interface ResendQuotaStatus {
   providers?: Record<EmailProviderId, EmailProviderQuotaDetail>;
 }
 
+export type MailerRoutingMode = 'active' | 'warmup' | 'paused';
+
+export type MailerPolicyPresetId = 'safe_warmup' | 'pause_new' | 'full_balanced';
+
+export interface MailerProviderPolicy {
+  mode: MailerRoutingMode;
+  dailyCap: number;
+  maxPerBatch: number;
+  pacingMs: number;
+}
+
+export interface MailerRoutingPolicy {
+  defaultRoute: EmailDispatchRoute;
+  autoBenchOnError: boolean;
+  providers: Record<EmailProviderId, MailerProviderPolicy>;
+  updatedAt: string;
+}
+
 export interface EmailProviderDiagnosticItem {
   id: EmailProviderId;
   label: string;

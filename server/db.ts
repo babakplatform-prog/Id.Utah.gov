@@ -17,6 +17,7 @@ import type {
   EmailProviderId,
   EmailWaveRecord,
   EmailWaveStatus,
+  MailerRoutingPolicy,
   NewsletterCampaignRecord,
   NewsletterSendLogRecord,
   NewsletterSubscriberRecord,
@@ -34,10 +35,12 @@ import type {
 } from '../src/types/portal.ts';
 import {
   buildMultiProviderQuotaStatus,
+  createDefaultMailerRoutingPolicy,
   type EmailProviderConfigMap,
   getConfiguredEmailProviders,
   hasAnyEmailProviderConfigured,
   isEmailProviderId,
+  normalizeMailerRoutingPolicy,
   parsePreferredEmailRoute,
 } from '../src/utils/emailProviders.ts';
 import {
@@ -855,6 +858,32 @@ export function savePortalConfig(next: Partial<PortalConfig>): PortalConfig {
   upsert.run('portalShowDemoCodeHint', String(merged.showDemoCodeHint));
   upsert.run('portalShowAdminLinkInMenu', String(merged.showAdminLinkInMenu));
   return merged;
+}
+
+export function getMailerRoutingPolicy(): MailerRoutingPolicy {
+  try {
+    const row = db
+      .prepare("SELECT value FROM admin_settings WHERE key = 'mailerRoutingPolicy' LIMIT 1")
+      .get() as { value?: string } | undefined;
+    if (row?.value) {
+      return normalizeMailerRoutingPolicy(JSON.parse(row.value));
+    }
+  } catch {
+    // Fall back safely to defaults
+  }
+  return createDefaultMailerRoutingPolicy();
+}
+
+export function saveMailerRoutingPolicy(raw: unknown): MailerRoutingPolicy {
+  const normalized = normalizeMailerRoutingPolicy(raw);
+  const next: MailerRoutingPolicy = {
+    ...normalized,
+    updatedAt: new Date().toISOString(),
+  };
+  db.prepare(
+    "INSERT INTO admin_settings (key, value) VALUES ('mailerRoutingPolicy', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+  ).run(JSON.stringify(next));
+  return next;
 }
 
 export function createVisitorAlert(input: {

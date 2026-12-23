@@ -8,6 +8,7 @@ import type {
   EmailProviderId,
   EmailWaveRecord,
   EmailWaveStatus,
+  MailerRoutingPolicy,
   NewsletterCampaignRecord,
   NewsletterSendLogRecord,
   NewsletterSubscriberRecord,
@@ -20,12 +21,14 @@ import type {
 import {
   addSentLogsToQuotaStatus,
   buildMultiProviderQuotaStatus,
+  createDefaultMailerRoutingPolicy,
   dispatchWithProviderOverflow,
   EMAIL_PROVIDER_META,
   type EmailProviderConfigMap,
   getConfiguredEmailProviders,
   hasAnyEmailProviderConfigured,
   isEmailProviderId,
+  normalizeMailerRoutingPolicy,
   parsePreferredEmailRoute,
 } from '../src/utils/emailProviders';
 import {
@@ -936,12 +939,45 @@ export function buildCombinedQuotaExhaustedMessage(quotaStatus: ResendQuotaStatu
     .join(' + ')}. Remaining recipients paused cleanly.`;
 }
 
+export async function getMailerRoutingPolicyD1(db: D1Database): Promise<MailerRoutingPolicy> {
+  try {
+    const row = await db
+      .prepare("SELECT value FROM admin_settings WHERE key = 'mailerRoutingPolicy' LIMIT 1")
+      .first<{ value?: string }>();
+    if (row?.value) {
+      return normalizeMailerRoutingPolicy(JSON.parse(row.value));
+    }
+  } catch {
+    // Fall back safely to defaults when setting does not exist or D1 is unavailable
+  }
+  return createDefaultMailerRoutingPolicy();
+}
+
+export async function saveMailerRoutingPolicyD1(
+  db: D1Database,
+  raw: unknown
+): Promise<MailerRoutingPolicy> {
+  const normalized = normalizeMailerRoutingPolicy(raw);
+  const next: MailerRoutingPolicy = {
+    ...normalized,
+    updatedAt: new Date().toISOString(),
+  };
+  await db
+    .prepare(
+      "INSERT INTO admin_settings (key, value) VALUES ('mailerRoutingPolicy', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+    )
+    .bind(JSON.stringify(next))
+    .run();
+  return next;
+}
+
 export async function dispatchMultiProviderBatchD1(
   db: D1Database,
   env: PagesEnv,
   options: {
     preferredRoute?: EmailDispatchRoute;
     primaryProvider?: EmailProviderId;
+    mailerPolicy?: MailerRoutingPolicy | null;
     precomputedQuotaStatus?: ResendQuotaStatus;
     unsubSecret: string;
     campaignId: string;
@@ -961,15 +997,23 @@ export async function dispatchMultiProviderBatchD1(
     delayMs: number;
   }
 ) {
-  const quotaStatus = options.isTest
-    ? buildMultiProviderQuotaStatus({}, 0, getEmailProviderConfigD1(env))
-    : options.precomputedQuotaStatus ?? (await getResendUsage24hD1(db, env));
+  const [quotaStatus, mailerPolicy] = await Promise.all([
+    options.isTest
+      ? Promise.resolve(buildMultiProviderQuotaStatus({}, 0, getEmailProviderConfigD1(env)))
+      : options.precomputedQuotaStatus
+      ? Promise.resolve(options.precomputedQuotaStatus)
+      : getResendUsage24hD1(db, env),
+    options.mailerPolicy !== undefined
+      ? Promise.resolve(options.mailerPolicy)
+      : getMailerRoutingPolicyD1(db),
+  ]);
 
   return dispatchWithProviderOverflow({
     env: getEmailProviderConfigD1(env),
     quotaStatus,
     preferredRoute: parsePreferredEmailRoute(options.preferredRoute),
     primaryProvider: options.primaryProvider,
+    mailerPolicy,
     unsubSecret: options.unsubSecret,
     campaignId: options.campaignId,
     recipients: options.recipients,

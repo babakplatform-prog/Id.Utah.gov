@@ -59,6 +59,7 @@ import {
   generateIdD1,
   getConfiguredEmailProvidersD1,
   getEmailProviderConfigD1,
+  getMailerRoutingPolicyD1,
   getResendUsage24hD1,
   getSubscriberAggregatesD1,
   getTotalRemainingQuota,
@@ -87,6 +88,7 @@ import {
   recordSendLogsAndStatsD1,
   requeueFailedDripItemsD1,
   runDripWaveD1,
+  saveMailerRoutingPolicyD1,
   updateDripCampaignConfigD1,
   updateDripCampaignControlD1,
   updateSubscriberStatusD1,
@@ -2667,9 +2669,10 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
           )
           .catch(() => [] as Array<{ id: string; eventType: string; createdAt: string }>),
       ]);
-      const [page, emailWaves] = await Promise.all([
+      const [page, emailWaves, mailerPolicy] = await Promise.all([
         listSubscribersPaginatedD1(db, limitParam, offsetParam, undefined, aggregates.counts),
         listEmailWavesD1(db, aggregates.waveStatsMap),
+        getMailerRoutingPolicyD1(db),
       ]);
       return jsonResponse({
         subscribers: page.subscribers,
@@ -2683,6 +2686,7 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
         subscriberCounts: aggregates.counts,
         tagCounts: aggregates.tagCounts,
         resendQuota,
+        mailerPolicy,
         campaigns,
         sendLogs,
         dripCampaigns,
@@ -3469,10 +3473,48 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
 
   // GET /api/admin/newsletter/quota (lightweight real-time 24h quota poll)
   if (method === 'GET' && subPath === 'admin/newsletter/quota') {
-    const resendQuota = await getResendUsage24hD1(db, env);
+    const [resendQuota, mailerPolicy] = await Promise.all([
+      getResendUsage24hD1(db, env),
+      getMailerRoutingPolicyD1(db),
+    ]);
     return jsonResponse({
       resendQuota,
+      mailerPolicy,
       checkedAt: new Date().toISOString(),
+    });
+  }
+
+  // GET /api/admin/newsletter/mailer-policy
+  if (method === 'GET' && subPath === 'admin/newsletter/mailer-policy') {
+    const [mailerPolicy, resendQuota] = await Promise.all([
+      getMailerRoutingPolicyD1(db),
+      getResendUsage24hD1(db, env),
+    ]);
+    return jsonResponse({ mailerPolicy, resendQuota });
+  }
+
+  // PUT /api/admin/newsletter/mailer-policy (Admin/Owner only — 1 D1 row write on save)
+  if (method === 'PUT' && subPath === 'admin/newsletter/mailer-policy') {
+    const authCheck = await verifyAdminRequestD1(request, db, env, d1QuotaExceeded);
+    if (!authCheck.authorized) {
+      return jsonResponse({ error: 'Admin authentication required.' }, 401);
+    }
+    if (authCheck.user && authCheck.user.role === 'sender') {
+      return jsonResponse(
+        { error: 'Only Admin or Owner accounts can modify Mailer Controls and Warm-Up limits.' },
+        403
+      );
+    }
+    const body = await readJsonBody(request);
+    const payload =
+      body.mailerPolicy && typeof body.mailerPolicy === 'object' ? body.mailerPolicy : body;
+    const mailerPolicy = await saveMailerRoutingPolicyD1(db, payload);
+    const resendQuota = await getResendUsage24hD1(db, env);
+    return jsonResponse({
+      ok: true,
+      mailerPolicy,
+      resendQuota,
+      message: 'Mailer routing controls and warm-up caps saved.',
     });
   }
 

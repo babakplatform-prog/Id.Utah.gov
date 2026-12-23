@@ -82,8 +82,10 @@ import {
   findAdminUserByEmail,
   findAdminUserById,
   getAdminPasswordReset,
+  getMailerRoutingPolicy,
   incrementAdminPasswordResetAttempts,
   listAdminUsers,
+  saveMailerRoutingPolicy,
   touchAdminUserLastLogin,
   updateAdminUserPassword,
   upsertAdminPasswordReset,
@@ -1714,6 +1716,7 @@ app.get('/api/admin/newsletter', (req, res) => {
     recentPortalVisits: listRecentPortalVisits(72, 250),
     resendConfigured: hasAnyEmailProviderConfigured(providerConfig),
     configuredProviders: getConfiguredEmailProviders(providerConfig),
+    mailerPolicy: getMailerRoutingPolicy(),
     webhookConfigured: Boolean(process.env.RESEND_WEBHOOK_SECRET && process.env.RESEND_WEBHOOK_SECRET.trim()),
     unsubscribeSecretConfigured: Boolean(process.env.UNSUBSCRIBE_SECRET && process.env.UNSUBSCRIBE_SECRET.trim()),
     defaultFromEmail: REQUIRED_FROM_EMAIL,
@@ -2510,7 +2513,39 @@ async function queryDnsRecords(
 app.get('/api/admin/newsletter/quota', (_req, res) => {
   res.json({
     resendQuota: getResendUsage24h(),
+    mailerPolicy: getMailerRoutingPolicy(),
     checkedAt: new Date().toISOString(),
+  });
+});
+
+app.get('/api/admin/newsletter/mailer-policy', (_req, res) => {
+  res.json({
+    mailerPolicy: getMailerRoutingPolicy(),
+    resendQuota: getResendUsage24h(),
+  });
+});
+
+app.put('/api/admin/newsletter/mailer-policy', async (req, res) => {
+  const authCheck = await verifyAdminRequest(req);
+  if (!authCheck.authorized) {
+    res.status(401).json({ error: 'Admin authentication required.' });
+    return;
+  }
+  if (authCheck.user && authCheck.user.role === 'sender') {
+    res.status(403).json({
+      error: 'Only Admin or Owner accounts can modify Mailer Controls and Warm-Up limits.',
+    });
+    return;
+  }
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const payload =
+    body.mailerPolicy && typeof body.mailerPolicy === 'object' ? body.mailerPolicy : body;
+  const mailerPolicy = saveMailerRoutingPolicy(payload);
+  res.json({
+    ok: true,
+    mailerPolicy,
+    resendQuota: getResendUsage24h(),
+    message: 'Mailer routing controls and warm-up caps saved.',
   });
 });
 
@@ -2840,6 +2875,7 @@ app.post('/api/admin/newsletter/campaigns/send-batch', async (req, res) => {
     env: providerConfig,
     quotaStatus: preflightQuota,
     preferredRoute: parsed.providerRoute,
+    mailerPolicy: getMailerRoutingPolicy(),
     unsubSecret,
     campaignId,
     recipients: activeBatch.map((s) => ({
@@ -2970,6 +3006,7 @@ app.post('/api/admin/newsletter/campaigns/:id/retry-failed', async (req, res) =>
     env: providerConfig,
     quotaStatus: getResendUsage24h(),
     preferredRoute,
+    mailerPolicy: getMailerRoutingPolicy(),
     unsubSecret,
     campaignId,
     recipients: eligible,
@@ -3178,6 +3215,7 @@ app.post('/api/admin/newsletter/send', async (req, res) => {
     quotaStatus: getResendUsage24h(),
     preferredRoute: parsed.providerRoute,
     primaryProvider,
+    mailerPolicy: getMailerRoutingPolicy(),
     unsubSecret,
     campaignId,
     recipients,
@@ -3432,6 +3470,7 @@ async function processDripWave(dripId: string, allowPaused = false) {
         env: providerConfig,
         quotaStatus: getResendUsage24h(),
         preferredRoute: drip.providerRoute ?? 'auto',
+        mailerPolicy: getMailerRoutingPolicy(),
         unsubSecret,
         campaignId: drip.campaignId || drip.id,
         recipients: toSend.map((r) => ({

@@ -3,6 +3,10 @@ import type {
   EmailProviderDiagnosticItem,
   EmailProviderId,
   EmailProviderQuotaDetail,
+  MailerPolicyPresetId,
+  MailerProviderPolicy,
+  MailerRoutingMode,
+  MailerRoutingPolicy,
   NewsletterSendLogRecord,
   ResendQuotaStatus,
 } from '../types/portal';
@@ -201,32 +205,212 @@ export const WAVE_ROTATION_ORDER: EmailProviderId[] = [
   'mailgun',
 ];
 
+export const DEFAULT_MAILER_PROVIDER_POLICIES: Record<EmailProviderId, MailerProviderPolicy> = {
+  resend: { mode: 'active', dailyCap: 85, maxPerBatch: 50, pacingMs: 350 },
+  brevo: { mode: 'active', dailyCap: 250, maxPerBatch: 50, pacingMs: 300 },
+  // Elastic Email starts in Warm-Up mode so new accounts never blast bulk on day 1
+  elasticemail: { mode: 'warmup', dailyCap: 15, maxPerBatch: 10, pacingMs: 1200 },
+  mailersend: { mode: 'active', dailyCap: 80, maxPerBatch: 15, pacingMs: 750 },
+  mailtrap: { mode: 'active', dailyCap: 120, maxPerBatch: 15, pacingMs: 650 },
+  mailgun: { mode: 'active', dailyCap: 85, maxPerBatch: 50, pacingMs: 350 },
+};
+
+export function createDefaultMailerRoutingPolicy(): MailerRoutingPolicy {
+  const providers = {} as Record<EmailProviderId, MailerProviderPolicy>;
+  for (const id of EMAIL_PROVIDER_ORDER) {
+    providers[id] = { ...DEFAULT_MAILER_PROVIDER_POLICIES[id] };
+  }
+  return {
+    defaultRoute: 'auto',
+    autoBenchOnError: true,
+    providers,
+    updatedAt: '',
+  };
+}
+
+export function buildMailerPolicyPreset(presetId: MailerPolicyPresetId): MailerRoutingPolicy {
+  const base = createDefaultMailerRoutingPolicy();
+  if (presetId === 'pause_new') {
+    base.providers.resend = { mode: 'active', dailyCap: 75, maxPerBatch: 50, pacingMs: 400 };
+    base.providers.brevo = { mode: 'active', dailyCap: 225, maxPerBatch: 50, pacingMs: 350 };
+    base.providers.elasticemail = { mode: 'paused', dailyCap: 0, maxPerBatch: 10, pacingMs: 1200 };
+    base.providers.mailersend = { mode: 'active', dailyCap: 75, maxPerBatch: 15, pacingMs: 800 };
+    base.providers.mailtrap = { mode: 'active', dailyCap: 110, maxPerBatch: 15, pacingMs: 700 };
+    base.providers.mailgun = { mode: 'active', dailyCap: 75, maxPerBatch: 50, pacingMs: 400 };
+    return base;
+  }
+  if (presetId === 'full_balanced') {
+    base.providers.resend = { mode: 'active', dailyCap: 90, maxPerBatch: 50, pacingMs: 300 };
+    base.providers.brevo = { mode: 'active', dailyCap: 270, maxPerBatch: 50, pacingMs: 250 };
+    base.providers.elasticemail = { mode: 'active', dailyCap: 90, maxPerBatch: 15, pacingMs: 750 };
+    base.providers.mailersend = { mode: 'active', dailyCap: 90, maxPerBatch: 15, pacingMs: 650 };
+    base.providers.mailtrap = { mode: 'active', dailyCap: 135, maxPerBatch: 15, pacingMs: 550 };
+    base.providers.mailgun = { mode: 'active', dailyCap: 90, maxPerBatch: 50, pacingMs: 300 };
+    return base;
+  }
+  // 'safe_warmup'
+  return base;
+}
+
+export function normalizeMailerRoutingPolicy(raw: unknown): MailerRoutingPolicy {
+  const defaults = createDefaultMailerRoutingPolicy();
+  if (!raw || typeof raw !== 'object') {
+    return defaults;
+  }
+  const obj = raw as Record<string, unknown>;
+  const rawProviders =
+    obj.providers && typeof obj.providers === 'object'
+      ? (obj.providers as Record<string, unknown>)
+      : {};
+
+  const providers = {} as Record<EmailProviderId, MailerProviderPolicy>;
+  for (const id of EMAIL_PROVIDER_ORDER) {
+    const def = defaults.providers[id];
+    const hardLimit = EMAIL_PROVIDER_META[id].dailyLimit;
+    const item =
+      rawProviders[id] && typeof rawProviders[id] === 'object'
+        ? (rawProviders[id] as Record<string, unknown>)
+        : {};
+    const rawMode = String(item.mode ?? def.mode).trim().toLowerCase();
+    const mode: MailerRoutingMode =
+      rawMode === 'active' || rawMode === 'warmup' || rawMode === 'paused'
+        ? rawMode
+        : def.mode;
+
+    const rawCap = Number(item.dailyCap);
+    const defaultCap = mode === 'paused' ? 0 : mode === 'warmup' ? Math.min(20, hardLimit) : def.dailyCap;
+    const dailyCap =
+      mode === 'paused'
+        ? 0
+        : Number.isFinite(rawCap)
+        ? Math.max(1, Math.min(hardLimit, Math.floor(rawCap)))
+        : defaultCap;
+
+    const rawBatch = Number(item.maxPerBatch);
+    const maxBatchCeiling = INDIVIDUAL_CALL_PROVIDERS.has(id) ? 25 : 100;
+    const maxPerBatch = Number.isFinite(rawBatch)
+      ? Math.max(1, Math.min(maxBatchCeiling, Math.floor(rawBatch)))
+      : def.maxPerBatch;
+
+    const rawPacing = Number(item.pacingMs);
+    const pacingMs = Number.isFinite(rawPacing)
+      ? Math.max(0, Math.min(5000, Math.floor(rawPacing)))
+      : def.pacingMs;
+
+    providers[id] = { mode, dailyCap, maxPerBatch, pacingMs };
+  }
+
+  return {
+    defaultRoute: parsePreferredEmailRoute(obj.defaultRoute ?? defaults.defaultRoute),
+    autoBenchOnError: obj.autoBenchOnError !== false,
+    providers,
+    updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt.slice(0, 64) : '',
+  };
+}
+
+export function getEffectiveProviderSafeRemaining(
+  provider: EmailProviderId,
+  quotaStatus: ResendQuotaStatus | null | undefined,
+  policy?: MailerRoutingPolicy | null
+): number {
+  const detail = quotaStatus?.providers?.[provider];
+  if (detail && !detail.configured) return 0;
+  const hardLimit = detail?.dailyLimit ?? EMAIL_PROVIDER_META[provider].dailyLimit;
+  const used = detail?.usedLast24h ?? 0;
+  const hardRemaining = detail ? Math.max(0, detail.remainingLast24h) : Math.max(0, hardLimit - used);
+  if (!policy) return hardRemaining;
+  const provPolicy = policy.providers?.[provider];
+  if (!provPolicy || provPolicy.mode === 'paused') return 0;
+  const safeCap = Math.max(0, Math.min(hardLimit, provPolicy.dailyCap));
+  const safeRemaining = Math.max(0, safeCap - used);
+  return Math.min(hardRemaining, safeRemaining);
+}
+
+export function computeEffectiveMailerPoolSummary(
+  quotaStatus: ResendQuotaStatus | null | undefined,
+  policy?: MailerRoutingPolicy | null
+) {
+  const normalized = normalizeMailerRoutingPolicy(policy);
+  const configured = quotaStatus?.configuredProviders ?? [];
+  let activeCount = 0;
+  let warmupCount = 0;
+  let pausedCount = 0;
+  let totalHardDailyLimit = 0;
+  let totalSafeDailyCap = 0;
+  let totalSafeRemaining = 0;
+
+  for (const id of configured) {
+    const provPolicy = normalized.providers[id];
+    const hardLimit = quotaStatus?.providers?.[id]?.dailyLimit ?? EMAIL_PROVIDER_META[id].dailyLimit;
+    totalHardDailyLimit += hardLimit;
+    if (provPolicy.mode === 'paused') {
+      pausedCount += 1;
+    } else if (provPolicy.mode === 'warmup') {
+      warmupCount += 1;
+      totalSafeDailyCap += Math.min(hardLimit, provPolicy.dailyCap);
+      totalSafeRemaining += getEffectiveProviderSafeRemaining(id, quotaStatus, normalized);
+    } else {
+      activeCount += 1;
+      totalSafeDailyCap += Math.min(hardLimit, provPolicy.dailyCap);
+      totalSafeRemaining += getEffectiveProviderSafeRemaining(id, quotaStatus, normalized);
+    }
+  }
+
+  return {
+    activeCount,
+    warmupCount,
+    pausedCount,
+    enabledCount: activeCount + warmupCount,
+    totalHardDailyLimit,
+    totalSafeDailyCap,
+    totalSafeRemaining,
+    defaultRoute: normalized.defaultRoute,
+  };
+}
+
 /**
  * Assigns a dedicated primary mailer per wave across configured providers
- * (cycling across healthy configured providers with remaining 24h headroom).
+ * (cycling across healthy configured providers with remaining 24h headroom,
+ * while automatically skipping paused mailers and preferring bulk-active mailers over warm-up accounts).
  */
 export function assignWaveRotationProviders(
   waveCount: number,
   configuredProviders: EmailProviderId[],
-  quotaStatus?: ResendQuotaStatus | null
+  quotaStatus?: ResendQuotaStatus | null,
+  mailerPolicy?: MailerRoutingPolicy | null
 ): Array<EmailProviderId | undefined> {
-  const ordered = WAVE_ROTATION_ORDER.filter((id) => configuredProviders.includes(id));
+  const normalizedPolicy = mailerPolicy ? normalizeMailerRoutingPolicy(mailerPolicy) : null;
+  if (normalizedPolicy && normalizedPolicy.defaultRoute !== 'auto') {
+    const pinned = normalizedPolicy.defaultRoute;
+    const usable =
+      configuredProviders.includes(pinned) && normalizedPolicy.providers[pinned].mode !== 'paused';
+    return Array.from({ length: Math.max(0, waveCount) }, () => (usable ? pinned : undefined));
+  }
+
+  const baseOrdered = WAVE_ROTATION_ORDER.filter((id) => {
+    if (!configuredProviders.includes(id)) return false;
+    if (normalizedPolicy && normalizedPolicy.providers[id].mode === 'paused') return false;
+    return true;
+  });
+
+  // Put bulk-ready ('active') mailers ahead of 'warmup' mailers so new accounts stay gentle
+  const ordered = normalizedPolicy
+    ? [
+        ...baseOrdered.filter((id) => normalizedPolicy.providers[id].mode === 'active'),
+        ...baseOrdered.filter((id) => normalizedPolicy.providers[id].mode === 'warmup'),
+      ]
+    : baseOrdered;
+
   if (ordered.length === 0 || waveCount <= 0) {
     return Array.from({ length: Math.max(0, waveCount) }, () => undefined);
   }
   const simRemaining: Record<EmailProviderId, number> = {
-    resend: quotaStatus?.providers?.resend?.remainingLast24h ?? EMAIL_PROVIDER_META.resend.dailyLimit,
-    brevo: quotaStatus?.providers?.brevo?.remainingLast24h ?? EMAIL_PROVIDER_META.brevo.dailyLimit,
-    elasticemail:
-      quotaStatus?.providers?.elasticemail?.remainingLast24h ??
-      EMAIL_PROVIDER_META.elasticemail.dailyLimit,
-    mailersend:
-      quotaStatus?.providers?.mailersend?.remainingLast24h ??
-      EMAIL_PROVIDER_META.mailersend.dailyLimit,
-    mailtrap:
-      quotaStatus?.providers?.mailtrap?.remainingLast24h ?? EMAIL_PROVIDER_META.mailtrap.dailyLimit,
-    mailgun:
-      quotaStatus?.providers?.mailgun?.remainingLast24h ?? EMAIL_PROVIDER_META.mailgun.dailyLimit,
+    resend: getEffectiveProviderSafeRemaining('resend', quotaStatus, normalizedPolicy),
+    brevo: getEffectiveProviderSafeRemaining('brevo', quotaStatus, normalizedPolicy),
+    elasticemail: getEffectiveProviderSafeRemaining('elasticemail', quotaStatus, normalizedPolicy),
+    mailersend: getEffectiveProviderSafeRemaining('mailersend', quotaStatus, normalizedPolicy),
+    mailtrap: getEffectiveProviderSafeRemaining('mailtrap', quotaStatus, normalizedPolicy),
+    mailgun: getEffectiveProviderSafeRemaining('mailgun', quotaStatus, normalizedPolicy),
   };
 
   const result: Array<EmailProviderId | undefined> = [];
@@ -240,7 +424,11 @@ export function assignWaveRotationProviders(
       if (simRemaining[candidate] > 0) {
         chosen = candidate;
         chosenIdx = idx;
-        simRemaining[candidate] = Math.max(0, simRemaining[candidate] - 50);
+        const stepCost =
+          normalizedPolicy?.providers[candidate].mode === 'warmup'
+            ? Math.max(1, normalizedPolicy.providers[candidate].maxPerBatch)
+            : 50;
+        simRemaining[candidate] = Math.max(0, simRemaining[candidate] - stepCost);
         break;
       }
     }
@@ -2305,6 +2493,7 @@ export async function dispatchWithProviderOverflow(options: {
   quotaStatus: ResendQuotaStatus;
   preferredRoute?: EmailDispatchRoute;
   primaryProvider?: EmailProviderId;
+  mailerPolicy?: MailerRoutingPolicy | null;
   unsubSecret: string;
   campaignId: string;
   recipients: EmailRecipientTarget[];
@@ -2333,8 +2522,8 @@ export async function dispatchWithProviderOverflow(options: {
     };
   }
 
-  const configured = getConfiguredEmailProviders(options.env);
-  if (configured.length === 0) {
+  const allConfigured = getConfiguredEmailProviders(options.env);
+  if (allConfigured.length === 0) {
     return {
       sentCount: 0,
       failedCount: options.recipients.length,
@@ -2347,8 +2536,18 @@ export async function dispatchWithProviderOverflow(options: {
     };
   }
 
-  const route = options.preferredRoute ?? 'auto';
-  if (route !== 'auto' && !configured.includes(route)) {
+  const activePolicy = options.mailerPolicy
+    ? normalizeMailerRoutingPolicy(options.mailerPolicy)
+    : null;
+  const requestedRoute = options.preferredRoute ?? 'auto';
+  const route: EmailDispatchRoute =
+    requestedRoute !== 'auto'
+      ? requestedRoute
+      : activePolicy
+      ? activePolicy.defaultRoute
+      : 'auto';
+
+  if (route !== 'auto' && !allConfigured.includes(route)) {
     return {
       sentCount: 0,
       failedCount: options.recipients.length,
@@ -2361,25 +2560,57 @@ export async function dispatchWithProviderOverflow(options: {
     };
   }
 
-  // Pre-compute remaining daily quota BEFORE generating HMAC signatures and full HTML emails
+  if (route !== 'auto' && activePolicy && !options.isTest && activePolicy.providers[route].mode === 'paused') {
+    return {
+      sentCount: 0,
+      failedCount: options.recipients.length,
+      dailyQuotaExceeded: false,
+      errors: [
+        `${EMAIL_PROVIDER_META[route].label} is currently Paused in Admin Mailer Controls. Switch it to Active or Warm-Up, or switch Default Route back to Smart Auto.`,
+      ],
+      logs: [],
+      providersUsed: [],
+    };
+  }
+
+  const configured =
+    activePolicy && !options.isTest
+      ? allConfigured.filter((id) => activePolicy.providers[id].mode !== 'paused')
+      : allConfigured;
+
+  if (route === 'auto' && configured.length === 0) {
+    return {
+      sentCount: 0,
+      failedCount: options.recipients.length,
+      dailyQuotaExceeded: false,
+      errors: [
+        'All configured email accounts are currently Paused in Admin Mailer Controls. Enable at least one mailer to send.',
+      ],
+      logs: [],
+      providersUsed: [],
+    };
+  }
+
+  // Pre-compute remaining safe daily quota BEFORE generating HMAC signatures and full HTML emails
   const remainingQuotaMap = new Map<EmailProviderId, number>();
   let totalRemainingCapacity = 0;
   for (const id of configured) {
-    const detail = options.quotaStatus.providers?.[id];
     const remaining = options.isTest
       ? options.recipients.length
-      : detail
-      ? detail.remainingLast24h
-      : EMAIL_PROVIDER_META[id].dailyLimit;
+      : getEffectiveProviderSafeRemaining(id, options.quotaStatus, activePolicy);
     const clamped = Math.max(0, remaining);
     remainingQuotaMap.set(id, clamped);
     totalRemainingCapacity += clamped;
   }
 
   if (route === 'auto' && !options.isTest && totalRemainingCapacity <= 0) {
-    const summaryQuotaMsg = `Combined daily quota reached across ${configured
-      .map((id) => `${EMAIL_PROVIDER_META[id].label} (${EMAIL_PROVIDER_META[id].dailyLimit}/d)`)
-      .join(' + ')}. Remaining recipients paused cleanly.`;
+    const summaryQuotaMsg = activePolicy
+      ? `Safe daily cap reached across active mailers (${configured
+          .map((id) => `${EMAIL_PROVIDER_META[id].label} (${activePolicy.providers[id].dailyCap}/d)`)
+          .join(' + ')}). Remaining recipients paused cleanly.`
+      : `Combined daily quota reached across ${configured
+          .map((id) => `${EMAIL_PROVIDER_META[id].label} (${EMAIL_PROVIDER_META[id].dailyLimit}/d)`)
+          .join(' + ')}. Remaining recipients paused cleanly.`;
     return {
       sentCount: 0,
       failedCount: options.recipients.length,
@@ -2389,6 +2620,11 @@ export async function dispatchWithProviderOverflow(options: {
       providersUsed: [],
     };
   }
+
+  const getProviderDelayMs = (id: EmailProviderId): number => {
+    const policyPacing = activePolicy ? activePolicy.providers[id].pacingMs : 0;
+    return Math.max(options.delayMs, policyPacing);
+  };
 
   const allPrepared = await prepareRecipientMessages({
     unsubSecret: options.unsubSecret,
@@ -2407,13 +2643,68 @@ export async function dispatchWithProviderOverflow(options: {
     isTest: options.isTest,
   });
 
-  // Explicit single-provider route (no cross-provider overflow)
+  // Explicit or pinned single-provider route (no cross-provider overflow, honors warm-up & safe caps!)
   if (route !== 'auto') {
-    return runSingleProviderDispatch(route, options.env, allPrepared, {
+    const provPolicy = activePolicy?.providers[route];
+    const safeRemaining = options.isTest
+      ? allPrepared.length
+      : getEffectiveProviderSafeRemaining(route, options.quotaStatus, activePolicy);
+
+    if (activePolicy && !options.isTest && safeRemaining <= 0) {
+      return {
+        sentCount: 0,
+        failedCount: allPrepared.length,
+        dailyQuotaExceeded: true,
+        errors: [
+          `${EMAIL_PROVIDER_META[route].label} reached its safe daily cap (${provPolicy?.dailyCap ?? EMAIL_PROVIDER_META[route].dailyLimit}/day). Increase the cap in Admin Mailer Controls or switch to Smart Auto.`,
+        ],
+        logs: [],
+        providersUsed: [],
+      };
+    }
+
+    const batchLimit =
+      activePolicy && !options.isTest && provPolicy
+        ? provPolicy.mode === 'warmup'
+          ? Math.min(safeRemaining, provPolicy.maxPerBatch)
+          : Math.min(safeRemaining, allPrepared.length)
+        : allPrepared.length;
+
+    const allowedBatch = allPrepared.slice(0, Math.max(0, batchLimit));
+    const heldBack = allPrepared.slice(allowedBatch.length);
+
+    const singleRes = await runSingleProviderDispatch(route, options.env, allowedBatch, {
       campaignId: options.campaignId,
       waveTag: options.waveTag,
-      delayMs: options.delayMs,
+      delayMs: getProviderDelayMs(route),
     });
+
+    if (heldBack.length > 0) {
+      const capReason =
+        provPolicy?.mode === 'warmup'
+          ? `${EMAIL_PROVIDER_META[route].label} is in Warm-Up mode (max ${provPolicy.maxPerBatch}/batch, ${provPolicy.dailyCap}/day). ${heldBack.length} remaining recipients were held back to protect the account.`
+          : `${EMAIL_PROVIDER_META[route].label} reached its safe daily cap (${provPolicy?.dailyCap}/day). ${heldBack.length} remaining recipients were paused cleanly.`;
+      const heldLogs: MultiProviderSendLogItem[] = heldBack.map((m) => ({
+        campaignId: options.campaignId,
+        subscriberId: m.recipient.id,
+        recipientEmail: m.recipient.email,
+        resendMessageId: '',
+        provider: route,
+        status: 'failed',
+        waveTag: m.recipient.waveTag || options.waveTag || '',
+      }));
+      return {
+        ...singleRes,
+        failedCount: singleRes.failedCount + heldBack.length,
+        dailyQuotaExceeded:
+          singleRes.dailyQuotaExceeded ||
+          (provPolicy ? safeRemaining <= allowedBatch.length : false),
+        errors: [...singleRes.errors, capReason],
+        logs: [...singleRes.logs, ...heldLogs],
+      };
+    }
+
+    return singleRes;
   }
 
   const pendingQueue = [...allPrepared];
@@ -2423,6 +2714,7 @@ export async function dispatchWithProviderOverflow(options: {
   const providerCounts: Partial<Record<EmailProviderId, number>> = {};
   const disabledProviders = new Set<EmailProviderId>();
   const sliceCappedInThisRequest = new Set<EmailProviderId>();
+  const autoBenchOnError = activePolicy ? activePolicy.autoBenchOnError : true;
   let anyProviderHitQuota = false;
   let totalSent = 0;
 
@@ -2435,6 +2727,31 @@ export async function dispatchWithProviderOverflow(options: {
         (remainingQuotaMap.get(id) ?? 0) > 0
     );
 
+  const computeProviderSliceCap = (
+    id: EmailProviderId,
+    rawRem: number,
+    queueLen: number
+  ): number => {
+    let cap = rawRem;
+    const provPolicy = activePolicy?.providers[id];
+    if (provPolicy && !options.isTest) {
+      // Warm-up accounts strictly never exceed their maxPerBatch cap (even if no backup exists)
+      if (provPolicy.mode === 'warmup') {
+        cap = Math.min(cap, provPolicy.maxPerBatch);
+      } else if (queueLen > provPolicy.maxPerBatch && hasOtherHealthyProvider(id)) {
+        cap = Math.min(cap, provPolicy.maxPerBatch);
+      }
+    }
+    if (
+      INDIVIDUAL_CALL_PROVIDERS.has(id) &&
+      queueLen > INDIVIDUAL_PROVIDER_SAFE_SLICE_MAX &&
+      hasOtherHealthyProvider(id)
+    ) {
+      cap = Math.min(cap, INDIVIDUAL_PROVIDER_SAFE_SLICE_MAX);
+    }
+    return Math.max(0, cap);
+  };
+
   const runAllocationSlice = async (
     provider: EmailProviderId,
     batchForProvider: PreparedRecipientMessage[]
@@ -2443,7 +2760,7 @@ export async function dispatchWithProviderOverflow(options: {
     const res = await runSingleProviderDispatch(provider, options.env, batchForProvider, {
       campaignId: options.campaignId,
       waveTag: options.waveTag,
-      delayMs: options.delayMs,
+      delayMs: getProviderDelayMs(provider),
     });
 
     if (res.sentCount > 0) {
@@ -2455,11 +2772,12 @@ export async function dispatchWithProviderOverflow(options: {
     }
 
     const shouldFailoverAllUnsent = Boolean(
-      res.dailyQuotaExceeded ||
-        res.authFailed ||
-        res.providerUnavailable ||
-        res.rateLimited ||
-        (res.sentCount === 0 && res.failedCount === batchForProvider.length)
+      autoBenchOnError &&
+        (res.dailyQuotaExceeded ||
+          res.authFailed ||
+          res.providerUnavailable ||
+          res.rateLimited ||
+          (res.sentCount === 0 && res.failedCount === batchForProvider.length))
     );
 
     if (res.dailyQuotaExceeded) {
@@ -2467,10 +2785,8 @@ export async function dispatchWithProviderOverflow(options: {
       remainingQuotaMap.set(provider, 0);
       disabledProviders.add(provider);
     } else if (
-      res.authFailed ||
-      res.providerUnavailable ||
-      res.rateLimited ||
-      shouldFailoverAllUnsent
+      autoBenchOnError &&
+      (res.authFailed || res.providerUnavailable || res.rateLimited || shouldFailoverAllUnsent)
     ) {
       remainingQuotaMap.set(provider, 0);
       disabledProviders.add(provider);
@@ -2507,39 +2823,37 @@ export async function dispatchWithProviderOverflow(options: {
 
   if (dedicatedPrimary) {
     const rawPrimaryCap = remainingQuotaMap.get(dedicatedPrimary) ?? 0;
-    // Keep individual-call mailers safely below Cloudflare Workers' 50-subrequest limit when backup mailers exist
-    const subrequestSafeCap =
-      INDIVIDUAL_CALL_PROVIDERS.has(dedicatedPrimary) &&
-      pendingQueue.length > INDIVIDUAL_PROVIDER_SAFE_SLICE_MAX &&
-      hasOtherHealthyProvider(dedicatedPrimary)
-        ? Math.min(rawPrimaryCap, INDIVIDUAL_PROVIDER_SAFE_SLICE_MAX)
-        : rawPrimaryCap;
+    const safeSliceCap = computeProviderSliceCap(
+      dedicatedPrimary,
+      rawPrimaryCap,
+      pendingQueue.length
+    );
 
-    if (subrequestSafeCap > 0 && pendingQueue.length > 0) {
-      if (subrequestSafeCap < Math.min(rawPrimaryCap, pendingQueue.length)) {
+    if (safeSliceCap > 0 && pendingQueue.length > 0) {
+      if (
+        safeSliceCap < Math.min(rawPrimaryCap, pendingQueue.length) ||
+        activePolicy?.providers[dedicatedPrimary]?.mode === 'warmup'
+      ) {
         sliceCappedInThisRequest.add(dedicatedPrimary);
       }
-      const batchForPrimary = pendingQueue.splice(0, subrequestSafeCap);
+      const batchForPrimary = pendingQueue.splice(0, safeSliceCap);
       await runAllocationSlice(dedicatedPrimary, batchForPrimary);
     }
   } else {
     const remainingObj: Partial<Record<EmailProviderId, number>> = {};
     for (const id of configured) {
       const rem = remainingQuotaMap.get(id) ?? 0;
-      const capped =
-        INDIVIDUAL_CALL_PROVIDERS.has(id) &&
-        pendingQueue.length > INDIVIDUAL_PROVIDER_SAFE_SLICE_MAX &&
-        hasOtherHealthyProvider(id)
-          ? Math.min(rem, INDIVIDUAL_PROVIDER_SAFE_SLICE_MAX)
-          : rem;
-      remainingObj[id] = capped;
+      remainingObj[id] = computeProviderSliceCap(id, rem, pendingQueue.length);
     }
     const balancedPlan = allocateProviderBatchCounts(pendingQueue.length, remainingObj, configured);
     const phase1Tasks = balancedPlan
       .map((slice) => {
+        const provPolicy = activePolicy?.providers[slice.provider];
         if (
-          INDIVIDUAL_CALL_PROVIDERS.has(slice.provider) &&
-          slice.count >= INDIVIDUAL_PROVIDER_SAFE_SLICE_MAX
+          (INDIVIDUAL_CALL_PROVIDERS.has(slice.provider) &&
+            slice.count >= INDIVIDUAL_PROVIDER_SAFE_SLICE_MAX) ||
+          (provPolicy && slice.count >= provPolicy.maxPerBatch) ||
+          provPolicy?.mode === 'warmup'
         ) {
           sliceCappedInThisRequest.add(slice.provider);
         }
@@ -2555,28 +2869,25 @@ export async function dispatchWithProviderOverflow(options: {
     }
   }
 
-  // Phase 2: Fast failover recovery across remaining healthy providers (prefers 1-subrequest batch mailers first)
+  // Phase 2: Fast failover recovery across remaining healthy providers (prefers active batch mailers first)
   for (let round = 0; round < configured.length + 1 && pendingQueue.length > 0; round++) {
     const healthyRemaining: Partial<Record<EmailProviderId, number>> = {};
     const eligibleProviders: EmailProviderId[] = [];
     let healthyTotal = 0;
 
-    // First prefer batch-capable providers (1 subrequest for 50 emails) before individual-call mailers
+    // Prefer active batch-capable providers first, then active individual, then warmup accounts last
+    const isWarmup = (id: EmailProviderId) => activePolicy?.providers[id]?.mode === 'warmup';
     const orderedCandidates = [
-      ...configured.filter((id) => !INDIVIDUAL_CALL_PROVIDERS.has(id)),
-      ...configured.filter((id) => INDIVIDUAL_CALL_PROVIDERS.has(id)),
+      ...configured.filter((id) => !isWarmup(id) && !INDIVIDUAL_CALL_PROVIDERS.has(id)),
+      ...configured.filter((id) => !isWarmup(id) && INDIVIDUAL_CALL_PROVIDERS.has(id)),
+      ...configured.filter((id) => isWarmup(id)),
     ];
 
     for (const id of orderedCandidates) {
       if (disabledProviders.has(id) || sliceCappedInThisRequest.has(id)) continue;
       const rem = remainingQuotaMap.get(id) ?? 0;
       if (rem <= 0) continue;
-      const cap =
-        INDIVIDUAL_CALL_PROVIDERS.has(id) &&
-        pendingQueue.length > INDIVIDUAL_PROVIDER_SAFE_SLICE_MAX &&
-        hasOtherHealthyProvider(id)
-          ? Math.min(rem, INDIVIDUAL_PROVIDER_SAFE_SLICE_MAX)
-          : rem;
+      const cap = computeProviderSliceCap(id, rem, pendingQueue.length);
       if (cap > 0) {
         healthyRemaining[id] = cap;
         eligibleProviders.push(id);
@@ -2586,10 +2897,15 @@ export async function dispatchWithProviderOverflow(options: {
     if (healthyTotal <= 0) break;
 
     const batchProvidersAvailable = eligibleProviders.filter(
-      (id) => !INDIVIDUAL_CALL_PROVIDERS.has(id)
+      (id) => !isWarmup(id) && !INDIVIDUAL_CALL_PROVIDERS.has(id)
     );
+    const activeProvidersAvailable = eligibleProviders.filter((id) => !isWarmup(id));
     const targetPool =
-      batchProvidersAvailable.length > 0 ? batchProvidersAvailable : eligibleProviders;
+      batchProvidersAvailable.length > 0
+        ? batchProvidersAvailable
+        : activeProvidersAvailable.length > 0
+        ? activeProvidersAvailable
+        : eligibleProviders;
 
     const recoveryPlan = allocateProviderBatchCounts(
       pendingQueue.length,
@@ -2598,9 +2914,12 @@ export async function dispatchWithProviderOverflow(options: {
     );
     const recoveryTasks = recoveryPlan
       .map((slice) => {
+        const provPolicy = activePolicy?.providers[slice.provider];
         if (
-          INDIVIDUAL_CALL_PROVIDERS.has(slice.provider) &&
-          slice.count >= INDIVIDUAL_PROVIDER_SAFE_SLICE_MAX
+          (INDIVIDUAL_CALL_PROVIDERS.has(slice.provider) &&
+            slice.count >= INDIVIDUAL_PROVIDER_SAFE_SLICE_MAX) ||
+          (provPolicy && slice.count >= provPolicy.maxPerBatch) ||
+          provPolicy?.mode === 'warmup'
         ) {
           sliceCappedInThisRequest.add(slice.provider);
         }
@@ -2619,11 +2938,14 @@ export async function dispatchWithProviderOverflow(options: {
   let dailyQuotaExceeded = false;
   if (pendingQueue.length > 0) {
     const remainingHealthyCapacity = configured.reduce(
-      (sum, id) => sum + (disabledProviders.has(id) ? 0 : remainingQuotaMap.get(id) ?? 0),
+      (sum, id) =>
+        sum +
+        (disabledProviders.has(id) || sliceCappedInThisRequest.has(id)
+          ? 0
+          : remainingQuotaMap.get(id) ?? 0),
       0
     );
     dailyQuotaExceeded = anyProviderHitQuota || remainingHealthyCapacity <= 0;
-    // Only mark as quota exceeded if at least one provider wasn't purely auth-rejected
     if (!anyProviderHitQuota && disabledProviders.size === configured.length && totalSent === 0) {
       dailyQuotaExceeded = false;
     }
@@ -2640,10 +2962,20 @@ export async function dispatchWithProviderOverflow(options: {
       });
     }
     if (dailyQuotaExceeded) {
-      const summaryQuotaMsg = `Combined daily quota reached across ${configured
-        .map((id) => `${EMAIL_PROVIDER_META[id].label} (${EMAIL_PROVIDER_META[id].dailyLimit}/d)`)
-        .join(' + ')}. Remaining recipients paused cleanly.`;
-      if (!aggregatedErrors.some((e) => e.toLowerCase().includes('combined daily quota'))) {
+      const summaryQuotaMsg = activePolicy
+        ? `Safe daily cap or warm-up batch cap reached across active mailers (${configured
+            .map((id) => `${EMAIL_PROVIDER_META[id].label} (${activePolicy.providers[id].dailyCap}/d)`)
+            .join(' + ')}). Remaining recipients paused cleanly.`
+        : `Combined daily quota reached across ${configured
+            .map((id) => `${EMAIL_PROVIDER_META[id].label} (${EMAIL_PROVIDER_META[id].dailyLimit}/d)`)
+            .join(' + ')}. Remaining recipients paused cleanly.`;
+      if (
+        !aggregatedErrors.some(
+          (e) =>
+            e.toLowerCase().includes('combined daily quota') ||
+            e.toLowerCase().includes('safe daily cap')
+        )
+      ) {
         aggregatedErrors.push(summaryQuotaMsg);
       }
     }

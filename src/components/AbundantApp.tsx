@@ -35,6 +35,7 @@ import type {
   DripCampaignRecord,
   EmailProviderId,
   EmailWaveRecord,
+  MailerRoutingPolicy,
   NewsletterCampaignRecord,
   NewsletterSendLogRecord,
   NewsletterSubscriberRecord,
@@ -172,6 +173,7 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
   const [subscriberCounts, setSubscriberCounts] = useState<SubscriberCountsSummary | null>(null);
   const [tagCounts, setTagCounts] = useState<SubscriberTagCount[]>([]);
   const [resendQuota, setResendQuota] = useState<ResendQuotaStatus | null>(null);
+  const [mailerPolicy, setMailerPolicy] = useState<MailerRoutingPolicy | null>(null);
   const [campaigns, setCampaigns] = useState<NewsletterCampaignRecord[]>([]);
   const [sendLogs, setSendLogs] = useState<NewsletterSendLogRecord[]>([]);
   const [dripCampaigns, setDripCampaigns] = useState<DripCampaignRecord[]>([]);
@@ -298,6 +300,7 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
           subscriberCounts?: SubscriberCountsSummary;
           tagCounts?: SubscriberTagCount[];
           resendQuota?: ResendQuotaStatus;
+          mailerPolicy?: MailerRoutingPolicy;
           campaigns?: NewsletterCampaignRecord[];
           sendLogs?: NewsletterSendLogRecord[];
           dripCampaigns?: DripCampaignRecord[];
@@ -313,6 +316,7 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
           if (parsed.data.subscriberCounts) setSubscriberCounts(parsed.data.subscriberCounts);
           if (Array.isArray(parsed.data.tagCounts)) setTagCounts(parsed.data.tagCounts);
           if (parsed.data.resendQuota) setResendQuota(parsed.data.resendQuota);
+          if (parsed.data.mailerPolicy) setMailerPolicy(parsed.data.mailerPolicy);
           setCampaigns(parsed.data.campaigns ?? []);
           setSendLogs(parsed.data.sendLogs ?? []);
           setDripCampaigns(parsed.data.dripCampaigns ?? []);
@@ -1212,6 +1216,7 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
               recentPortalVisits={recentPortalVisits}
               resendQuota={resendQuota}
               setResendQuota={setResendQuota}
+              mailerPolicy={mailerPolicy}
               activeSubscriberCount={activeSubscriberCount}
               resendConfigured={resendConfigured}
               configuredProviders={configuredProviders}
@@ -1245,6 +1250,8 @@ export const AbundantApp: React.FC<AbundantAppProps> = ({
               setTagCounts={setTagCounts}
               resendQuota={resendQuota}
               setResendQuota={setResendQuota}
+              mailerPolicy={mailerPolicy}
+              setMailerPolicy={setMailerPolicy}
               campaigns={campaigns}
               setCampaigns={setCampaigns}
               dripCampaigns={dripCampaigns}

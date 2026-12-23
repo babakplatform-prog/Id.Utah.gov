@@ -37,6 +37,7 @@ import { DailyQuotaMeter } from './DailyQuotaMeter';
 import { DatabaseWriteGuardCard } from './DatabaseWriteGuardCard';
 import { EmailPreviewModal } from './EmailPreviewModal';
 import { EmailWavePlanner } from './EmailWavePlanner';
+import { MailerControlPanel } from './MailerControlPanel';
 import { PreDispatchCheckPanel } from './PreDispatchCheckPanel';
 import type {
   ClaimantSessionRecord,
@@ -48,6 +49,7 @@ import type {
   EmailProviderDiagnosticItem,
   EmailProviderId,
   EmailWaveRecord,
+  MailerRoutingPolicy,
   NewsletterCampaignRecord,
   NewsletterSendLogRecord,
   NewsletterSubscriberRecord,
@@ -125,6 +127,8 @@ interface EmailStudioTabProps {
   setTagCounts?: React.Dispatch<React.SetStateAction<SubscriberTagCount[]>>;
   resendQuota?: ResendQuotaStatus | null;
   setResendQuota?: React.Dispatch<React.SetStateAction<ResendQuotaStatus | null>>;
+  mailerPolicy?: MailerRoutingPolicy | null;
+  setMailerPolicy?: React.Dispatch<React.SetStateAction<MailerRoutingPolicy | null>>;
   campaigns: NewsletterCampaignRecord[];
   setCampaigns: React.Dispatch<React.SetStateAction<NewsletterCampaignRecord[]>>;
   dripCampaigns: DripCampaignRecord[];
@@ -185,6 +189,8 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
   setTagCounts,
   resendQuota,
   setResendQuota,
+  mailerPolicy: mailerPolicyProp,
+  setMailerPolicy: setMailerPolicyProp,
   campaigns,
   setCampaigns,
   dripCampaigns,
@@ -592,6 +598,59 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
   const [excludeFlaggedBeforeDispatch, setExcludeFlaggedBeforeDispatch] = useState(true);
   const [serverPreCheckReport, setServerPreCheckReport] = useState<PreDispatchCheckReport | null>(null);
 
+  const [localMailerPolicy, setLocalMailerPolicy] = useState<MailerRoutingPolicy | null>(
+    mailerPolicyProp ?? null
+  );
+  const activeMailerPolicy = mailerPolicyProp ?? localMailerPolicy;
+
+  useEffect(() => {
+    if (mailerPolicyProp) {
+      setLocalMailerPolicy(mailerPolicyProp);
+    }
+  }, [mailerPolicyProp]);
+
+  const applyMailerPolicyUpdate = (next: MailerRoutingPolicy) => {
+    setLocalMailerPolicy(next);
+    setMailerPolicyProp?.(next);
+  };
+
+  const handleSaveMailerPolicy = async (
+    next: MailerRoutingPolicy
+  ): Promise<{ ok: boolean; error?: string; message?: string }> => {
+    const res = await authedFetch('/api/admin/newsletter/mailer-policy', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mailerPolicy: next }),
+    });
+    const parsed = await readApiJson<{
+      ok?: boolean;
+      mailerPolicy?: MailerRoutingPolicy;
+      resendQuota?: ResendQuotaStatus;
+      message?: string;
+      error?: string;
+    }>(res);
+    if (!res.ok || !parsed.ok) {
+      return {
+        ok: false,
+        error: parsed.data?.error || 'Could not save mailer controls.',
+      };
+    }
+    if (parsed.data.mailerPolicy) {
+      applyMailerPolicyUpdate(parsed.data.mailerPolicy);
+    } else {
+      applyMailerPolicyUpdate(next);
+    }
+    if (parsed.data.resendQuota) {
+      setResendQuota?.(parsed.data.resendQuota);
+    }
+    recordDailyWriteGuardEvent('send', 'Saved Mailer Controls', 1);
+    showStatusMessage(
+      parsed.data.message || 'Mailer controls & warm-up caps saved.',
+      'success'
+    );
+    return { ok: true, message: parsed.data.message };
+  };
+
   // Real-time 24h quota meter state & lightweight 30s background polling
   const [quotaLastSyncedAt, setQuotaLastSyncedAt] = useState<string | null>(() =>
     resendQuota ? new Date().toISOString() : null
@@ -612,11 +671,15 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
       if (!res.ok) return;
       const { ok, data } = await readApiJson<{
         resendQuota?: ResendQuotaStatus;
+        mailerPolicy?: MailerRoutingPolicy;
         checkedAt?: string;
       }>(res);
       if (ok && data.resendQuota) {
         setResendQuota?.(data.resendQuota);
         setQuotaLastSyncedAt(data.checkedAt || new Date().toISOString());
+      }
+      if (ok && data.mailerPolicy) {
+        applyMailerPolicyUpdate(data.mailerPolicy);
       }
     } catch {
       // Keep cached quota reading on transient network interruption
@@ -640,11 +703,15 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
         if (!res.ok || !active) return;
         const { ok, data } = await readApiJson<{
           resendQuota?: ResendQuotaStatus;
+          mailerPolicy?: MailerRoutingPolicy;
           checkedAt?: string;
         }>(res);
         if (active && ok && data.resendQuota) {
           setResendQuota?.(data.resendQuota);
           setQuotaLastSyncedAt(data.checkedAt || new Date().toISOString());
+        }
+        if (active && ok && data.mailerPolicy) {
+          applyMailerPolicyUpdate(data.mailerPolicy);
         }
       } catch {
         // Non-blocking background sync
@@ -3388,18 +3455,38 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
                   className="w-full h-8.5 px-2 text-xs bg-white dark:bg-[#0F1623] border border-slate-300 dark:border-slate-700 rounded"
                 >
                   <option value="auto">
-                    Balanced Auto ({configuredProviders.length > 0 ? configuredProviders.map((id) => EMAIL_PROVIDER_META[id]?.label ?? id).join(' + ') : 'All Active Mailers'})
+                    {activeMailerPolicy && activeMailerPolicy.defaultRoute !== 'auto'
+                      ? `Policy Default: ${EMAIL_PROVIDER_META[activeMailerPolicy.defaultRoute]?.label ?? activeMailerPolicy.defaultRoute} Only`
+                      : `Smart Auto (${configuredProviders.length > 0 ? configuredProviders.filter((id) => activeMailerPolicy?.providers?.[id]?.mode !== 'paused').map((id) => EMAIL_PROVIDER_META[id]?.label ?? id).join(' + ') || 'No active mailers' : 'All Active Mailers'})`}
                   </option>
                   {EMAIL_PROVIDER_ORDER.map((pid) => {
                     const meta = EMAIL_PROVIDER_META[pid];
                     const isConfigured = resendQuota?.providers?.[pid]?.configured;
+                    const pPolicy = activeMailerPolicy?.providers?.[pid];
+                    const policyTag =
+                      pPolicy?.mode === 'paused'
+                        ? ' — PAUSED'
+                        : pPolicy?.mode === 'warmup'
+                        ? ` — Warm-Up ${pPolicy.dailyCap}/d`
+                        : pPolicy
+                        ? ` (${pPolicy.dailyCap}/${meta.dailyLimit}/d)`
+                        : ` (${meta.dailyLimit}/day)`;
                     return (
-                      <option key={pid} value={pid}>
-                        {meta.label} Only ({meta.dailyLimit}/day){resendQuota?.providers?.[pid] && !isConfigured ? ' — key not set' : ''}
+                      <option key={pid} value={pid} disabled={pPolicy?.mode === 'paused'}>
+                        {meta.label} Only{policyTag}{resendQuota?.providers?.[pid] && !isConfigured ? ' — key not set' : ''}
                       </option>
                     );
                   })}
                 </select>
+                {onRequestSectionChange && activeSection === 'compose' && (
+                  <button
+                    type="button"
+                    onClick={() => onRequestSectionChange('deliverability')}
+                    className="mt-1 text-[10.5px] font-semibold text-[#0F2A44] dark:text-teal-400 hover:underline cursor-pointer"
+                  >
+                    Adjust Warm-Up Caps &amp; Pause Mailers →
+                  </button>
+                )}
               </div>
               <div>
                 <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
@@ -4277,6 +4364,12 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
             onRefreshQuota={() => void refreshLiveQuota()}
           />
           <DatabaseWriteGuardCard d1QuotaExceeded={d1QuotaExceeded} compact />
+          <MailerControlPanel
+            policy={activeMailerPolicy}
+            quotaStatus={resendQuota ?? null}
+            d1QuotaExceeded={d1QuotaExceeded}
+            onSavePolicy={handleSaveMailerPolicy}
+          />
           {/* ONE-CLICK PROVIDER KEY DIAGNOSTICS */}
           <section className="bg-white dark:bg-[#0F1623] border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-3">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
