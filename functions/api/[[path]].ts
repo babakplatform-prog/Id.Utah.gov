@@ -99,6 +99,7 @@ import {
   EMAIL_PROVIDER_META,
   parseOptionalPrimaryProvider,
   parsePreferredEmailRoute,
+  parseProviderAllocations,
   probeEmailProvidersHealth,
 } from '../../src/utils/emailProviders';
 import {
@@ -3869,9 +3870,11 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       return jsonResponse({ sentCount: 0, failedCount: 0, suppressedSkipped, resendQuota: preflightQuotaStatus });
     }
 
+    const providerAllocations = parseProviderAllocations(body.providerAllocations);
     const result = await dispatchMultiProviderBatchD1(db, env, {
       preferredRoute: parsed.providerRoute,
       precomputedQuotaStatus: preflightQuotaStatus,
+      providerAllocations,
       unsubSecret,
       campaignId,
       recipients: activeBatch.map((s) => ({
@@ -4240,10 +4243,12 @@ async function handleApiRequest(context: PagesEventContext): Promise<Response> {
       );
     }
 
+    const providerAllocations = parseProviderAllocations(body.providerAllocations);
     const campaignId = parsed.mode === 'test' ? 'test' : generateIdD1('cmp');
     const result = await dispatchMultiProviderBatchD1(db, env, {
       preferredRoute: parsed.providerRoute,
       primaryProvider,
+      providerAllocations,
       unsubSecret,
       campaignId,
       recipients,

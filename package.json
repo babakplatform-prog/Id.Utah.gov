@@ -7,8 +7,9 @@
     "dev": "tsx server.ts",
     "start": "node server.ts",
     "build": "vite build",
+    "build:cpanel": "vite build && esbuild server.ts --bundle --platform=node --target=node22 --format=cjs --outfile=server.cjs --external:vite",
     "preview": "vite preview",
-    "clean": "rm -rf dist server.js",
+    "clean": "rm -rf dist server.js server.cjs",
     "lint": "tsc --noEmit"
   },
   "dependencies": {

@@ -8,3 +8,4 @@ data/
 .dev.vars.*
 !.dev.vars.example
 .wrangler/
+server.cjs

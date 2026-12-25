@@ -7,6 +7,7 @@ import type {
   MailerProviderPolicy,
   MailerRoutingMode,
   MailerRoutingPolicy,
+  MailerSendAllocationMap,
   NewsletterSendLogRecord,
   ResendQuotaStatus,
 } from '../types/portal';
@@ -210,10 +211,81 @@ export const DEFAULT_MAILER_PROVIDER_POLICIES: Record<EmailProviderId, MailerPro
   brevo: { mode: 'active', dailyCap: 250, maxPerBatch: 50, pacingMs: 300 },
   // Elastic Email starts in Warm-Up mode so new accounts never blast bulk on day 1
   elasticemail: { mode: 'warmup', dailyCap: 15, maxPerBatch: 10, pacingMs: 1200 },
-  mailersend: { mode: 'active', dailyCap: 80, maxPerBatch: 15, pacingMs: 750 },
+  // MailerSend starts Paused by default (free accounts frequently return HTTP 401 when tokens are revoked/paused)
+  mailersend: { mode: 'paused', dailyCap: 0, maxPerBatch: 15, pacingMs: 750 },
   mailtrap: { mode: 'active', dailyCap: 120, maxPerBatch: 15, pacingMs: 650 },
   mailgun: { mode: 'active', dailyCap: 85, maxPerBatch: 50, pacingMs: 350 },
 };
+
+const PROVIDER_AUTH_COOLDOWN_MS = 30 * 60 * 1000;
+const providerAuthCooldownMap = new Map<string, number>();
+
+function getProviderCredentialFingerprint(
+  provider: EmailProviderId,
+  env: EmailProviderConfigMap
+): string {
+  const creds = normalizeProviderCredentials(env);
+  const raw =
+    provider === 'resend'
+      ? creds.resendApiKey
+      : provider === 'brevo'
+      ? creds.brevoApiKey
+      : provider === 'elasticemail'
+      ? creds.elasticemailApiKey
+      : provider === 'mailersend'
+      ? creds.mailersendApiKey
+      : provider === 'mailtrap'
+      ? creds.mailtrapApiKey
+      : `${creds.mailgunApiKey}:${creds.mailgunDomain}`;
+  const tail = raw.length > 8 ? raw.slice(-8) : raw;
+  return `${provider}:${raw.length}:${tail}`;
+}
+
+export function isProviderInAuthCooldown(
+  provider: EmailProviderId,
+  env: EmailProviderConfigMap,
+  nowMs = Date.now()
+): boolean {
+  const key = getProviderCredentialFingerprint(provider, env);
+  const until = providerAuthCooldownMap.get(key) ?? 0;
+  if (until <= nowMs) {
+    if (until > 0) providerAuthCooldownMap.delete(key);
+    return false;
+  }
+  return true;
+}
+
+export function markProviderAuthCooldown(
+  provider: EmailProviderId,
+  env: EmailProviderConfigMap,
+  nowMs = Date.now()
+): void {
+  const key = getProviderCredentialFingerprint(provider, env);
+  providerAuthCooldownMap.set(key, nowMs + PROVIDER_AUTH_COOLDOWN_MS);
+}
+
+export function clearProviderAuthCooldown(
+  provider: EmailProviderId,
+  env: EmailProviderConfigMap
+): void {
+  const key = getProviderCredentialFingerprint(provider, env);
+  providerAuthCooldownMap.delete(key);
+}
+
+export function parseProviderAllocations(raw: unknown): MailerSendAllocationMap | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const result: MailerSendAllocationMap = {};
+  let hasAnyKey = false;
+  for (const id of EMAIL_PROVIDER_ORDER) {
+    if (!(id in obj)) continue;
+    const val = Number(obj[id]);
+    if (!Number.isFinite(val)) continue;
+    result[id] = Math.max(0, Math.min(1000, Math.floor(val)));
+    hasAnyKey = true;
+  }
+  return hasAnyKey ? result : undefined;
+}
 
 export function createDefaultMailerRoutingPolicy(): MailerRoutingPolicy {
   const providers = {} as Record<EmailProviderId, MailerProviderPolicy>;
@@ -234,7 +306,7 @@ export function buildMailerPolicyPreset(presetId: MailerPolicyPresetId): MailerR
     base.providers.resend = { mode: 'active', dailyCap: 75, maxPerBatch: 50, pacingMs: 400 };
     base.providers.brevo = { mode: 'active', dailyCap: 225, maxPerBatch: 50, pacingMs: 350 };
     base.providers.elasticemail = { mode: 'paused', dailyCap: 0, maxPerBatch: 10, pacingMs: 1200 };
-    base.providers.mailersend = { mode: 'active', dailyCap: 75, maxPerBatch: 15, pacingMs: 800 };
+    base.providers.mailersend = { mode: 'paused', dailyCap: 0, maxPerBatch: 15, pacingMs: 800 };
     base.providers.mailtrap = { mode: 'active', dailyCap: 110, maxPerBatch: 15, pacingMs: 700 };
     base.providers.mailgun = { mode: 'active', dailyCap: 75, maxPerBatch: 50, pacingMs: 400 };
     return base;
@@ -2494,6 +2566,7 @@ export async function dispatchWithProviderOverflow(options: {
   preferredRoute?: EmailDispatchRoute;
   primaryProvider?: EmailProviderId;
   mailerPolicy?: MailerRoutingPolicy | null;
+  providerAllocations?: MailerSendAllocationMap;
   unsubSecret: string;
   campaignId: string;
   recipients: EmailRecipientTarget[];
@@ -2539,13 +2612,17 @@ export async function dispatchWithProviderOverflow(options: {
   const activePolicy = options.mailerPolicy
     ? normalizeMailerRoutingPolicy(options.mailerPolicy)
     : null;
+  const customAllocations = !options.isTest
+    ? parseProviderAllocations(options.providerAllocations)
+    : undefined;
   const requestedRoute = options.preferredRoute ?? 'auto';
-  const route: EmailDispatchRoute =
-    requestedRoute !== 'auto'
-      ? requestedRoute
-      : activePolicy
-      ? activePolicy.defaultRoute
-      : 'auto';
+  const route: EmailDispatchRoute = customAllocations
+    ? 'auto'
+    : requestedRoute !== 'auto'
+    ? requestedRoute
+    : activePolicy
+    ? activePolicy.defaultRoute
+    : 'auto';
 
   if (route !== 'auto' && !allConfigured.includes(route)) {
     return {
@@ -2573,10 +2650,19 @@ export async function dispatchWithProviderOverflow(options: {
     };
   }
 
-  const configured =
+  const nonPausedConfigured =
     activePolicy && !options.isTest
       ? allConfigured.filter((id) => activePolicy.providers[id].mode !== 'paused')
       : allConfigured;
+
+  // Auto-skip providers that recently failed authentication (HTTP 401/403) when healthy backups exist
+  const healthyWithoutAuthCooldown = nonPausedConfigured.filter(
+    (id) => !isProviderInAuthCooldown(id, options.env)
+  );
+  const configured =
+    route === 'auto' && !options.isTest && healthyWithoutAuthCooldown.length > 0
+      ? healthyWithoutAuthCooldown
+      : nonPausedConfigured;
 
   if (route === 'auto' && configured.length === 0) {
     return {
@@ -2764,11 +2850,16 @@ export async function dispatchWithProviderOverflow(options: {
     });
 
     if (res.sentCount > 0) {
+      clearProviderAuthCooldown(provider, options.env);
       providersUsedSet.add(provider);
       providerCounts[provider] = (providerCounts[provider] ?? 0) + res.sentCount;
       totalSent += res.sentCount;
       const prevRem = remainingQuotaMap.get(provider) ?? 0;
       remainingQuotaMap.set(provider, Math.max(0, prevRem - res.sentCount));
+    }
+
+    if (res.authFailed) {
+      markProviderAuthCooldown(provider, options.env);
     }
 
     const shouldFailoverAllUnsent = Boolean(
@@ -2815,13 +2906,48 @@ export async function dispatchWithProviderOverflow(options: {
     }
   };
 
-  // Phase 1: Dedicated primaryProvider (wave rotation) OR proportional parallel split
+  // Phase 1: Explicit Per-Mailer Allocations OR Dedicated primaryProvider OR proportional split
   const dedicatedPrimary =
     options.primaryProvider && configured.includes(options.primaryProvider)
       ? options.primaryProvider
       : undefined;
 
-  if (dedicatedPrimary) {
+  if (customAllocations) {
+    // Any mailer explicitly set to 0 in customAllocations is excluded from this entire send & overflow
+    for (const id of configured) {
+      if (id in customAllocations && (customAllocations[id] ?? 0) === 0) {
+        disabledProviders.add(id);
+      }
+    }
+
+    const allocatedTasks: Array<{ provider: EmailProviderId; batch: PreparedRecipientMessage[] }> = [];
+    for (const id of configured) {
+      if (pendingQueue.length === 0) break;
+      if (disabledProviders.has(id)) continue;
+      const requested = Math.max(0, customAllocations[id] ?? 0);
+      if (requested <= 0) continue;
+      const rem = remainingQuotaMap.get(id) ?? 0;
+      if (rem <= 0) continue;
+      const safeCap = computeProviderSliceCap(id, rem, pendingQueue.length);
+      const take = Math.min(requested, safeCap, pendingQueue.length);
+      if (take <= 0) continue;
+      const provPolicy = activePolicy?.providers[id];
+      if (
+        provPolicy?.mode === 'warmup' ||
+        (INDIVIDUAL_CALL_PROVIDERS.has(id) && take >= INDIVIDUAL_PROVIDER_SAFE_SLICE_MAX)
+      ) {
+        sliceCappedInThisRequest.add(id);
+      }
+      allocatedTasks.push({
+        provider: id,
+        batch: pendingQueue.splice(0, take),
+      });
+    }
+
+    if (allocatedTasks.length > 0) {
+      await Promise.all(allocatedTasks.map((task) => runAllocationSlice(task.provider, task.batch)));
+    }
+  } else if (dedicatedPrimary) {
     const rawPrimaryCap = remainingQuotaMap.get(dedicatedPrimary) ?? 0;
     const safeSliceCap = computeProviderSliceCap(
       dedicatedPrimary,

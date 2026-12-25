@@ -9,6 +9,7 @@ import type {
   EmailWaveRecord,
   EmailWaveStatus,
   MailerRoutingPolicy,
+  MailerSendAllocationMap,
   NewsletterCampaignRecord,
   NewsletterSendLogRecord,
   NewsletterSubscriberRecord,
@@ -978,6 +979,7 @@ export async function dispatchMultiProviderBatchD1(
     preferredRoute?: EmailDispatchRoute;
     primaryProvider?: EmailProviderId;
     mailerPolicy?: MailerRoutingPolicy | null;
+    providerAllocations?: MailerSendAllocationMap;
     precomputedQuotaStatus?: ResendQuotaStatus;
     unsubSecret: string;
     campaignId: string;
@@ -1014,6 +1016,7 @@ export async function dispatchMultiProviderBatchD1(
     preferredRoute: parsePreferredEmailRoute(options.preferredRoute),
     primaryProvider: options.primaryProvider,
     mailerPolicy,
+    providerAllocations: options.providerAllocations,
     unsubSecret: options.unsubSecret,
     campaignId: options.campaignId,
     recipients: options.recipients,

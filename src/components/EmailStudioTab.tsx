@@ -37,7 +37,14 @@ import { DailyQuotaMeter } from './DailyQuotaMeter';
 import { DatabaseWriteGuardCard } from './DatabaseWriteGuardCard';
 import { EmailPreviewModal } from './EmailPreviewModal';
 import { EmailWavePlanner } from './EmailWavePlanner';
+import { HostAfricaMigrationCard } from './HostAfricaMigrationCard';
 import { MailerControlPanel } from './MailerControlPanel';
+import {
+  buildSafeDefaultAllocations,
+  deductSentCountsFromBudget,
+  PerMailerAllocationCard,
+  sliceBatchProviderAllocations,
+} from './PerMailerAllocationCard';
 import { PreDispatchCheckPanel } from './PreDispatchCheckPanel';
 import type {
   ClaimantSessionRecord,
@@ -50,6 +57,7 @@ import type {
   EmailProviderId,
   EmailWaveRecord,
   MailerRoutingPolicy,
+  MailerSendAllocationMap,
   NewsletterCampaignRecord,
   NewsletterSendLogRecord,
   NewsletterSubscriberRecord,
@@ -602,6 +610,9 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
     mailerPolicyProp ?? null
   );
   const activeMailerPolicy = mailerPolicyProp ?? localMailerPolicy;
+  const [composeCustomAllocEnabled, setComposeCustomAllocEnabled] = useState<boolean>(false);
+  const [composeAllocations, setComposeAllocations] = useState<MailerSendAllocationMap>({});
+  const [composeAllocManuallyEdited, setComposeAllocManuallyEdited] = useState<boolean>(false);
 
   useEffect(() => {
     if (mailerPolicyProp) {
@@ -896,6 +907,48 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
   }, [configuredProvidersProp, resendQuota?.configuredProviders, resendConfigured]);
 
   const activeProviderCount = configuredProviders.length;
+  const composeBlockedProviderIds = useMemo(() => {
+    const ids = new Set<EmailProviderId>();
+    for (const item of providerDiagnostics?.providers ?? []) {
+      if (item.configured && !item.ok) ids.add(item.id);
+    }
+    return ids;
+  }, [providerDiagnostics]);
+
+  useEffect(() => {
+    if (!composeAllocManuallyEdited) {
+      setComposeAllocations(
+        buildSafeDefaultAllocations({
+          configuredProviders,
+          totalRecipients: effectiveDispatchCount,
+          quotaStatus: resendQuota,
+          mailerPolicy: activeMailerPolicy,
+          blockedProviderIds: composeBlockedProviderIds,
+        })
+      );
+      return;
+    }
+    if (composeBlockedProviderIds.size > 0) {
+      setComposeAllocations((prev) => {
+        let changed = false;
+        const next: MailerSendAllocationMap = { ...prev };
+        for (const id of composeBlockedProviderIds) {
+          if ((next[id] ?? 0) > 0) {
+            next[id] = 0;
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }
+  }, [
+    composeAllocManuallyEdited,
+    configuredProviders,
+    effectiveDispatchCount,
+    resendQuota,
+    activeMailerPolicy,
+    composeBlockedProviderIds,
+  ]);
   const combinedDailyLimit = resendQuota?.dailyLimit ?? 100;
   const selectedProviderDetail =
     providerRoute !== 'auto' ? resendQuota?.providers?.[providerRoute] : undefined;
@@ -1676,6 +1729,27 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
       return;
     }
 
+    const useComposeCustomAlloc = composeCustomAllocEnabled && providerRoute === 'auto';
+    const initialExcludedComposeProviders = new Set<EmailProviderId>();
+    if (useComposeCustomAlloc) {
+      let positiveTotal = 0;
+      for (const pid of configuredProviders) {
+        const val = Math.max(0, Math.floor(Number(composeAllocations[pid] ?? 0)));
+        if (val === 0) {
+          initialExcludedComposeProviders.add(pid);
+        } else {
+          positiveTotal += val;
+        }
+      }
+      if (positiveTotal <= 0) {
+        reportComposerFeedback(
+          'All mailers are set to 0. Set at least one mailer above 0 or click Auto-Fill Safe Split.',
+          'error'
+        );
+        return;
+      }
+    }
+
     setIsSending(true);
     setSendingMode('broadcast');
     setSendProgress({
@@ -1727,12 +1801,23 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
       let failed = 0;
       let suppressedSkipped = preDispatchExcluded;
       let firstBatchError = '';
+      let remainingComposeBudget: MailerSendAllocationMap = useComposeCustomAlloc
+        ? { ...composeAllocations }
+        : {};
 
       for (let i = 0; i < recipientIds.length; i += 100) {
         if (i > 0) {
           await new Promise((r) => setTimeout(r, batchDelayMs));
         }
         const chunkIds = recipientIds.slice(i, i + 100);
+        const chunkAllocations = useComposeCustomAlloc
+          ? sliceBatchProviderAllocations(
+              remainingComposeBudget,
+              chunkIds.length,
+              configuredProviders,
+              initialExcludedComposeProviders
+            )
+          : undefined;
         const batchRes = await authedFetch('/api/admin/newsletter/campaigns/send-batch', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -1752,6 +1837,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
             audienceTag,
             batchDelayMs,
             providerRoute,
+            providerAllocations: chunkAllocations,
             excludeFlagged: excludeFlaggedBeforeDispatch,
           }),
         });
@@ -1762,6 +1848,7 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
           failedCount?: number;
           suppressedSkipped?: number;
           dailyQuotaExceeded?: boolean;
+          providerCounts?: Partial<Record<EmailProviderId, number>>;
           resendQuota?: ResendQuotaStatus;
         }>(batchRes);
         let remainingQuotaAfterBatch: number | null = null;
@@ -1778,6 +1865,12 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
         }
         processed += chunkIds.length;
         if (batchOk) {
+          if (useComposeCustomAlloc && batchData.providerCounts) {
+            remainingComposeBudget = deductSentCountsFromBudget(
+              remainingComposeBudget,
+              batchData.providerCounts
+            );
+          }
           sent += Number(batchData.sentCount ?? 0);
           failed += Number(batchData.failedCount ?? 0);
           suppressedSkipped += Number(batchData.suppressedSkipped ?? 0);
@@ -4148,6 +4241,31 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
               </div>
             )}
 
+            {/* Admin-Only Per-Mailer Send Count Controls right above Send (Instant Broadcast + Smart Auto) */}
+            {deliveryMode === 'instant' && providerRoute === 'auto' && configuredProviders.length > 0 && (
+              <PerMailerAllocationCard
+                configuredProviders={configuredProviders}
+                quotaStatus={resendQuota}
+                mailerPolicy={activeMailerPolicy}
+                providerChecks={providerDiagnostics?.providers ?? null}
+                blockedProviderIds={composeBlockedProviderIds}
+                totalRecipients={effectiveDispatchCount}
+                enabled={composeCustomAllocEnabled}
+                onToggleEnabled={(next) => setComposeCustomAllocEnabled(next)}
+                allocations={composeAllocations}
+                onChangeAllocations={(next) => {
+                  setComposeAllocManuallyEdited(true);
+                  setComposeAllocations(next);
+                }}
+                onOpenMailerControls={
+                  onRequestSectionChange
+                    ? () => onRequestSectionChange('deliverability')
+                    : undefined
+                }
+                disabled={isSending}
+              />
+            )}
+
             {/* Action Buttons: Send Test to Myself & Launch Broadcast */}
             <div className="pt-2 border-t border-slate-200 dark:border-slate-800 flex flex-col lg:flex-row lg:items-end justify-between gap-3">
               <div className="flex flex-col sm:flex-row sm:items-end gap-2 flex-1 min-w-0">
@@ -4364,6 +4482,11 @@ export const EmailStudioTab: React.FC<EmailStudioTabProps> = ({
             onRefreshQuota={() => void refreshLiveQuota()}
           />
           <DatabaseWriteGuardCard d1QuotaExceeded={d1QuotaExceeded} compact />
+          <HostAfricaMigrationCard
+            onExportSubscribersCsv={handleExportFilteredSubscribersCsv}
+            isExporting={isExportingFiltered}
+            totalSubscribers={kpiStats.total}
+          />
           <MailerControlPanel
             policy={activeMailerPolicy}
             quotaStatus={resendQuota ?? null}

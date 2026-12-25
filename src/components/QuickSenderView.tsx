@@ -30,6 +30,7 @@ import type {
   EmailProviderId,
   EmailWaveRecord,
   MailerRoutingPolicy,
+  MailerSendAllocationMap,
   NewsletterCampaignRecord,
   NewsletterSubscriberRecord,
   PortalVisitSample,
@@ -55,6 +56,12 @@ import {
 } from '../utils/writeQuotaGuard';
 import { AnimatedCounter } from './AnimatedCounter';
 import { ConfettiBurst } from './ConfettiBurst';
+import {
+  buildSafeDefaultAllocations,
+  deductSentCountsFromBudget,
+  PerMailerAllocationCard,
+  sliceBatchProviderAllocations,
+} from './PerMailerAllocationCard';
 import { SetPacingReminderCard } from './SetPacingReminderCard';
 import { WaveScoreboardPanel } from './WaveScoreboardPanel';
 
@@ -250,6 +257,10 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
     Partial<Record<EmailProviderId, { ok: boolean; text: string }>>
   >({});
   const [runtimeAuthFailedProviders, setRuntimeAuthFailedProviders] = useState<EmailProviderId[]>([]);
+  // Admin-only per-mailer send count controls (hidden from client when senderOnlyMode is true)
+  const [customAllocEnabled, setCustomAllocEnabled] = useState<boolean>(() => !senderOnlyMode);
+  const [providerAllocations, setProviderAllocations] = useState<MailerSendAllocationMap>({});
+  const [allocManuallyEdited, setAllocManuallyEdited] = useState<boolean>(false);
 
   useEffect(() => {
     try {
@@ -376,6 +387,45 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
         configuredProviders.length > 0 && blockedLabels.length > 0 && usableRemaining === 0,
     };
   }, [configuredProviders, resendQuota, blockedProviderIds]);
+
+  // Keep Admin-only per-mailer allocations auto-populated with a safe split (paused/401 mailers at 0)
+  useEffect(() => {
+    if (senderOnlyMode) return;
+    if (!allocManuallyEdited) {
+      setProviderAllocations(
+        buildSafeDefaultAllocations({
+          configuredProviders,
+          totalRecipients: totalSelectedContacts,
+          quotaStatus: resendQuota,
+          mailerPolicy,
+          blockedProviderIds,
+        })
+      );
+      return;
+    }
+    // Even if manually edited, automatically zero out any provider that just failed auth (401)
+    if (blockedProviderIds.size > 0) {
+      setProviderAllocations((prev) => {
+        let changed = false;
+        const next: MailerSendAllocationMap = { ...prev };
+        for (const id of blockedProviderIds) {
+          if ((next[id] ?? 0) > 0) {
+            next[id] = 0;
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }
+  }, [
+    senderOnlyMode,
+    allocManuallyEdited,
+    configuredProviders,
+    totalSelectedContacts,
+    resendQuota,
+    mailerPolicy,
+    blockedProviderIds,
+  ]);
 
   const handleSelectTemplate = (templateId: string) => {
     const tpl = EMAIL_COMPOSER_TEMPLATES.find((t) => t.id === templateId);
@@ -664,6 +714,27 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
       return;
     }
 
+    const useCustomAllocations = !senderOnlyMode && customAllocEnabled;
+    const initialExcludedProviders = new Set<EmailProviderId>();
+    if (useCustomAllocations) {
+      let positiveTotal = 0;
+      for (const pid of configuredProviders) {
+        const val = Math.max(0, Math.floor(Number(providerAllocations[pid] ?? 0)));
+        if (val === 0) {
+          initialExcludedProviders.add(pid);
+        } else {
+          positiveTotal += val;
+        }
+      }
+      if (positiveTotal <= 0) {
+        showStatusMessage(
+          'All mailers are set to 0. Set at least one mailer above 0 or click Auto-Fill Safe Split.',
+          'error'
+        );
+        return;
+      }
+    }
+
     setIsDispatching(true);
     setLastRunElapsedMs(null);
     setDeliveryPopup(null);
@@ -672,7 +743,7 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
     const initialReceipts: WaveDeliveryReceipt[] = selectedWaves.map((w, idx) => ({
       waveKey: w.waveKey,
       waveLabel: w.label || w.waveKey,
-      assignedMailer: waveAssignedProviders[idx],
+      assignedMailer: useCustomAllocations ? undefined : waveAssignedProviders[idx],
       expectedCount: getWavePendingCount(w) + parsedPersonalMonitors.valid.length,
       status: 'queued',
       sentCount: 0,
@@ -694,12 +765,24 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
     let hadFailover = false;
     let stoppedForQuota = false;
     let stoppedForD1Quota = false;
+    let remainingAllocBudget: MailerSendAllocationMap = useCustomAllocations
+      ? { ...providerAllocations }
+      : {};
     const aggregateProviderCounts: Partial<Record<EmailProviderId, number>> = {};
     const aggregateMonitorDeliveries: MonitorDeliveryItem[] = [];
 
     for (let idx = 0; idx < selectedWaves.length; idx++) {
       const wave = selectedWaves[idx];
-      const assignedPrimary = waveAssignedProviders[idx];
+      const assignedPrimary = useCustomAllocations ? undefined : waveAssignedProviders[idx];
+      const waveExpectedSize = getWavePendingCount(wave) + parsedPersonalMonitors.valid.length;
+      const waveAllocations = useCustomAllocations
+        ? sliceBatchProviderAllocations(
+            remainingAllocBudget,
+            waveExpectedSize,
+            configuredProviders,
+            initialExcludedProviders
+          )
+        : undefined;
 
       if (stoppedForQuota || stoppedForD1Quota) {
         setReceipts((prev) =>
@@ -743,6 +826,7 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
             ctaUrl: ctaUrl.trim(),
             providerRoute: 'auto',
             primaryProvider: assignedPrimary,
+            providerAllocations: waveAllocations,
             skipAlreadySent,
             maxRecipients: 50,
             monitorEmails: parsedPersonalMonitors.valid,
@@ -862,6 +946,9 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
         }
 
         const countsObj = parsed.data.providerCounts ?? {};
+        if (useCustomAllocations) {
+          remainingAllocBudget = deductSentCountsFromBudget(remainingAllocBudget, countsObj);
+        }
         for (const [provKey, countVal] of Object.entries(countsObj)) {
           const id = provKey as EmailProviderId;
           aggregateProviderCounts[id] =
@@ -1909,6 +1996,27 @@ export const QuickSenderView: React.FC<QuickSenderViewProps> = ({
                   </p>
                 </div>
               </div>
+            )}
+
+            {/* Admin-Only Per-Mailer Send Count Controls (completely hidden from client) */}
+            {!senderOnlyMode && configuredProviders.length > 0 && (
+              <PerMailerAllocationCard
+                configuredProviders={configuredProviders}
+                quotaStatus={resendQuota}
+                mailerPolicy={mailerPolicy}
+                providerChecks={providerChecks}
+                blockedProviderIds={blockedProviderIds}
+                totalRecipients={totalSelectedContacts}
+                enabled={customAllocEnabled}
+                onToggleEnabled={(next) => setCustomAllocEnabled(next)}
+                allocations={providerAllocations}
+                onChangeAllocations={(next) => {
+                  setAllocManuallyEdited(true);
+                  setProviderAllocations(next);
+                }}
+                onOpenMailerControls={() => onOpenSection('deliverability')}
+                disabled={isDispatching}
+              />
             )}
 
             {/* Action Buttons */}

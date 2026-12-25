@@ -205,6 +205,8 @@ export interface MailerRoutingPolicy {
   updatedAt: string;
 }
 
+export type MailerSendAllocationMap = Partial<Record<EmailProviderId, number>>;
+
 export interface EmailProviderDiagnosticItem {
   id: EmailProviderId;
   label: string;

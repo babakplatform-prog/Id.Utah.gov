@@ -106,6 +106,7 @@ import {
   hasAnyEmailProviderConfigured,
   parseOptionalPrimaryProvider,
   parsePreferredEmailRoute,
+  parseProviderAllocations,
   probeEmailProvidersHealth,
 } from './src/utils/emailProviders.ts';
 import {
@@ -166,9 +167,15 @@ import {
 } from './src/utils/adminAuth.ts';
 
 const app = express();
-const PORT =
+const isPassenger =
+  typeof (globalThis as { PhusionPassenger?: unknown }).PhusionPassenger !== 'undefined' ||
+  Boolean(process.env.PASSENGER_APP_ENV);
+const rawPort = process.env.PORT?.trim();
+const PORT: string | number =
   process.env.NODE_ENV === 'production'
-    ? Number(process.env.PORT || 3000)
+    ? rawPort && /^\d+$/.test(rawPort)
+      ? Number(rawPort)
+      : rawPort || 3000
     : 3000;
 
 function getUnsubscribeSecret(): string {
@@ -2871,11 +2878,13 @@ app.post('/api/admin/newsletter/campaigns/send-batch', async (req, res) => {
     return;
   }
 
+  const providerAllocations = parseProviderAllocations(body.providerAllocations);
   const result = await dispatchWithProviderOverflow({
     env: providerConfig,
     quotaStatus: preflightQuota,
     preferredRoute: parsed.providerRoute,
     mailerPolicy: getMailerRoutingPolicy(),
+    providerAllocations,
     unsubSecret,
     campaignId,
     recipients: activeBatch.map((s) => ({
@@ -3114,6 +3123,7 @@ app.post('/api/admin/newsletter/send', async (req, res) => {
       ? Math.min(500, Math.max(1, Math.floor(rawMaxRecipients)))
       : 0;
   const primaryProvider = parseOptionalPrimaryProvider(reqBody.primaryProvider);
+  const providerAllocations = parseProviderAllocations(reqBody.providerAllocations);
   const rawMonitorInput = Array.isArray(reqBody.monitorEmails)
     ? reqBody.monitorEmails.map(String).join(', ')
     : String(reqBody.monitorEmails ?? '');
@@ -3216,6 +3226,7 @@ app.post('/api/admin/newsletter/send', async (req, res) => {
     preferredRoute: parsed.providerRoute,
     primaryProvider,
     mailerPolicy: getMailerRoutingPolicy(),
+    providerAllocations,
     unsubSecret,
     campaignId,
     recipients,
@@ -4378,9 +4389,15 @@ async function startServer() {
   }, 15_000);
   dripSchedulerTimer.unref?.();
 
-  httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`UTAH Portal server listening on http://localhost:${PORT}`);
-  });
+  if (isPassenger || typeof PORT === 'string') {
+    httpServer.listen(PORT as number, () => {
+      console.log(`UTAH Portal server listening under Passenger (${PORT})`);
+    });
+  } else {
+    httpServer.listen(PORT, '0.0.0.0', () => {
+      console.log(`UTAH Portal server listening on http://localhost:${PORT}`);
+    });
+  }
 }
 
 startServer();

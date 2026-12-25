@@ -100,17 +100,21 @@ import {
   assignWaveRotationProviders,
   buildMailerPolicyPreset,
   buildMultiProviderQuotaStatus,
+  clearProviderAuthCooldown,
   computeEffectiveMailerPoolSummary,
   createDefaultMailerRoutingPolicy,
+  DEFAULT_MAILER_PROVIDER_POLICIES,
   dispatchWithProviderOverflow,
   evaluateDailyQuotaThreshold,
   fetchWithRateLimitRetry,
+  isProviderInAuthCooldown,
   isQuotaErrorText,
   isTransientRateLimitOrUpstreamStatus,
   normalizeMailerRoutingPolicy,
   normalizeProviderCredentials,
   parseOptionalPrimaryProvider,
   parsePreferredEmailRoute,
+  parseProviderAllocations,
   parseRetryAfterMs,
   probeEmailProvidersHealth,
   sanitizeProviderCredential,
@@ -2141,6 +2145,276 @@ test('MailerRoutingPolicy protects warm-up mailers from bulk blasts, skips pause
     assert.ok(pinnedRes.errors.some((e) => e.includes('Warm-Up mode')));
   } finally {
     globalThis.fetch = originalFetch;
+  }
+});
+
+test('MailerSend defaults to paused and parseProviderAllocations sanitizes exact counts while preserving 0 exclusions', () => {
+  assert.equal(DEFAULT_MAILER_PROVIDER_POLICIES.mailersend.mode, 'paused');
+  assert.equal(DEFAULT_MAILER_PROVIDER_POLICIES.mailersend.dailyCap, 0);
+
+  const defaults = createDefaultMailerRoutingPolicy();
+  assert.equal(defaults.providers.mailersend.mode, 'paused');
+  assert.equal(defaults.providers.mailersend.dailyCap, 0);
+
+  assert.equal(parseProviderAllocations(null), undefined);
+  assert.equal(parseProviderAllocations({}), undefined);
+  assert.deepEqual(
+    parseProviderAllocations({
+      resend: 40,
+      brevo: 80.9,
+      elasticemail: -5,
+      mailersend: 0,
+      unknown: 99,
+    }),
+    {
+      resend: 40,
+      brevo: 80,
+      elasticemail: 0,
+      mailersend: 0,
+    }
+  );
+});
+
+test('dispatchWithProviderOverflow honors exact per-mailer allocations, strictly skips 0-set mailers, and auto-overflows remainder', async () => {
+  const env = {
+    resendApiKey: 're_alloc_test',
+    brevoApiKey: 'xkeysib-alloc-test',
+    elasticemailApiKey: 'ee_alloc_test',
+    mailersendApiKey: 'mlsn_alloc_test',
+  };
+  const quota = buildMultiProviderQuotaStatus({}, 0, env);
+  const originalFetch = globalThis.fetch;
+
+  let resendSent = 0;
+  let brevoSent = 0;
+  let elasticSent = 0;
+  let mailersendCalls = 0;
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) : {};
+    if (url.includes('api.resend.com')) {
+      const batch = Array.isArray(body) ? body : [body];
+      resendSent += batch.length;
+      return new Response(
+        JSON.stringify({ data: batch.map((_, idx) => ({ id: `re_a_${resendSent}_${idx}` })) }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('api.brevo.com')) {
+      const count = Array.isArray(body.messageVersions) ? body.messageVersions.length : 1;
+      brevoSent += count;
+      return new Response(
+        JSON.stringify({
+          messageIds: Array.from({ length: count }, (_, idx) => `<br_a_${brevoSent}_${idx}@brevo>`),
+        }),
+        { status: 201, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.includes('api.elasticemail.com')) {
+      elasticSent += 1;
+      return new Response(JSON.stringify({ MessageID: `ee_a_${elasticSent}` }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.includes('api.mailersend.com')) {
+      mailersendCalls += 1;
+      return new Response(JSON.stringify({ message: 'Unauthenticated.' }), { status: 401 });
+    }
+    return new Response('{}', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const activeAllPolicy = buildMailerPolicyPreset('full_balanced');
+    const recipients = Array.from({ length: 35 }, (_, i) => ({
+      id: `sub_alloc_${i + 1}`,
+      email: `alloc${i + 1}@example.com`,
+      name: `Alloc ${i + 1}`,
+      waveTag: 'wave-1',
+    }));
+
+    const res = await dispatchWithProviderOverflow({
+      env,
+      quotaStatus: quota,
+      preferredRoute: 'auto',
+      mailerPolicy: activeAllPolicy,
+      providerAllocations: {
+        resend: 10,
+        brevo: 15,
+        elasticemail: 5,
+        mailersend: 0,
+      },
+      unsubSecret: 'test-unsub-secret-12345',
+      campaignId: 'cmp_alloc_exact',
+      recipients,
+      fromName: 'Utah Workforce Services',
+      fromEmail: 'news@mail.departmentofworkforceservices.com.ng',
+      replyTo: 'support@departmentofworkforceservices.com.ng',
+      subject: 'Update',
+      previewText: 'Notice',
+      bodyText: 'Please review your account.',
+      physicalAddress: '140 E 300 S, Salt Lake City, UT 84111',
+      campaignType: 'newsletter',
+      ctaLabel: 'Open Portal',
+      ctaUrl: 'https://departmentofworkforceservices.com.ng',
+      isTest: false,
+      delayMs: 0,
+    });
+
+    assert.equal(res.sentCount, 35);
+    assert.equal(res.failedCount, 0);
+    assert.equal(mailersendCalls, 0, '0-allocated MailerSend must never be called even for overflow');
+    assert.equal(res.providerCounts?.mailersend ?? 0, 0);
+    assert.ok((res.providerCounts?.resend ?? 0) >= 10, 'Resend should send at least its allocated 10');
+    assert.ok((res.providerCounts?.brevo ?? 0) >= 15, 'Brevo should send at least its allocated 15');
+    assert.ok(
+      (res.providerCounts?.elasticemail ?? 0) >= 5,
+      'Elastic Email should send at least its allocated 5'
+    );
+    assert.equal(resendSent + brevoSent + elasticSent, 35);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('401 auth failure puts mailer into credential-scoped cooldown and auto-skips it on subsequent runs until key changes', async () => {
+  const envBadKey = {
+    resendApiKey: 're_cooldown_ok',
+    mailersendApiKey: 'mlsn_revoked_key_v1',
+  };
+  const envFreshKey = {
+    resendApiKey: 're_cooldown_ok',
+    mailersendApiKey: 'mlsn_fresh_key_v2',
+  };
+  clearProviderAuthCooldown('mailersend', envBadKey);
+  clearProviderAuthCooldown('mailersend', envFreshKey);
+
+  const originalFetch = globalThis.fetch;
+  let mailersendCalls = 0;
+  let resendSent = 0;
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) : {};
+    if (url.includes('api.mailersend.com')) {
+      mailersendCalls += 1;
+      const auth = String((init?.headers as Record<string, string>)?.Authorization ?? '');
+      if (auth.includes('mlsn_fresh_key_v2')) {
+        return new Response('', {
+          status: 202,
+          headers: { 'x-message-id': `ms_ok_${mailersendCalls}` },
+        });
+      }
+      return new Response(JSON.stringify({ message: 'Unauthenticated.' }), { status: 401 });
+    }
+    if (url.includes('api.resend.com')) {
+      const batch = Array.isArray(body) ? body : [body];
+      resendSent += batch.length;
+      return new Response(
+        JSON.stringify({ data: batch.map((_, idx) => ({ id: `re_cd_${resendSent}_${idx}` })) }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response('{}', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const activeAllPolicy = buildMailerPolicyPreset('full_balanced');
+    const makeRecips = (prefix: string) =>
+      Array.from({ length: 4 }, (_, i) => ({
+        id: `${prefix}_${i + 1}`,
+        email: `${prefix}${i + 1}@example.com`,
+        name: `User ${i + 1}`,
+        waveTag: 'wave-1',
+      }));
+
+    // Run 1: MailerSend hits 401 once, fails over cleanly to Resend, and enters cooldown
+    const run1 = await dispatchWithProviderOverflow({
+      env: envBadKey,
+      quotaStatus: buildMultiProviderQuotaStatus({}, 0, envBadKey),
+      preferredRoute: 'auto',
+      primaryProvider: 'mailersend',
+      mailerPolicy: activeAllPolicy,
+      unsubSecret: 'test-unsub-secret-12345',
+      campaignId: 'cmp_cd_1',
+      recipients: makeRecips('cd1'),
+      fromName: 'Utah Workforce Services',
+      fromEmail: 'news@mail.departmentofworkforceservices.com.ng',
+      replyTo: 'support@departmentofworkforceservices.com.ng',
+      subject: 'Update',
+      previewText: 'Notice',
+      bodyText: 'Please review your account.',
+      physicalAddress: '140 E 300 S, Salt Lake City, UT 84111',
+      campaignType: 'newsletter',
+      ctaLabel: 'Open Portal',
+      ctaUrl: 'https://departmentofworkforceservices.com.ng',
+      isTest: false,
+      delayMs: 0,
+    });
+    assert.equal(run1.sentCount, 4);
+    assert.equal(run1.failedCount, 0);
+    assert.equal(mailersendCalls, 1);
+    assert.equal(isProviderInAuthCooldown('mailersend', envBadKey), true);
+    assert.equal(isProviderInAuthCooldown('mailersend', envFreshKey), false);
+
+    // Run 2 with same broken key: MailerSend is auto-skipped with ZERO HTTP calls!
+    const run2 = await dispatchWithProviderOverflow({
+      env: envBadKey,
+      quotaStatus: buildMultiProviderQuotaStatus({}, 0, envBadKey),
+      preferredRoute: 'auto',
+      primaryProvider: 'mailersend',
+      mailerPolicy: activeAllPolicy,
+      unsubSecret: 'test-unsub-secret-12345',
+      campaignId: 'cmp_cd_2',
+      recipients: makeRecips('cd2'),
+      fromName: 'Utah Workforce Services',
+      fromEmail: 'news@mail.departmentofworkforceservices.com.ng',
+      replyTo: 'support@departmentofworkforceservices.com.ng',
+      subject: 'Update',
+      previewText: 'Notice',
+      bodyText: 'Please review your account.',
+      physicalAddress: '140 E 300 S, Salt Lake City, UT 84111',
+      campaignType: 'newsletter',
+      ctaLabel: 'Open Portal',
+      ctaUrl: 'https://departmentofworkforceservices.com.ng',
+      isTest: false,
+      delayMs: 0,
+    });
+    assert.equal(run2.sentCount, 4);
+    assert.equal(run2.failedCount, 0);
+    assert.equal(mailersendCalls, 1, 'Cooled-down MailerSend must receive 0 calls on Run 2');
+
+    // Run 3 with a fresh replacement API key: immediately resumes sending without waiting 30 min
+    const run3 = await dispatchWithProviderOverflow({
+      env: envFreshKey,
+      quotaStatus: buildMultiProviderQuotaStatus({}, 0, envFreshKey),
+      preferredRoute: 'auto',
+      primaryProvider: 'mailersend',
+      mailerPolicy: activeAllPolicy,
+      unsubSecret: 'test-unsub-secret-12345',
+      campaignId: 'cmp_cd_3',
+      recipients: makeRecips('cd3'),
+      fromName: 'Utah Workforce Services',
+      fromEmail: 'news@mail.departmentofworkforceservices.com.ng',
+      replyTo: 'support@departmentofworkforceservices.com.ng',
+      subject: 'Update',
+      previewText: 'Notice',
+      bodyText: 'Please review your account.',
+      physicalAddress: '140 E 300 S, Salt Lake City, UT 84111',
+      campaignType: 'newsletter',
+      ctaLabel: 'Open Portal',
+      ctaUrl: 'https://departmentofworkforceservices.com.ng',
+      isTest: false,
+      delayMs: 0,
+    });
+    assert.equal(run3.sentCount, 4);
+    assert.equal(run3.providerCounts?.mailersend, 4);
+    assert.ok(mailersendCalls > 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+    clearProviderAuthCooldown('mailersend', envBadKey);
+    clearProviderAuthCooldown('mailersend', envFreshKey);
   }
 });
 

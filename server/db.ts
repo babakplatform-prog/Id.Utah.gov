@@ -58,7 +58,9 @@ import {
 } from '../src/utils/subscriberImport.ts';
 import type { NormalizedEmailWebhookEvent } from '../src/utils/unsubscribeToken.ts';
 
-const dataDir = path.resolve(process.cwd(), 'data');
+const dataDir = process.env.DATA_DIR
+  ? path.resolve(process.env.DATA_DIR)
+  : path.resolve(process.cwd(), 'data');
 if (!fs.existsSync(dataDir)) {
   fs.mkdirSync(dataDir, { recursive: true });
 }
